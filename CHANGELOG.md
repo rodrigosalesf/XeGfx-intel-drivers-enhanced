@@ -2,6 +2,14 @@
 
 Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the test laptop (Legion 5 15IAX10, Arrow Lake iGPU `8086:7D67`); "built" means it compiled and has not been run. Prereleases with a binary: v0.0.27, v0.0.35, v0.0.36, v0.0.38, v0.0.45, v0.0.46 and v0.0.47.
 
+## Enhanced development branch (unreleased)
+
+- Recovered the ACI-R1 visual policy for the Acer 46A3 with CMN15F5 / N156HGA-EA3.
+  Opt in with `-xegfx-adlp-visual`. The driver checks the EDID, firmware depth and active RGB stream
+  before changing only dithering and rounding fields. It keeps 8/10-bit panels on their original policy.
+  `debug.xefb_visual` reports the last check. Writing zero to the existing pipe control restores saved fields.
+  A synthetic Acer joins the display simulation. Lab runs do not qualify a kernel for boot.
+
 ## rodgod-rr 0.3.2 (not released yet; 0.3.2-beta.2 is a pre-release of it)
 
 - **Display 13: the black screen after a real S3 sleep, where the firmware runs the panel from the CMTG** ([#39](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/39)). The firmware of an XPS 13 9320 (`a7a0`) has transcoder A

@@ -1,5 +1,5 @@
 #!/bin/bash
-# The whole of XeGfxIntelFB, run as an ordinary program on five simulated laptops (display 12 and 13, with their own registers and
+# The whole of XeGfxIntelFB, run as an ordinary program on six simulated laptops (display 12 and 13, with their own registers and
 # panels), through what macOS does with it: start, cursor and flips, every mode, brightness, the panel off and on, display sleep, a
 # sleep that keeps the power, a dark wake, S3 with the power cut. After each step there must be a picture on the panel, nothing the
 # hardware forbids, and the settings as before. Then bugs we had are put back one by one, and each must be noticed.
@@ -36,11 +36,21 @@ if [ $# -gt 0 ]; then run "$T/main/sim" "$@"; exit; fi
 
 P=xeintelfbpower; ALL=$P=0x38000; bad=0; N=0
 one() { local o="$T/o.$N"; run "$T/main/sim" "$@" > "$o" 2>&1 || echo "$*" > "$o.bad"; }
-for m in g15 xps9320 lat7430 legion46a6 lat3450; do
+for m in g15 acer46a3 xps9320 lat7430 legion46a6 lat3450; do
     for c in start modes light panel sleep; do one $m $c & N=$((N + 1)); done; wait
     for v in 0x8000 0x18000 0x38000; do for c in sleep light; do one $m $c $P=$v & N=$((N + 1)); done; done; wait
     one $m s3 $ALL & N=$((N + 1)); one $m modes $ALL +modesleep=3 & N=$((N + 1)); one $m modes $ALL +modesleep=2 & N=$((N + 1)); one $m modes $P=0x8000 +modesleep=1 & N=$((N + 1)); wait
 done
+# The stock boot policy must remain inactive. Check the real start, modes, WSAA and S3 paths.
+for a in "" "xegfxaci=1 xeintelfbpipemisc=0" "-xegfx-adlp-visual +corrupt=1" "-xegfx-adlp-visual -xegfx-adlp-visual-round -xegfx-adlp-visual-st1"; do
+    one acer46a3 start +expect_misc=0x01000050 $a & N=$((N + 1))
+done; wait
+for c in start sleep s3 "modes xeintelfbhidpi=1 +modesleep=2"; do
+    one acer46a3 $c $ALL -xegfx-adlp-visual +expect_misc=0x01800150 & N=$((N + 1))
+done; wait
+one acer46a3 start xegfxaci=1 -xegfx-adlp-visual-st1 +expect_misc=0x01800154 & N=$((N + 1))
+one lat7430 start -xegfx-adlp-visual +expect_misc=0 & N=$((N + 1))
+wait
 # this project's own laptop, as it runs: self refresh, DC6, DC9, 4K scaled down
 G=$P=0x3d019
 for c in sleep light s3 panel "modes xeintelfbhidpi=1" "modes xeintelfbhidpi=1 +modesleep=2" "modes +modesleep=1" "sleep -xefbsleep xeintelfbhidpi=1"; do one g15 $c $G & N=$((N + 1)); done; wait

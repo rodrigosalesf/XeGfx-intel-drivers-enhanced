@@ -26,6 +26,8 @@ static unsigned cdclkKhz() {
 // Is there a picture on the panel, and the right one?
 static void picture(uint32_t w = 0, uint32_t h = 0, int hz = 0) {
     Hw &k = hw(); idle(80); const uint32_t f0 = k.frames;
+    if (opt.count("expect_misc") && G(0x70030) != (uint32_t)opt["expect_misc"])
+        fault(str("PIPE_MISC %08x expected %08x", G(0x70030), (unsigned)opt["expect_misc"]));
     if (!k.lit) { fault("dark: the panel has no power"); return; }
     if (!k.eq) { fault("dark: the link is not trained"); return; }
     if (!k.scans()) {
@@ -97,7 +99,9 @@ static void same(const std::map<uint32_t, uint32_t> &a, const std::map<uint32_t,
 // --- what macOS does ---
 static void boot() {
     static std::vector<uint8_t> store(33u << 20); uint8_t *bar = (uint8_t *)(((uintptr_t)store.data() + 0xffffff) & ~(uintptr_t)0xffffff);
-    hw().edid = makeEdid(*M); hw().boot(*M, bar);
+    hw().edid = makeEdid(*M);
+    if (opt["corrupt"]) hw().edid.back() ^= 1;
+    hw().boot(*M, bar);
     const uint64_t bytes = (uint64_t)M->w * 4 * M->h; Phys *gop = physNew(bytes, 0x4000000000ull);
     for (uint64_t i = 0; i < bytes; i += 4096) pte(0)[i >> 12] = (gop->pa + i) | 1;
     services()["XeGfxResident"] = new FakeXe;
@@ -172,7 +176,7 @@ int main(int argc, char **argv) {
     sim().args["xegfxboot"] = 1;
     for (int i = 3; i < argc; i++) {
         std::string a = argv[i]; const size_t e = a.find('=');
-        if (a == "-v") sim().trace = true; else if (a[0] == '+') opt[a.substr(1, e - 1)] = atoi(a.c_str() + e + 1);
+        if (a == "-v") sim().trace = true; else if (a[0] == '+') opt[a.substr(1, e - 1)] = (int)strtol(a.c_str() + e + 1, nullptr, 0);
         else sim().args[a.substr(0, e)] = e == std::string::npos ? 1 : strtol(a.c_str() + e + 1, nullptr, 0);
     }
     boot(); mapped(0x10000000, 0x3000000); mapped(0x14000000, 0x3000000); step("in use"); use(); picture();

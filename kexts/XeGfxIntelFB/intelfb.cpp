@@ -21,6 +21,8 @@
 #include "xifb_guard.h"
 #include "../../shim/src/xnu/xg_guard.h"
 #include "xifb_dc13.h"
+#include "../../aci/aci_target.h"
+#include "aci_visual.h"
 #include "../../shim/include/xg_d3.h"
 #define XIFBLOG(fmt, ...) IOLog("XeGfxIntelFB: " fmt "\n", ##__VA_ARGS__)
 
@@ -536,6 +538,9 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     uint64_t fCurPte[XIFB_CUR_BYTES / 4096] = {};
     IOSimpleLock *fCurLock = nullptr; bool fCurReady = false, fCurDdb = false, fCurOn = false;
     bool fCurWanted = false; uint32_t fCurWhy = 1;   // pages and lock are there; the PLANE_SURF last logged while waiting
+    friend struct xifb_visual::VisualPolicy;
+    uint16_t fVendor = 0;
+    uint8_t fVbtBpc = 0;
     uint16_t fDevice = 0; uint32_t fDdbStart = 0, fDdbLast = 0;
     // what differs between display engines, as i915 does it. Meteor/Arrow Lake (0x7dxx) put a PAT index in GGTT
     // PTEs (mtl_ggtt_pte_encode; everything older sets only "present", gen8_ggtt_pte_encode)
@@ -1417,6 +1422,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         me->panelSet(true);
         IOSleep(me->fPanelTestS * 1000);
         me->panelSet(false);
+        me->visualResume();
     }
     void wmWrite(uint32_t v) {
         unsigned top = v & XIFB_PW_WM ? fWmTop : 0;
@@ -1443,7 +1449,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         if (fCurDdb) curRegs(fCurX, fCurY, fCurVis && fCurImg);
         IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
         if (on) { uint64_t dl; clock_interval_to_deadline(XIFB_BLANK_S, NSEC_PER_SEC, &dl); thread_call_enter_delayed(fBlankCall, dl); }
-        else thread_call_cancel(fBlankCall);
+        else { thread_call_cancel(fBlankCall); visualResume(); }
         XIFBLOG("power: screen %s (plane %08x)", on ? "black for a test" : "back", rd(XIFB_P1_CTL));
     }
     static void blankEnd(thread_call_param_t me_, thread_call_param_t) {
@@ -2204,9 +2210,13 @@ private:
             const uint32_t major = r[0x17], minor = r[0x16], n = xifbLe(r + 0x3c2, 4);
             uint64_t pa = (uint64_t)xifbLe(r + 0x3be, 4) << 32 | xifbLe(r + 0x3ba, 4);
             if (major >= 2 && (xifbLe(r + 0x58, 4) & 4) && pa && n >= 64 && n <= (1u << 20)) {
-                if (major > 2 || minor >= 1) pa += asls;             // 2.0 gives a physical address, later ones an offset
-                if (uint8_t *v = (uint8_t *)IOMalloc(n)) { if (physCopy(pa, v, n)) { min = xifbVbtMinBrightness(v, n); if (auxWait) *auxWait = xifbVbtAuxWait(v, n); } IOFree(v, n); }
+                if (major > 2 || minor >= 1) {
+                    if (pa > UINT64_MAX-asls) { IOFree(r, rs); return -1; }
+                    pa += asls;
+                }             // 2.0 gives a physical address, later ones an offset
+                if (uint8_t *v = (uint8_t *)IOMalloc(n)) { if (pa <= UINT64_MAX-n && physCopy(pa, v, n)) { fVbtBpc=xifbVbtBpc(v,n); min = xifbVbtMinBrightness(v, n); if (auxWait) *auxWait = xifbVbtAuxWait(v, n); } IOFree(v, n); }
             } else if (auxWait) *auxWait = xifbVbtAuxWait(r + 0x400, 0x1800);
+            if (!fVbtBpc) fVbtBpc=xifbVbtBpc(r+0x400,0x1800);
             if (min < 0) min = xifbVbtMinBrightness(r + 0x400, 0x1800);
         }
         IOFree(r, rs);
@@ -2272,7 +2282,11 @@ public:
     }
     IOReturn setDisplayMode(IODisplayModeID id, IOIndex depth) override {
         uint32_t m;
-        if (!modesOn()) return IONDRVFramebuffer::setDisplayMode(id, depth);
+        if (!modesOn()) {
+            const IOReturn r = IONDRVFramebuffer::setDisplayMode(id, depth);
+            if (r == kIOReturnSuccess) visualResume();
+            return r;
+        }
         if (!modeOf(id, &m)) return kIOReturnUnsupportedMode;
         if (!fMuxLock) return modeSet(m);
         IOLockLock(fMuxLock);                                          // offline: asked again when the panel is back
@@ -2364,6 +2378,7 @@ public:
             cm |= 1u << 31;
         }
         wr(XIFB_GAMMA_MODE, gm); wr(XIFB_CSC_MODE, cm);
+        if (fAciVisual) miscWrite(true);   // one plane latch for both writes
         wr(XIFB_P1_SURF, rd(XIFB_P1_SURF));   // latches at the next vblank, and makes a panel in self refresh fetch again
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns); gColUs = (int)(ns / 1000);
     }
@@ -2373,7 +2388,24 @@ public:
     static int gPipeMisc, gPipeMiscWas;
     static constexpr uint32_t kPipeMisc = 0x70030, kMiscBits = 1u << 23 | 1u << 8;
     bool miscCapable() const { return fR && !isMtl() && (isDisplay12() || isDisplay13()); }
-    void miscWrite() {   // flipLock held, pipe on
+    void miscWrite(bool colourWillArm=false) {   // flipLock held
+        if (fAciVisual) {
+            const bool ready = fR && !fFlipHold && !fWsAsleep && !fPanelOff && !fBlank &&
+                               fPwrState == 2 && !fMux.offline && !fMux.away();
+            auto &v = fVis;
+            const auto was = v.state;
+            const auto changes = v.changes;
+            if (v.conflict) v.status(xifb_visual::Refused, "conflict");
+            else if (xifb_visual::panelDepth(v.panel,fVbtBpc).conflict) v.status(xifb_visual::Refused, "depth-conflict");
+            else v.step(*this, v.profile, v.qualified, ready, gPipeMisc != 0, colourWillArm);
+            if (ready && v.state == xifb_visual::Applied) {
+                v.gm=rd(XIFB_GAMMA_MODE); v.cm=rd(XIFB_CSC_MODE);
+            }
+            if (!v.published || was != v.state || changes != v.changes || v.flags.debug) visualTelemetry();
+            return;
+        }
+        // Keep the original user-controlled behaviour on other architectures.
+        if (fFlipHold || fWsAsleep || fPwrState < 2) return;
         if (!miscCapable() || !(rd(XIFB_TRANSCONF) & (1u << 31))) return;
         const uint32_t v = rd(kPipeMisc);
         if (gPipeMiscWas < 0) { if (!gPipeMisc) return; gPipeMiscWas = (int)(v & kMiscBits); }
@@ -2401,6 +2433,117 @@ public:
             n->flags & XEFB_COL_PRE ? n->preN : 0, n->flags & XEFB_COL_POST ? n->postN : 0, n->flags & XEFB_COL_CSC ? "on" : "off",
             now ? "" : " (kept for when the pipe is back)", gColUs, rd(XIFB_GAMMA_MODE), rd(XIFB_CSC_MODE));
         return kIOReturnSuccess;
+    }
+    // ACI-R1. The existing pipe_misc knob owns activation AND reversal on this GPU.
+    // The text interface snapshots under flipLock; reads never dereference a sleeping BAR.
+    bool fAciVisual = false;
+    struct VisualState : xifb_visual::VisualPolicy {
+        xifb_visual::Flags flags;
+        xifb_visual::Profile profile=xifb_visual::Profile::Off;
+        xifb_visual::PanelInfo panel;
+        bool conflict=false, qualified=false, published=false, optionColour=false;
+        uint32_t gm=0, cm=0;
+    } fVis;
+    static bool visualArg(const char *name) { int v = 0; return PE_parse_boot_argn(name, &v, sizeof v); }
+    void visualStart() {
+        using namespace xifb_visual;
+        // The enhanced policy is opt-in. A numeric 0 takes precedence over profile flags.
+        int master=visualArg("-xegfx-adlp-visual") ? 1 : 0, misc=0;
+        PE_parse_boot_argn("xegfxaci", &master, sizeof master);
+        const bool explicitValue=PE_parse_boot_argn("xeintelfbpipemisc", &misc, sizeof misc);
+        fAciVisual = master==1 && aci_target(fVendor,fDevice) && isDisplay13();
+        VisualState &v=fVis;
+        v.panel=parseEdid(fEdid, (size_t)fEdidLen);
+        const auto depth=panelDepth(v.panel, fVbtBpc);
+        v.qualified=fAciVisual && v.panel.reference && !depth.conflict;
+        if (depth.bpc) setProperty("XeFBPanelBPC", (uint64_t)depth.bpc, 32);
+        Flags &f=v.flags;
+        f.master=v.qualified && (!explicitValue || misc==1);
+        f.debug=visualArg("-xegfx-adlp-visual-debug");
+        f.spatial=visualArg("-xegfx-adlp-visual-spatial");
+        f.linux=visualArg("-xegfx-adlp-visual-linux");
+        f.st1=visualArg("-xegfx-adlp-visual-st1");
+        f.round=visualArg("-xegfx-adlp-visual-round");
+        Flags profile=f; profile.master=fAciVisual;
+        v.profile=resolveProfile(profile,&v.conflict);
+        // AGDC consults this property only when the operator did not explicitly
+        // select xegfxagdc_fbcapex. Never silently override a zero from the EFI.
+        if (!fAciVisual) v.status(Unqualified, master!=1 ? "aci-off":"hardware");
+        if (IOLock *l=flipLock()) {
+            IOLockLock(l);
+            gPipeMisc = fAciVisual ? (f.master && !v.conflict) : (explicitValue && misc==1 && miscCapable());
+            if (fAciVisual || gPipeMisc) miscWrite();
+            if (v.qualified && v.state==Applied && visualArg("-xegfx-adlp-visual") && visualArg("-xegfx-adlp-visual-pipecolour")) {
+                v.optionColour=true;
+                setProperty("XeFBPipeColour", 3, 32);
+            }
+            IOLockUnlock(l);
+        } else v.status(Refused,"lock");
+    }
+    void visualResume() {
+        if (!fAciVisual || gFb!=this) return;
+        if (IOLock *l=flipLock()) { IOLockLock(l); miscWrite(); IOLockUnlock(l); }
+    }
+    // ioreg XeGfxADLPVisual: 26 little-endian words, schema 1: [0] 1, [1] state, [2] boot flags, [3] profile, [4]
+    // qualified, [5] device id, [6] EDID length, [7] vendor<<16|product, [8] EDID bpc, [9] interface, [10] 1 reference
+    // 2 checksum ok 4 digital, [11..14] model 14 bytes, [15] live, [16] planned, [17] applied, [18] writes, [19]
+    // reapplies, [20] faults, [21] checks, [22] changes, [23] decoded live word (bpc bits 7:0, dither 8, type 15:12,
+    // trunc 24, precision 25, yuv 26), [24] 0, [25] 1 (schema).
+    void visualTelemetry() {
+        uint32_t a[26] = {};
+        a[0] = 1; a[1] = fVis.state;
+        a[2] = (fVis.flags.master ? 1u : 0u) | (fVis.flags.debug ? 2u : 0u) | (fVis.flags.spatial ? 4u : 0u) |
+               (fVis.flags.linux ? 8u : 0u) | (fVis.flags.st1 ? 16u : 0u) | (fVis.flags.round ? 32u : 0u);
+        a[3] = (uint32_t)fVis.profile; a[4] = fVis.qualified ? 1u : 0u; a[5] = fDevice;
+        a[6] = (uint32_t)fEdidLen; a[7] = ((uint32_t)fVis.panel.vendor << 16) | fVis.panel.product;
+        a[8] = fVis.panel.bpc; a[9] = fVis.panel.interface;
+        a[10] = (fVis.panel.reference ? 1u : 0u) | (fVis.panel.checksumOk ? 2u : 0u) | (fVis.panel.digital ? 4u : 0u);
+        for (unsigned i = 0; i < 14; i++) a[11 + i / 4] |= (uint32_t)(uint8_t)fVis.panel.model[i] << ((i % 4) * 8);
+        a[15] = fVis.live; a[16] = fVis.planned; a[17] = fVis.applied; a[18] = fVis.writes; a[19] = fVis.reapply;
+        a[20] = fVis.faults; a[21] = fVis.checks; a[22] = fVis.changes;
+        const xifb_visual::Decoded d = xifb_visual::decodePipeMisc(fVis.live);
+        a[23] = (uint32_t)d.bpc | ((uint32_t)d.ditherEnable << 8) | ((uint32_t)d.ditherType << 12) | ((uint32_t)d.trunc << 24) |
+                ((uint32_t)d.precision << 25) | ((uint32_t)d.hdrYuv << 26);
+        a[25] = 1;
+        if (OSData *d2 = OSData::withBytes(a, sizeof a)) { setProperty("XeGfxADLPVisual", d2); d2->release(); fVis.published = true; }
+    }
+    void visualInfo(char *b, size_t n) {
+        const auto depth=xifb_visual::panelDepth(fVis.panel, fVbtBpc);
+        const uint32_t conf=fVis.conf, func=fVis.func, msa=fVis.msa, misc=fVis.live, gm=fVis.gm, cm=fVis.cm;
+        const xifb_visual::Decoded d = xifb_visual::decodePipeMisc(misc);
+        int o = snprintf(b, n, "xegfx-adlp-visual schema 1: profile=%s master=%u debug=%u qualified=%d state=%s reason=%s device=%04x display=%s\n",
+                         xifb_visual::profileName(fVis.profile), (unsigned)fVis.flags.master, (unsigned)fVis.flags.debug, (int)fVis.qualified,
+                         xifb_visual::stateName(fVis.state), fVis.reason, fDevice, isDisplay13() ? "13" : isDisplay12() ? "12" : "other");
+        if (o > 0 && (size_t)o < n) o += snprintf(b + o, n - (size_t)o, "panel: len=%d vendor=%04x product=%04x bpc=%u iface=%u model=%s checksum=%d reference=%d\n",
+                      fEdidLen, fVis.panel.vendor, fVis.panel.product, fVis.panel.bpc, fVis.panel.interface, fVis.panel.model,
+                      (int)fVis.panel.checksumOk, (int)fVis.panel.reference);
+        if (o>0 && (size_t)o<n) o+=snprintf(b+o,n-(size_t)o,
+            "depth: edid=%u vbt=%u effective=%u conflict=%u\n", fVis.panel.bpc, fVbtBpc, depth.bpc, (unsigned)depth.conflict);
+        if (o > 0 && (size_t)o < n) o += snprintf(b + o, n - (size_t)o, "pipe A: transcoder_conf=%08x func=%08x dp_sst_6bpc=%d msa=%08x msa_6bpc=%d\n",
+                      conf, func, (int)xifb_visual::transcoderIsDpSst6bpc(func), msa, (int)xifb_visual::msaIs6bpc(msa));
+        if (o > 0 && (size_t)o < n) o += snprintf(b + o, n - (size_t)o, "pipe_misc: live=%08x bpc=%u dither=%u type=%u trunc=%u precision=%u yuv=%u | planned=%08x applied=%08x\n",
+                      misc, d.bpc, (unsigned)d.ditherEnable, d.ditherType, (unsigned)d.trunc, (unsigned)d.precision, (unsigned)d.hdrYuv,
+                      fVis.planned, fVis.applied);
+        if (o > 0 && (size_t)o < n) o += snprintf(b + o, n - (size_t)o, "colour: gamma_mode=%08x pre=%u post=%u mode=%u | csc_mode=%08x output_csc=%u | colour_sets=%d flags=%x\n",
+                      gm, (gm >> 31) & 1u, (gm >> 30) & 1u, gm & 3u, cm, (cm >> 31) & 1u, gColSets, gColFlags);
+        if (o > 0 && (size_t)o < n) o += snprintf(b + o, n - (size_t)o, "counters: checks=%u changes=%u writes=%u reapplies=%u faults=%u\n",
+                      fVis.checks, fVis.changes, fVis.writes, fVis.reapply, fVis.faults);
+        if (o>0 && (size_t)o<n) snprintf(b+o,n-(size_t)o,
+            "aci=" XE_ACI_TAG " enabled=%d owner=%d armed=%d before=%08x restores=%u pipecolour_requested=%d source=last-check\n",
+            gPipeMisc,(int)fVis.owns,(int)fAciVisual,fVis.before,fVis.restores,(int)fVis.optionColour);
+    }
+    static int visualInfoCtl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+        XeGfxIntelFramebuffer *fb=gFb;
+        if (!fb) return ENXIO;
+        IOLock *l=fb->flipLock();
+        if (!l) return ENOMEM;
+        const size_t n=2048;
+        char *b=(char *)IOMalloc(n);
+        if (!b) return ENOMEM;
+        b[0]=0;
+        IOLockLock(l); fb->visualInfo(b,n); IOLockUnlock(l);
+        const int e=SYSCTL_OUT(req,b,strlen(b)+1);
+        IOFree(b,n); return e;
     }
     uint32_t fGopSurf = 0, fGopStride = 0, fArmedSurf = 0; bool fFlipped = false, fFlipHold = false;
     IOLock *fFlipLock = nullptr;
@@ -2472,7 +2615,8 @@ public:
         fFlipHold = on;
         if (on && fFlipped && !fGopMap) gopMap();   // too early when modesOn() tried
         if (!on && fColOn) colourWrite();   // the pipe was off or changed mode
-        if (!on) miscWrite();
+        if (!on && (!fColOn || !fAciVisual)) miscWrite();
+        if (on && fAciVisual && fVis.owns) fVis.status(xifb_visual::Pending, "hold");
         const bool back = on && fFlipped;
         // With flips nobody has written there since boot, so it still held the boot logo with its bar half way. Black
         // instead; a copied frame that follows comes after this, since the flip it replaces is refused under this lock.
@@ -2492,7 +2636,9 @@ public:
         if (fBlPeriod && attr == XIFB_ATTR_BKSV) return kIOReturnSuccess;   // "commit": the PWM already holds the level
         if (attr == kIOWindowServerActiveAttribute) {                       // state in bits 3:0: 4 sleep, 5 hibernate
             const uint32_t st = (uint32_t)value & 0xf;
+            const bool wasSleep = fWsAsleep;
             fWsaa = (uint32_t)value; fWsAsleep = st == kIOWSAA_Sleep;
+            if (wasSleep && !fWsAsleep) visualResume();
             if (fBig && !fWsAsleep) bigShow();
             XIFBLOG("power: WindowServer WSAA %08lx (state %u)", (unsigned long)value, st);
         }
@@ -2582,7 +2728,10 @@ public:
     }
     bool start(IOService *provider) override {
         xifbGuardCount();
-        if (IOPCIDevice *d = OSDynamicCast(IOPCIDevice, provider)) fDevice = d->configRead16(kIOPCIConfigDeviceID);
+        if (IOPCIDevice *d = OSDynamicCast(IOPCIDevice, provider)) {
+            fVendor = d->configRead16(kIOPCIConfigVendorID);
+            fDevice = d->configRead16(kIOPCIConfigDeviceID);
+        }
         // System Profiler names the GPU from the PCI device's "model"; without it About This Mac shows a bare "Display"
         if (!provider->getProperty("model")) {
             IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
@@ -2815,12 +2964,15 @@ int XeGfxIntelFramebuffer::pipeMiscCtl(struct sysctl_oid *oidp, void *arg1, int 
     IOLock *l = gFb->flipLock(); if (!l) return ENOMEM;
     IOLockLock(l);
     gPipeMisc = v;
-    if (!gFb->fFlipHold && !gFb->fWsAsleep && gFb->fPwrState >= 2) gFb->miscWrite();   // else when the pipe is back
+    if (gFb->fAciVisual) gFb->fVis.flags.master=(v==1);
+    gFb->miscWrite();   // retained until the next ready transition if suspended
     IOLockUnlock(l);
     return 0;
 }
 SYSCTL_PROC(_debug, OID_AUTO, xefb_pipe_misc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, XeGfxIntelFramebuffer::pipeMiscCtl, "I",
-            "1: the pipe rounds and keeps precision as Linux sets it for a desktop, 0: as the firmware left it (default; boot-arg xeintelfbpipemisc)");
+            "1: pipe precision, with qualified ACI-R1 dither on 46a3. 0: restore saved fields. See xefb_visual");
+SYSCTL_PROC(_debug, OID_AUTO, xefb_visual, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0,
+            XeGfxIntelFramebuffer::visualInfoCtl, "A", "ACI-R1 Visual Fidelity: last guarded pipe snapshot (no MMIO from readers)");
 int XeGfxIntelFramebuffer::panelTestCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     int v = gFb ? (int)gFb->fPanelTestS : 0, e = sysctl_handle_int(oidp, &v, 0, req);
@@ -2930,13 +3082,12 @@ void XeGfxIntelFramebuffer::powerStart()
     fPanelCall = thread_call_allocate(&XeGfxIntelFramebuffer::panelTest, this);
     fDownCall = thread_call_allocate(&XeGfxIntelFramebuffer::downWait, this);
     gFb = this; fFwClkreq = rd(XIFB_CLKREQ); fFwDcpr2 = rd(XIFB_DCPR2); fFwWells = rd(XIFB_PWR_DRIVER);
+    visualStart();
     sysctl_register_oid(&sysctl__debug_xefb_power); sysctl_register_oid(&sysctl__debug_xefb_power_info); sysctl_register_oid(&sysctl__debug_xefb_reg);
     sysctl_register_oid(&sysctl__debug_xefb_sleep_info); sysctl_register_oid(&sysctl__debug_xefb_panel_test);
     PE_parse_boot_argn("xeintelfbscalerfix", &gScalerFix, sizeof gScalerFix);
     sysctl_register_oid(&sysctl__debug_xefb_scaler_fix); sysctl_register_oid(&sysctl__debug_xefb_pipe_misc);
-    int misc = 0;
-    if (PE_parse_boot_argn("xeintelfbpipemisc", &misc, sizeof misc) && misc == 1 && miscCapable())
-        if (IOLock *l = flipLock()) { IOLockLock(l); gPipeMisc = 1; miscWrite(); IOLockUnlock(l); }
+    sysctl_register_oid(&sysctl__debug_xefb_visual);
     sysctl_register_oid(&sysctl__debug_xefb_down_wait_ms);
     sysctl_register_oid(&sysctl__debug_xefb_aux); sysctl_register_oid(&sysctl__debug_xefb_aux_info);
     PE_parse_boot_argn("xeintelfbrestore", &gRestore, sizeof gRestore); sysctl_register_oid(&sysctl__debug_xefb_restore);

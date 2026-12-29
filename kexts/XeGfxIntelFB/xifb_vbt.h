@@ -45,3 +45,41 @@ static inline int xifbVbtMinBrightness(const uint8_t *v, size_t n)
     if (ver >= 236 ? b43[bits + p] == 16 : xifbLe(b43 + lv + p * 4, 2) > 255) m /= 255;
     return m > 255 ? 255 : (int)m;
 }
+
+// eDP link depth in BDB 27, indexed by LFP options (40). The table is a
+// fallback for reporting only. It cannot identify a particular physical panel.
+// https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/drivers/gpu/drm/i915/display/intel_bios.c#L1430
+static inline uint8_t xifbVbtBpc(const uint8_t *v, size_t n)
+{
+    if (!v || n < 48 || v[0]!='$' || v[1]!='V' || v[2]!='B' || v[3]!='T') return 0;
+    const size_t header=xifbLe(v+22,2), size=xifbLe(v+24,2), b=xifbLe(v+28,4);
+    if (header<48 || header>b || size>n || b>size || size-b<22) return 0;
+    uint8_t checksum=0;
+    for (size_t i=0;i<size;++i) checksum+=v[i];
+    if (checksum) return 0;
+    const char sig[]="BIOS_DATA_BLOCK";
+    for (unsigned i=0;i<sizeof(sig)-1;++i) if (v[b+i]!=(uint8_t)sig[i]) return 0;
+    const size_t h=xifbLe(v+b+18,2), end=b+xifbLe(v+b+20,2);
+    if (h<22 || end>size || b+h>end) return 0;
+    const uint8_t *depth=nullptr;
+    unsigned panel=16;
+    for (size_t at=b+h;at<end;) {
+        if (end-at<3) return 0;
+        const unsigned id=v[at];
+        const size_t len=xifbLe(v+at+1,2);
+        at+=3;
+        if (!id || len>end-at) return 0;
+        if (id==40) {
+            if (panel!=16 || len<1 || v[at]>=16) return 0;
+            panel=v[at];
+        } else if (id==27) {
+            // 16 sets of five little-endian 16-bit power sequencing delays.
+            if (depth || len<16*10+4) return 0;
+            depth=v+at+16*10;
+        }
+        at+=len;
+    }
+    if (!depth || panel==16) return 0;
+    const unsigned code=(xifbLe(depth,4)>>(panel*2))&3u;
+    return code==3 ? 0 : (uint8_t)(6+2*code);
+}
