@@ -1091,6 +1091,15 @@ declare i1 @air.is_null_texture_2d(ptr addrspace(1))
     let _ = std::fs::remove_dir_all(tmp);
 }
 
+// These tests exercise the layout negotiated with the XeGfx plugin when
+// Vulkan allocated descriptor set 2. The standalone translator has no heap.
+fn sampled_heap_options() -> passes::TransformOptions {
+    passes::TransformOptions {
+        sampled_texture_heap: true,
+        ..Default::default()
+    }
+}
+
 #[test]
 fn native_kernel_texture_sampler_metadata_bindings() {
     let ll = r#"
@@ -1112,7 +1121,9 @@ entry:
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let spv = crate::translate_sanitized_native_with_options(
+        ll, Stage::Kernel, &tmp, sampled_heap_options(),
+    ).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
     assert!(
         asm.lines()
@@ -1293,7 +1304,7 @@ entry:
         ll,
         Stage::Kernel,
         &tmp,
-        passes::TransformOptions::default(),
+        sampled_heap_options(),
     )
     .expect("sampled and storage texture views must translate");
     let asm = disassemble(&spv).expect("disassemble");
@@ -4342,7 +4353,9 @@ entry:
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let spv = crate::translate_sanitized_native_with_options(
+        ll, Stage::Kernel, &tmp, sampled_heap_options(),
+    ).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
     assert!(asm.contains("OpTypeImage"), "{asm}");
     assert!(asm.contains(" 1D "), "{asm}");
@@ -7849,17 +7862,24 @@ fn translate_pixel_linear_2d(name: &str, ll: &str) -> (Vec<u8>, String, std::pat
 }
 
 #[test]
-fn native_kernel_pixel_linear_2d_clamp_to_edge_samples_through_the_hardware_filter() {
-    // 4 fetches and a blend per sample ran 2.2x slower than the hardware filter on NVIDIA (MPS's Gaussian blur);
-    // coord / size through the same normalized sampler gives the pixel-space result
-    let (spv, asm, tmp) = translate_pixel_linear_2d("pixel_linear_hw", &pixel_linear_2d_kernel(false, "zeroinitializer"));
-    assert!(asm.contains("OpImageSampleExplicitLod"), "{asm}");
-    assert!(asm.contains("OpImageQuerySize"), "{asm}");
-    assert!(asm.contains("OpFDiv"), "{asm}");
-    assert!(!asm.contains("OpImageFetch"), "{asm}");
-    if std::process::Command::new("spirv-val").arg("--version").output().is_ok() {
-        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+fn native_kernel_pixel_linear_2d_clamp_to_edge_matches_the_selected_filter() {
+    // XeGfx prioritizes exact interpolation. Exercise the hardware filter in
+    // a separate process so parallel translations never race on the environment.
+    let (spv, asm, tmp) = translate_pixel_linear_2d(
+        "pixel_linear_hw", &pixel_linear_2d_kernel(false, "zeroinitializer"),
+    );
+    let hardware = std::env::var("NVMTL_PIXEL_HW_FILTER").as_deref() == Ok("1")
+        && std::env::var_os("NVMTL_NO_PIXEL_HW_FILTER").is_none();
+    if hardware {
+        assert!(asm.contains("OpImageSampleExplicitLod"), "{asm}");
+        assert!(asm.contains("OpImageQuerySize"), "{asm}");
+        assert!(asm.contains("OpFDiv"), "{asm}");
+        assert!(!asm.contains("OpImageFetch"), "{asm}");
+    } else {
+        assert_eq!(asm.matches("OpImageFetch").count(), 4, "{asm}");
+        assert!(!asm.contains("OpImageSample"), "{asm}");
     }
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
 }
 
 #[test]
@@ -8382,7 +8402,9 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let spv = crate::translate_sanitized_native_with_options(
+        ll, Stage::Kernel, &tmp, sampled_heap_options(),
+    ).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
     let mut module = load_bytes(&spv).expect("load native spv");
     // Both table entries live in one descriptor array, so the choice folds into the *index* and a

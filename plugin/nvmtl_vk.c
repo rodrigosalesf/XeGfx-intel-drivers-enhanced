@@ -171,6 +171,7 @@ static int g_host_query_reset, g_occlusion_precise, g_pt_stats;
 static int g_atomic64_buffer, g_atomic64_shared;
 static int g_coop_matrix, g_float16, g_vulkan_memory_model, g_vulkan_memory_device_scope, g_storage16, g_uniform_storage16;
 static int g_bindless;
+static unsigned g_xe_formatless;
 static VkPhysicalDeviceMemoryProperties g_memp;
 static uint32_t g_qfam = UINT32_MAX;
 static uint32_t g_timestamp_bits;
@@ -1573,6 +1574,10 @@ static int nvmtl_vk_initialize(void)
     VkPhysicalDeviceFeatures supported; pvkGetPhysicalDeviceFeatures(g_pdev, &supported);
     if (!supported.shaderInt64) { nvlog("vk: 64-bit shader addresses unavailable"); return -1; }
     VkPhysicalDeviceFeatures enabled = {0}; enabled.shaderInt64 = VK_TRUE;
+    enabled.shaderStorageImageReadWithoutFormat = supported.shaderStorageImageReadWithoutFormat;
+    enabled.shaderStorageImageWriteWithoutFormat = supported.shaderStorageImageWriteWithoutFormat;
+    g_xe_formatless = (enabled.shaderStorageImageReadWithoutFormat ? 1u : 0u)
+                    | (enabled.shaderStorageImageWriteWithoutFormat ? 2u : 0u);
     enabled.sampleRateShading = supported.sampleRateShading;
     enabled.occlusionQueryPrecise = supported.occlusionQueryPrecise;
     g_occlusion_precise = supported.occlusionQueryPrecise == VK_TRUE;
@@ -3694,15 +3699,16 @@ static void nvmtl_sampler_release(VkSampler handle)
 
 static int nvmtl_table_ubo(void)
 {
-    static int v = -1;
-    if (v < 0) {
-        (void)nvmtl_xlate_ready();
+    static int v;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        (void)nvmtl_xlate_symbols();
         const char *e = getenv("NVMTL_TABLE_SSBO");
         v = g_scalar_layout && xlate_lower_ex && !(e && e[0] == '1');
         nvlog("G1: address table (binding 640) is %s (NVMTL_TABLE_SSBO=%s, scalarBlockLayout %d, translator lower_ex %s)",
               v ? "a UNIFORM_BUFFER_DYNAMIC - an NVK constant bank, read with ldc" : "a STORAGE buffer (as before)", e ? e : "unset",
               g_scalar_layout, xlate_lower_ex ? "yes" : "NO");
-    }
+    });
     return v;
 }
 static int nvmtl_uniform_cbuf_on(void)
@@ -3710,7 +3716,7 @@ static int nvmtl_uniform_cbuf_on(void)
     const char *e = getenv("NVMTL_UNIFORM_CBUF");
     return !(e && e[0] == '0') && g_cbuf_limit >= 4 && g_cbuf_alignment
         && g_cbuf_dynamic_limit >= 4 && g_cbuf_stage_limit >= 4
-        && xlate_promote_uniform && nvmtl_table_ubo();
+        && nvmtl_table_ubo() && xlate_promote_uniform;
 }
 static nvk_pipeline *nvmtl_uniform_cbuf_pick(nvk_cmdbuf *c, nvk_pipeline *base)
 {
@@ -4016,6 +4022,20 @@ static int ensure_descriptors(void) {
     int result = ensure_descriptors_locked();
     pthread_mutex_unlock(&g_desc_lock);
     return result;
+}
+
+// Report only a successfully allocated descriptor set. A feature bit
+// alone cannot guarantee descriptor pool capacity or reserved dummy slots.
+unsigned nvmtl_vk_translation_caps(void)
+{
+    if (nvmtl_vk_init()) return 0;
+    unsigned caps=g_xe_formatless | 4u; // this driver creates no rasterization rate maps
+    if (g_bindless && !ensure_descriptors() && g_heapSet) {
+        if (g_heap_typed_dummies) caps|=8u;
+        const char *off=getenv("NVMTL_NO_BINDLESS_ALL");
+        if (!off || !*off || !strcmp(off,"0")) caps|=16u;
+    }
+    return caps;
 }
 
 static void nvmtl_slots_alloc(uint32_t slot)

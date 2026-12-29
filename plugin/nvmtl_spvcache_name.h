@@ -17,6 +17,20 @@ static inline int nvmtl_spvcache_mode_tag(char *tag, size_t cap, const char *bui
                            argbuf_samplers ? "-as1" : "", no_ptr_phi_load ? "-np" : "", no_pixel_hw_filter ? "-nf" : "");
     return k > 0 && (size_t)k < cap;
 }
+// Changes to physical descriptor layout, formatless access and sampler
+// precision change the generated instructions even for byte-identical AIR.
+static inline int nvmtl_pixel_filter_on(const char *request, const char *disable)
+{
+    return request && !strcmp(request,"1") && !disable;
+}
+static inline int nvmtl_spvcache_device_tag(char *tag, size_t cap, unsigned caps, int pixel_hw, int fixed_fields)
+{
+    if (!tag || !cap) return 0;
+    size_t used=strnlen(tag,cap);
+    if (!used || used>=cap) return 0;
+    int n=snprintf(tag+used,cap-used,"-xe%x-px%d-fx%d",caps,!!pixel_hw,!!fixed_fields);
+    return n>0 && (size_t)n<cap-used;
+}
 /* 1 when `name` is an entry of translator build `build` (any mode); 0 for another build's entry or a foreign file. */
 static inline int nvmtl_spvcache_same_build(const char *name, const char *build)
 {

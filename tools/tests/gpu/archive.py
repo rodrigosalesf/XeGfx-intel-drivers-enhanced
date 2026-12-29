@@ -14,6 +14,10 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from xe_images import stage_translator, check_translator
 
 DRIVER = 'NVMTLDriverXe'
 SYSTEM = Path('/Library/GPUBundles/NVMTLDriverXe.bundle/Contents/MacOS')
@@ -139,8 +143,9 @@ def fixtures(path):
     return paths, modules and native
 
 
-def run(src, out):
+def run(src, out, translator=None):
     provider, expected = prepare(src, out)
+    identity = stage_translator(translator, provider, out)
     app = out / 'archive-test'
     command('/usr/bin/xcrun', 'clang', '-arch', 'x86_64', '-std=gnu11', '-O1',
             '-Wall', '-Wextra', '-Werror', '-mmacosx-version-min=15.0',
@@ -162,6 +167,7 @@ def run(src, out):
             raise SystemExit('Provider changed')
         subprocess.run([app, mode, provider, payload, *files], cwd=home,
                        timeout=60, check=True, env=env)
+        check_translator(identity, out, home / "driver.log")
 
     phase('write', [])
     files, ok = fixtures(payload)
@@ -178,12 +184,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--provider', type=Path, required=True)
     parser.add_argument('--output', type=Path, help='new directory for retaining local evidence')
+    parser.add_argument('--translator', type=Path, help='signed candidate libnvmtl_translate.dylib')
     args = parser.parse_args()
     if args.output:
         args.output.mkdir(mode=0o700)
-        return run(args.provider, args.output.resolve())
+        return run(args.provider, args.output.resolve(), args.translator)
     with tempfile.TemporaryDirectory(prefix='xe-archive-') as temp:
-        return run(args.provider, Path(temp).resolve())
+        return run(args.provider, Path(temp).resolve(), args.translator)
 
 
 if __name__ == '__main__':

@@ -418,7 +418,7 @@ pub(crate) fn materialize_texture_array_loads(ctx: &mut Ctx, entry_idx: usize) {
 /// `i` alike. Runs after every pass that recognises the array variable's own access chains.
 pub(crate) fn route_texture_array_elements_through_heap(ctx: &mut Ctx, entry_idx: usize) {
     if ctx.image_array_base.is_empty()
-        || !super::bindless_all_on()
+        || !ctx.sampled_texture_heap
         || !super::address_table_usable(ctx)
     {
         return;

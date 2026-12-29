@@ -1485,6 +1485,7 @@ fn reflection_serde_covers_every_reflection_field() {
     assert!(storage_tex.writable && storage_tex.storage_format.is_some());
     let r = ShaderReflection {
         reflection_version: REFLECTION_VERSION,
+        descriptor_heaps: Vec::new(),
         descriptor_layout: DescriptorLayout::default(),
         stage: ShaderStage::Kernel,
         entry_point: Some("k".to_string()),

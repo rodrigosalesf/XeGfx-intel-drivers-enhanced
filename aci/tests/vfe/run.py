@@ -14,6 +14,9 @@ import tempfile
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent
+sys.path.insert(0, str(SRC.parents[2] / "tools/tests/gpu"))
+from xe_images import stage_translator, check_translator
+
 DRIVER = 'NVMTLDriverXe'
 ALIAS = ('direct-write', 'direct-unknown', 'write-write', 'write-unknown', 'read-write',
          'read-unknown', 'read-readwrite', 'unknown-write', 'unknown-unknown', 'target-write')
@@ -103,6 +106,7 @@ def execute(opts):
     with tempfile.TemporaryDirectory(prefix='.lab-', dir=out) as folder:
         tmp = Path(folder)
         provider, identity = prepare(opts.provider, opts.helpers, tmp)
+        identity["translator"] = stage_translator(opts.translator, provider, tmp)
         for sub in ('tmp', 'aircache', 'spvcache', 'mesa'):
             (tmp / sub).mkdir(mode=0o700)
         env = dict(PATH='/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL='C', HOME=str(tmp),
@@ -120,6 +124,9 @@ def execute(opts):
         for name, client, args in plan(opts.glass):
             sub = out / name
             sub.mkdir(mode=0o700)
+            if opts.translator:
+                env.update(NVMTL_PROCESS_ENV='1', NVMTL_LOG_PATH=str(tmp / (name + '.log')),
+                           NVMTL_NO_FAILED_AIR='1')
             try:
                 task = sp.run([tmp / client] + args, cwd=sub, timeout=90, capture_output=True, text=True, env=env)
             except sp.TimeoutExpired:
@@ -127,7 +134,9 @@ def execute(opts):
             (sub / 'raw.jsonl').write_text(task.stdout)
             if task.stderr:
                 (sub / 'stderr.txt').write_text(task.stderr.replace(folder, '<lab>'))
-            dump(sub / 'run.json', {'client':client,'args':args,'code':task.returncode})
+            check_translator(identity['translator'], tmp, tmp / (name + '.log'))
+            dump(sub / 'run.json', {'client':client,'args':args,'code':task.returncode,
+                                    'translator':identity['translator']})
             require(task.returncode in (0,1) and 'implemented in both' not in task.stderr,
                     f'{name}: client exited {task.returncode}, see stderr')
             print(f'{name}  rc={task.returncode}', flush=True)
@@ -143,6 +152,7 @@ def audit(out):
         root = out / name
         inv = json.loads((root / 'run.json').read_text())
         require(inv['client'] == client and inv['args'] == args, name + ' invocation')
+        require(inv.get('translator') == ident.get('translator'), name + ' translator')
         rows = [json.loads(x) for x in (root / 'raw.jsonl').read_text().splitlines()]
         require(rows and rows.pop() == {'type':'driver','uuid':ident['uuid'],'local':True,'images':1},name + ' UUID')
         def sums(*keys):
@@ -205,6 +215,7 @@ def main():
     p.add_argument('--glass',action='store_true',help='include sRGB and alpha tests')
     p.add_argument('--helpers',type=Path,help='runtime helpers directory for a standalone Mach-O')
     p.add_argument('--disable',action='append',default=[],help='set one local XEGFX_ACI_* or XEGFX_VFE_* switch to 0')
+    p.add_argument('--translator', type=Path, help='signed candidate libnvmtl_translate.dylib')
     opts = p.parse_args()
     report = audit(opts.output) if str(opts.provider)=='audit' else execute(opts)
     print('UUID',report['uuid'],'PASS' if report['pass'] else 'FAIL',' '.join(report['failed']))

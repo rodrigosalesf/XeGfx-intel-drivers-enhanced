@@ -52,7 +52,12 @@ fn a_sampler2d_parameter_chosen_by_a_constant_index_samples_that_pair() {
 #[test]
 fn a_sampler2d_parameter_stored_before_each_of_two_calls_samples_that_pair() {
     let ll = include_str!("fixtures/gl/sampler2d_param_two_calls_switch_chain.ll");
-    let spv = translate_sanitized_native(ll, Stage::Fragment, &tmp()).expect("the outline lookups must translate");
+    let options = metal2vulkan::passes::TransformOptions {
+        sampled_texture_heap: true,
+        ..Default::default()
+    };
+    let spv = metal2vulkan::translate_sanitized_native_with_options(ll, Stage::Fragment, &tmp(), options)
+        .expect("the outline lookups must translate");
     let asm = disassemble(&spv).expect("disassemble");
     if std::env::var_os("M2V_SHOW_ASM").is_some() { eprintln!("{asm}"); }
     assert!(!asm.lines().any(|l| l.contains("OpPhi") && (l.contains("Image") || l.contains("Sampler"))), "no image/sampler phi left:\n{asm}");

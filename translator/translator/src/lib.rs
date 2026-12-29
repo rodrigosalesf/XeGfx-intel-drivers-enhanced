@@ -854,6 +854,7 @@ fn translate_sanitized_native_reflected_with_layout(
         &finished.placeholder_descriptor_bindings,
     );
     reflection.reconcile_texture_shapes(&finished.module);
+    reflection.report_descriptor_heaps(&finished.module)?;
     reflection.retract_unbound_static_samplers(&finished.module);
     reflection.add_buffer_footprints(&finished.module)?;
     reflection.validate_descriptor_abi()?;

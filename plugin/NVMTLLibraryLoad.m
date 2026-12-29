@@ -167,7 +167,11 @@ static char *xg_translator_getenv(const char *name) {
     return v || !name || strcmp(name, "NVMTL_MATRIX8_SHUFFLE") ? v : (char *)"1";
 }
 // </wtl>
-static int nvmtl_xlate_ready(void) {
+// Descriptor layout selection needs the translator's lowering symbols. Never
+// allocate the descriptor pool while loading them: this path can run under
+// g_desc_lock when a client requests a GPU resource ID before its first shader.
+static void (*xlate_setcaps)(uint32_t);
+static int nvmtl_xlate_symbols(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         Dl_info info; NSString *bundled = nil;
@@ -189,18 +193,11 @@ static int nvmtl_xlate_ready(void) {
               strlcpy(gXlateTag, "untagged", sizeof gXlateTag);
               nvlog("translate: cache tag does not fit - the shader cache is OFF in this process");
           } }
-        // Typed dummy slots change every module that indexes the heap (a null resource id is redirected), so their
-        // SPIR-V never shares a cache entry with the other mode.
-        { extern int nvmtl_typed_dummies_wanted(void);
-          if (h && strcmp(gXlateTag, "untagged") && nvmtl_typed_dummies_wanted()) strlcat(gXlateTag, "-td1", sizeof gXlateTag); }
         if (!h) { nvlog("translate: dlopen(%s): %s", NVMTL_XLATE_LIB, dlerror()); return; }
         xlate = (nvmtl_translate_fn)dlsym(h, "nvmtl_translate");
         if (xlate && xg_simd32_wanted()) {   // <wtl/>
             const int rb = nvmtl_rebind_import((const void *)xlate, "_getenv", (void *)xg_translator_getenv);
             nvlog("translate: products of half 8x8 matrices %s", rb > 0 ? "are made of shuffles" : "keep the cooperative matrix form: _getenv was not rebound"); }
-        { char tid[1200];
-          nvlog("translate: opened %s (cache tag %s)%s", nvmtl_image_ident((const void *)xlate, tid, sizeof tid), gXlateTag,
-                xlate ? "" : " - it has NO nvmtl_translate"); }
         xlate_lower = (nvmtl_lower_fn)dlsym(h, "nvmtl_lower_buffer_addresses");
         xlate_lower_ex = (nvmtl_lower_ex_fn)dlsym(h, "nvmtl_lower_buffer_addresses_ex");
         xlate_to_uniform = (nvmtl_to_uniform_fn)dlsym(h, "nvmtl_table_to_uniform");
@@ -229,13 +226,32 @@ static int nvmtl_xlate_ready(void) {
         if (!xlate_link) nvlog("translate: no nvmtl_link_visible in this translator — kernels with visible-function references cannot be linked");
         xlate_refl = (nvmtl_refl_fn)dlsym(h, "nvmtl_reflect");
         xlate_refl_fc = (nvmtl_refl_fc_fn)dlsym(h, "nvmtl_reflect_fc");
-        void (*setcaps)(uint32_t) = (void (*)(uint32_t))dlsym(h, "nvmtl_translate_set_caps");
+        xlate_setcaps = (void (*)(uint32_t))dlsym(h, "nvmtl_translate_set_caps");
+        if (!xlate) nvlog("translate: no nvmtl_translate symbol");
+    });
+    return xlate != NULL;
+}
+
+static int nvmtl_xlate_ready(void) {
+    if (!nvmtl_xlate_symbols()) return 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        unsigned caps=nvmtl_vk_translation_caps();
+        const char *fixed=getenv("NVMTL_NO_TIER2_FIXED");
+        if (strcmp(gXlateTag,"untagged") &&
+            !nvmtl_spvcache_device_tag(gXlateTag,sizeof gXlateTag,caps,
+                nvmtl_pixel_filter_on(getenv("NVMTL_PIXEL_HW_FILTER"),getenv("NVMTL_NO_PIXEL_HW_FILTER")),
+                !fixed || !*fixed || !strcmp(fixed,"0")))
+            strlcpy(gXlateTag,"untagged",sizeof gXlateTag);
+        { char tid[1200];
+          nvlog("translate: opened %s (cache tag %s)%s", nvmtl_image_ident((const void *)xlate, tid, sizeof tid), gXlateTag,
+                xlate ? "" : " - it has NO nvmtl_translate"); }
         // Bits 0/1: formatless storage images. Bit 2: this plugin has no rasterization rate maps.
         // Bit 3: heap slots 1..5 are reserved for typed dummies (nvmtl_vk.c), a null resource id may be redirected to them.
-        { extern int nvmtl_typed_dummies_wanted(void);
-          if (setcaps) setcaps(3u | 4u | (nvmtl_typed_dummies_wanted() ? 8u : 0u)); }
-        if (!setcaps) nvlog("translate: no nvmtl_translate_set_caps in this translator — written textures stay R32f-declared (one channel)");
-        if (!xlate) { nvlog("translate: no nvmtl_translate symbol"); return; }
+        // Bit 4: a sampled image heap is actually bound to set 2.
+        if (xlate_setcaps) xlate_setcaps(caps);
+        nvlog("translate: device caps 0x%x",caps);
+        if (!xlate_setcaps) nvlog("translate: no nvmtl_translate_set_caps in this translator — written textures stay R32f-declared (one channel)");
         nvlog("translate: in-process AIR->SPIR-V library loaded");
     });
     return xlate != NULL;

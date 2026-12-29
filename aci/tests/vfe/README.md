@@ -1,11 +1,13 @@
 # Testes de regressão da VFE em IOSurface
 
-Execute como usuário comum no Acer. O teste usa o acelerador já iniciado a partir do estágio 7. Um processo novo carrega apenas o provedor escolhido. A camada de kernel e as bibliotecas de Vulkan e tradução continuam as da instalação atual. O programa não abre janelas, não captura a tela e não altera a instalação. Use o diretório deste arquivo como pasta atual. O segundo argumento deve ser uma pasta nova.
+Execute como usuário comum no Acer. O teste usa o acelerador já iniciado a partir do estágio 7. Um processo novo carrega apenas o provedor escolhido. A camada de kernel e o Vulkan continuam os da instalação atual. Por padrão, um provedor avulso usa o tradutor instalado. O programa não abre janelas, não captura a tela e não altera a instalação. Use o diretório deste arquivo como pasta atual. O segundo argumento deve ser uma pasta nova.
 
 ```sh
 /usr/bin/python3 -IB run.py /caminho/NVMTLDriverXe.bundle "$PWD/ensaio" --glass
 /usr/bin/python3 -IB run.py audit "$PWD/ensaio"
 ```
+
+Para testar em conjunto o plugin avulso e o tradutor compilados, acrescente `--translator /caminho/libnvmtl_translate.dylib`. O teste verifica assinatura, SHA-256, UUID e o caminho da imagem que resolveu o símbolo `nvmtl_translate` em cada processo. O mesmo argumento funciona em `tools/tests/gpu/archive.py`. Um bundle assinado deve permanecer intacto, por isso a substituição do tradutor exige um plugin avulso.
 
 Também aceita o arquivo Mach-O assinado. Para um arquivo solto, usa os auxiliares AIR instalados ou os da pasta indicada por `--helpers /caminho/Contents/MacOS`. Um bundle completo mantém a própria assinatura e usa os auxiliares adjacentes. O parâmetro opcional `--disable XEGFX_ACI_VFE` fornece o valor 0 só aos clientes de teste. Só use com uma variável que existe na revisão examinada e confira o efeito nos resultados. A verificação offline confere a completude e a consistência dos JSONs, sem requisitar uma GPU ou reexecutar comandos nativos.
 

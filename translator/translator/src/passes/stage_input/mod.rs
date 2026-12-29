@@ -857,7 +857,7 @@ pub(super) fn build_stage_input(
                 });
             let image_ty =
                 ctx.ty_image_ms(shape.dim, shape.arrayed, shape.comp, shape.multisampled);
-            if crate::passes::resources::bindless_all_on() && shape.dim != Dim::DimBuffer {
+            if ctx.sampled_texture_heap && shape.dim != Dim::DimBuffer {
                 if let Some(slot) = metal_texture_index.filter(|s| *s < 128) {
                     if crate::passes::resources::address_table_usable(ctx) {
                         bindings.push((

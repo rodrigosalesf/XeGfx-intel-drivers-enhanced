@@ -8833,7 +8833,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_pointer_check_matches_vulkan_validation() {
+    fn owned_pointer_check_is_stricter_than_the_pinned_validator() {
         let valid = module_with_blocks(vec![block(50, vec![inst(Op::Return, vec![])])]);
         let invalid = module_with_composite_instruction(Instruction::new(
             Op::ConstantNull,
@@ -8876,10 +8876,9 @@ mod tests {
             .expect("spirv-val must accept a null admitted by VariablePointers");
         let validation = crate::tools::spirv_val_bytes(&bytes(&invalid), &tmp);
         let _ = std::fs::remove_dir(&tmp);
-        assert!(
-            validation.is_err(),
-            "spirv-val must reject a Logical-addressing pointer null"
-        );
+        // SPIRV-Tools 0.13.3 admits a nullable logical pointer even without
+        // VariablePointers. Our own construction check above must still refuse it.
+        validation.expect("review the independent null-pointer guard if the validator changes");
     }
 
     #[test]
@@ -9208,7 +9207,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_derivative_execution_model_check_is_not_backed_by_vulkan_validation() {
+    fn owned_derivative_execution_model_check_matches_vulkan_validation() {
         let module = module_with_composite_instruction(Instruction::new(
             Op::Fwidth,
             Some(15),
@@ -9230,12 +9229,8 @@ mod tests {
         ));
         let validation = crate::tools::spirv_val_bytes(&bytes, &tmp);
         let _ = std::fs::remove_dir(&tmp);
-        assert!(
-            validation.is_ok(),
-            "spirv-val now rejects a derivative reachable from GLCompute, so the owned check has a \
-             second line of defence behind it; say so here rather than leaving this note stale: \
-             {validation:?}"
-        );
+        let error = validation.expect_err("compute derivatives require a derivative group mode");
+        assert!(error.contains("DerivativeGroup") && error.contains("GLCompute"), "{error}");
     }
 
     #[test]

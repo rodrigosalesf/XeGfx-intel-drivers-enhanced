@@ -881,7 +881,9 @@ fn pixel_linear_hw_coord(
     // recognition then read 45 words of a hard page where the exact blend, and the same models without the GPU, read 51
     // (G15 5530, 16/12: swapping only the six shaders this touches moved the result both ways). The 2.2x above is
     // NVIDIA's; the same OCR run showed no clear difference here. NVMTL_PIXEL_HW_FILTER=1 turns the hardware filter on.
-    if std::env::var_os("NVMTL_PIXEL_HW_FILTER").is_none() {
+    if std::env::var("NVMTL_PIXEL_HW_FILTER").as_deref() != Ok("1")
+        || std::env::var_os("NVMTL_NO_PIXEL_HW_FILTER").is_some()
+    {
         return None;
     }
     if sampler_state.address_mode_s != SamplerAddressMode::ClampToEdge

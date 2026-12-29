@@ -1006,3 +1006,34 @@ fn native_ray_instance_user_id_table_refuses_a_real_buffer_collision() {
     .unwrap_err();
     assert!(error.contains("31") && error.contains("collid"), "{error}");
 }
+
+#[test]
+fn negotiated_sampled_heap_reflects_both_descriptor_sets() {
+    use metal2vulkan::reflect::{BINDLESS_HEAP_BINDING, BINDLESS_HEAP_SET, BINDLESS_HEAP_SLOTS};
+    for heap in [false, true] {
+        let options = TransformOptions {
+            sampled_texture_heap: heap,
+            typed_dummy_slots: heap,
+            ..Default::default()
+        };
+        let (spv, r) = translate_sanitized_native_reflected(
+            SAMPLER_LESS_TEXTURE_READ, Stage::Kernel, &scratch("xe_heap"), options,
+        ).expect("texture read translates in both modes");
+        let declared = bindings_the_module_declares(&spv);
+        let location = (BINDLESS_HEAP_SET, BINDLESS_HEAP_BINDING);
+        assert_eq!(declared.contains(&location), heap);
+        assert_eq!(r.descriptor_heaps.len(), usize::from(heap));
+        if heap {
+            let info = &r.descriptor_heaps[0];
+            assert_eq!((info.location.set, info.location.binding), location);
+            assert_eq!(info.location.count, BINDLESS_HEAP_SLOTS);
+            assert_eq!(info.views.len(), 1);
+            assert!(info.views[0].arrayed);
+            assert_eq!(info.views[0].dimension, TextureDimension::D2);
+            assert!(r.bindings.iter().any(|b| b.kind == ResourceKind::BufferAddressTable));
+        }
+        let mut reported = bindings_reflection_reports(&r);
+        reported.extend(r.descriptor_heaps.iter().map(|h| (h.location.set,h.location.binding)));
+        assert!(declared.is_subset(&reported), "all physical bindings must be reported");
+    }
+}

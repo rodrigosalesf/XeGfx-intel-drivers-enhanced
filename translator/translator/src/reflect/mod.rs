@@ -6,13 +6,16 @@ use crate::meta::{
 use crate::spirv_module::Module;
 
 mod footprint;
+mod heap;
+pub use heap::DescriptorHeap;
+use heap::heap_capacity;
 mod nonwritable;
 
 pub(crate) fn decorate_unwritten_descriptors(module: &mut Module) {
     nonwritable::decorate_unwritten_descriptors(module);
 }
 
-pub const REFLECTION_VERSION: u32 = 56;
+pub const REFLECTION_VERSION: u32 = 57;
 
 pub const RAY_INSTANCE_USER_ID_TABLE_BINDING: u32 = 31;
 
@@ -1334,6 +1337,10 @@ impl EmittedImage {
 }
 
 fn descriptor_binding_of(module: &Module, variable: spirv::Word) -> Option<u32> {
+    descriptor_decoration(module, variable, spirv::Decoration::Binding)
+}
+
+fn descriptor_decoration(module: &Module, variable: spirv::Word, kind: spirv::Decoration) -> Option<u32> {
     module.annotations.iter().find_map(|annotation| {
         match (
             annotation.class.opcode,
@@ -1344,9 +1351,9 @@ fn descriptor_binding_of(module: &Module, variable: spirv::Word) -> Option<u32> 
             (
                 spirv::Op::Decorate,
                 Some(crate::spirv_module::Operand::IdRef(target)),
-                Some(crate::spirv_module::Operand::Decoration(spirv::Decoration::Binding)),
+                Some(crate::spirv_module::Operand::Decoration(decoration)),
                 Some(crate::spirv_module::Operand::LiteralBit32(binding)),
-            ) if *target == variable => Some(*binding),
+            ) if *target == variable && *decoration == kind => Some(*binding),
             _ => None,
         }
     })
@@ -1365,6 +1372,9 @@ pub struct SamplePositionPushConstantRange {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShaderReflection {
     pub reflection_version: u32,
+    /// Physical Vulkan heap bindings, separate from Metal argument indices.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub descriptor_heaps: Vec<DescriptorHeap>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub descriptor_layout: DescriptorLayout,
     pub stage: ShaderStage,
@@ -1582,6 +1592,15 @@ impl ShaderReflection {
     }
 
     pub fn validate_descriptor_abi(&self) -> Result<(), String> {
+        for heap in &self.descriptor_heaps {
+            let loc = heap.location;
+            if loc.set != BINDLESS_HEAP_SET || loc.set == self.descriptor_layout.set
+                || heap_capacity(loc.binding) != Some(loc.count)
+                || (loc.binding == BINDLESS_SAMPLER_BINDING) != heap.views.is_empty()
+            {
+                return Err("reflection: inconsistent descriptor heap".to_string());
+            }
+        }
         self.descriptor_layout
             .validate()
             .map_err(|error| error.to_string())?;
@@ -1927,6 +1946,11 @@ impl ShaderReflection {
             let Some(variable) = instruction.result_id else {
                 continue;
             };
+            if descriptor_decoration(module, variable, spirv::Decoration::DescriptorSet)
+                != Some(self.descriptor_layout.set)
+            {
+                continue;
+            }
             let Some(binding) = descriptor_binding_of(module, variable) else {
                 continue;
             };
@@ -2107,6 +2131,8 @@ impl ShaderReflection {
             .iter()
             .filter(|instruction| instruction.class.opcode == spirv::Op::Variable)
             .filter_map(|instruction| instruction.result_id)
+            .filter(|variable| descriptor_decoration(module, *variable, spirv::Decoration::DescriptorSet)
+                == Some(self.descriptor_layout.set))
             .filter_map(|variable| descriptor_binding_of(module, variable))
             .filter(|binding| self.descriptor_layout.synthetic.contains(*binding))
             .filter(|binding| {
@@ -2327,6 +2353,7 @@ impl ShaderReflection {
             .collect();
         ShaderReflection {
             reflection_version: REFLECTION_VERSION,
+            descriptor_heaps: Vec::new(),
             descriptor_layout: DescriptorLayout::default(),
             stage: ShaderStage::Fragment,
             entry_point: entry_point.map(str::to_string),
@@ -2514,6 +2541,7 @@ impl ShaderReflection {
             .collect();
         ShaderReflection {
             reflection_version: REFLECTION_VERSION,
+            descriptor_heaps: Vec::new(),
             descriptor_layout: DescriptorLayout::default(),
             stage: if is_tessellation {
                 ShaderStage::TessellationEvaluation
@@ -2735,6 +2763,7 @@ impl ShaderReflection {
         );
         ShaderReflection {
             reflection_version: REFLECTION_VERSION,
+            descriptor_heaps: Vec::new(),
             descriptor_layout: DescriptorLayout::default(),
             stage: ShaderStage::Kernel,
             entry_point: entry_point.map(str::to_string),

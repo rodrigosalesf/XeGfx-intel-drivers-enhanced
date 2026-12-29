@@ -173,6 +173,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                } nvk_cmdbuf;
 int  nvmtl_vk_init(void);
 int  nvmtl_xe_vfe_enabled(void);
+unsigned nvmtl_vk_translation_caps(void);
 int nvmtl_vk_sample_positions_backend(void);
 int nvmtl_vk_sample_positions_default(uint32_t count, nvmtl_sample_pattern *out);
 int  nvmtl_vk_cmd_abandon(nvk_cmdbuf *c);

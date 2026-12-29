@@ -2,10 +2,6 @@ use super::*;
 
 pub(crate) const ADDRESS_TABLE_SELF_BASE: u32 = 32;
 pub(crate) const TEXTURE_INDEX_BASE: u32 = 64;
-pub(crate) fn bindless_all_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !matches!(std::env::var("NVMTL_NO_BINDLESS_ALL").as_deref(), Ok(v) if !v.is_empty() && v != "0"))
-}
 fn existing_address_table(ctx: &mut Ctx) -> Option<(Word, Word, Option<Word>)> {
     let layout = ctx.descriptor_layout;
     let want = layout.synthetic.start;

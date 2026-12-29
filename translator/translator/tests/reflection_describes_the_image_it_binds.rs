@@ -330,3 +330,18 @@ fn public_fixtures() -> Vec<PathBuf> {
     paths.sort();
     paths
 }
+
+#[test]
+fn multiple_image_types_share_a_heap_binding_without_losing_views() {
+    let opts = TransformOptions { sampled_texture_heap: true, ..Default::default() };
+    let (spv, r) = metal2vulkan::translate_sanitized_native_reflected(
+        TEXTURE_SHAPE_GRAMMAR, Stage::Kernel, &std::env::temp_dir(), opts,
+    ).expect("translate mixed heap image types");
+    assert!(!spv.is_empty());
+    assert_eq!(r.descriptor_heaps.len(), 1);
+    let views = &r.descriptor_heaps[0].views;
+    assert_eq!(views.len(), 3);
+    assert!(views.iter().any(|v| v.dimension == TextureDimension::D3 && !v.arrayed));
+    assert!(views.iter().any(|v| v.dimension == TextureDimension::D2 && v.arrayed));
+    assert!(views.iter().any(|v| v.dimension == TextureDimension::D1 && !v.arrayed));
+}
