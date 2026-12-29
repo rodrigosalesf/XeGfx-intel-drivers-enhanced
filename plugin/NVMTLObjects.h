@@ -108,9 +108,20 @@ void nvmtl_note_compile_dylibs(id lib, NSArray *libraries);
 id nvmtl_new_dylib(id<MTLLibrary> lib, NSError **err);
 id nvmtl_new_dylib_url(NSURL *url, NSError **err);
 id nvmtl_new_binary_archive(MTLBinaryArchiveDescriptor *d, NSError **err);
-NSString *nvmtl_archive_refusal(NSArray *archives, NSString *key);
-NSString *nvmtl_archive_key_compute(id<MTLFunction> f);
-NSString *nvmtl_archive_key_render(MTLRenderPipelineDescriptor *d);
+// One use per synchronous build. No global "current archive", even for parallel PSOs.
+@class NVMTLBinaryArchive;
+@interface XeArchiveUse : NSObject {
+@public
+    NSArray<NSData *> *_modules;
+    void *_native;
+    NVMTLBinaryArchive *_owner;
+    BOOL _record, _strict;
+    NSString *_key;
+}
+- (BOOL)select:(NSArray<NSData *> *)modules descriptor:(id)desc error:(NSError **)err;
+- (BOOL)finish:(NSError **)err;
+@end
+XeArchiveUse *xe_archive_use(id desc, MTLPipelineOption options, NVMTLBinaryArchive *writer);
 static inline uint32_t nvmtl_vk_layers_for_desc(uint32_t t, uint32_t n, uint32_t depth) { return t == 7 ? (depth ? depth : 1u) : nvmtl_vk_layers_for_type(t, n); }
 
 @interface NVMTLArgumentEncoder : NSObject <MTLArgumentEncoder> {

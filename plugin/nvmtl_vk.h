@@ -459,6 +459,14 @@ typedef struct { uint32_t ncol, cfmts[NVMTL_NCOL], has_depth, dfmt, samples, vie
 uint32_t nvmtl_vk_multiview_views(void);
 int  nvmtl_vk_pipeline_create_rt(const void *vs, size_t vn, const void *fs, size_t fn, const nvk_rt *rt, const void *vin, uint32_t samples,
                                  const nvk_tess_desc *td, void *out);
+int  nvmtl_vk_pipeline_create_rt_cached(const void *vs, size_t vn, const void *fs, size_t fn, const nvk_rt *rt,
+                                        const void *vin, uint32_t samples, const nvk_tess_desc *td, void *out, void *cache);
+int  nvmtl_vk_compute_pipeline_create_cached(const void *cs, size_t n, nvk_pipeline *out, void *cache);
+void *xe_cache_new(const void *bytes, size_t length, uint32_t *driver);
+void *xe_cache_copy(void *cache, size_t *length);
+void xe_cache_destroy(void *cache);
+void xe_cache_consumed(size_t count);
+
 void nvmtl_vk_pipeline_try_gl_uniform(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vi, uint32_t fi,
                                      const nvk_rt *rt, const void *vin, uint32_t samples, nvk_pipeline *base);
 int  nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p);

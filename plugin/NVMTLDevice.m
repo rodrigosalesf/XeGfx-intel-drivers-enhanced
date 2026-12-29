@@ -2711,6 +2711,10 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
     // </wtl>
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err {
+    return [self xeRender:d options:0 record:nil error:err];
+}
+- (id<MTLRenderPipelineState>)xeRender:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
+                               record:(NVMTLBinaryArchive *)writer error:(NSError **)err {
     if (err) *err = nil;
     // Work on a copy: some descriptor getters (vertexLinkedFunctions, ...) create their object on first read, and the
     // caller's descriptor then no longer equals a fresh one. Apple's GL keys its built-in (blit) pipelines by the
@@ -2847,7 +2851,14 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
     }
     // a descriptor without rasterSampleCount answers the older sampleCount message, sent by name since that property is deprecated
     uint32_t rsc = (uint32_t)([d respondsToSelector:@selector(rasterSampleCount)] ? d.rasterSampleCount : ((NSUInteger (*)(id, SEL))objc_msgSend)(d, @selector(sampleCount))); if (!rsc) rsc = 1;
-    NSData *flk = nvmtl_varying_link(vf, ffx); const void *fsb = flk ? flk.bytes : ffx->_spirv.bytes; size_t fsl = flk ? flk.length : ffx->_spirv.length;
+    NSData *vs = vf->_spirv, *fs = nvmtl_varying_link(vf, ffx) ?: ffx->_spirv;
+    XeArchiveUse *archive = xe_archive_use(d, options, writer);
+    if (archive) {
+        if (![archive select:@[vs,fs] descriptor:d error:err]) return nil;
+        vs = archive->_modules[0]; fs = archive->_modules[1];
+    }
+    void *native = archive ? archive->_native : NULL;
+    const void *fsb = fs.bytes; size_t fsl = fs.length;
     uint32_t tpt = 0, tcps = 0; int prc;
     if (nvmtl_spirv_tess_info(vf->_spirv.bytes, vf->_spirv.length, &tpt, &tcps)) {
         if (NVMTL_SINCE(10.12, NSUInteger, d.tessellationFactorFormat, MTLTessellationFactorFormatHalf) != MTLTessellationFactorFormatHalf)
@@ -2868,17 +2879,18 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
         nvk_tess_desc td = { tpt, n, (uint32_t)NVMTL_SINCE(10.12, NSUInteger, d.tessellationPartitionMode, 0), (uint32_t)NVMTL_SINCE(10.12, NSUInteger, d.tessellationOutputWindingOrder, 0),
             (uint32_t)NVMTL_SINCE(10.12, NSUInteger, d.tessellationFactorStepFunction, 0), NVMTL_SINCE(10.12, BOOL, d.isTessellationFactorScaleEnabled, NO) ? 1u : 0u, (uint32_t)NVMTL_SINCE(10.12, NSUInteger, d.tessellationControlPointIndexType, 0),
             mf, rl ? rl.intValue : -1 };
-        prc = nvmtl_vk_pipeline_create_rt(vf->_spirv.bytes, vf->_spirv.length, fsb, fsl, &rt, vin.nattr ? &vin : NULL, rsc, &td, &ps->_p);
+        prc = nvmtl_vk_pipeline_create_rt_cached(vs.bytes, vs.length, fsb, fsl, &rt, vin.nattr ? &vin : NULL, rsc, &td, &ps->_p, native);
     } else {
-        prc = nvmtl_vk_pipeline_create_rt(vf->_spirv.bytes, vf->_spirv.length, fsb, fsl, &rt, vin.nattr ? &vin : NULL, rsc, NULL, &ps->_p);
+        prc = nvmtl_vk_pipeline_create_rt_cached(vs.bytes, vs.length, fsb, fsl, &rt, vin.nattr ? &vin : NULL, rsc, NULL, &ps->_p, native);
         if (!prc)
-            nvmtl_vk_pipeline_try_gl_uniform(vf->_spirv.bytes, vf->_spirv.length, fsb, fsl,
+            nvmtl_vk_pipeline_try_gl_uniform(vs.bytes, vs.length, fsb, fsl,
                 nvmtl_gl_uniform_index(vf), nvmtl_gl_uniform_index(ff),
                 &rt, vin.nattr ? &vin : NULL, rsc, &ps->_p);
     }
     if (prc) {
         nvlog("pipeline FAILED: %s / %s — see the vk: line above for the VkResult", vf->_fname.UTF8String ?: "?", ff->_fname.UTF8String ?: "?");
         return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: vkCreateGraphicsPipelines FAILED (%@ / %@)", vf->_fname, ff->_fname]); }
+    if (archive && ![archive finish:err]) return nil;
     nvlog("newRenderPipelineStateWithDescriptor: -> %p (VkPipeline from %lu+%lu B of SPIR-V)",
           (__bridge void *)ps, (unsigned long)vf->_spirv.length, (unsigned long)ff->_spirv.length); nvmtl_render_keep_linked(ps, vf, ff);
           if (NVMTL_SINCE(10.14, BOOL, d.supportIndirectCommandBuffers, NO)) nvmtl_icb_register_pipeline(ps, NO);
@@ -2887,11 +2899,7 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)o
                                                           reflection:(MTLAutoreleasedRenderPipelineReflection *)r error:(NSError **)err {
     d = nvmtl_gl_rewrite_descriptor(d, err); if (!d) { if (r) *r = nil; return nil; }
-    if (o & MTLPipelineOptionFailOnBinaryArchiveMiss) {
-        NSString *why = nvmtl_archive_refusal(NVMTL_SINCE(11.0, NSArray *, d.binaryArchives, nil), nvmtl_archive_key_render(d));
-        if (why) { if (r) *r = nil; return nvmtl_fail(err, why); }
-    }
-    id<MTLRenderPipelineState> ps = [self newRenderPipelineStateWithDescriptor:d error:err];
+    id<MTLRenderPipelineState> ps = [self xeRender:d options:o record:nil error:err];
     if (r) *r = ps ? (MTLRenderPipelineReflection *)nvmtl_render_reflection(d) : nil;
     if (r && *r) nvmtl_gl_tag_reflection(*r, d);
     return ps;
@@ -3054,11 +3062,14 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 }
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
                                                           reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)err {
+    return [self xeCompute:d options:o reflection:r record:nil error:err];
+}
+- (id<MTLComputePipelineState>)xeCompute:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
+                              reflection:(MTLAutoreleasedComputePipelineReflection *)r
+                                  record:(NVMTLBinaryArchive *)writer error:(NSError **)err {
     nvmtl_log_compute_descriptor(d);
-    if (o & MTLPipelineOptionFailOnBinaryArchiveMiss) {
-        NSString *why = nvmtl_archive_refusal(NVMTL_SINCE(11.0, NSArray *, d.binaryArchives, nil), nvmtl_archive_key_compute(d.computeFunction));
-        if (why) { if (r) *r = nil; return nvmtl_fail(err, why); }
-    }
+    if (writer || (o & MTLPipelineOptionFailOnBinaryArchiveMiss) || NVMTL_SINCE(11.0, NSArray *, d.binaryArchives, nil).count)
+        d = [d copy];
     NSError *le = nil; id<MTLFunction> kfn = nvmtl_link_kernel(d, &le);
     if (!kfn) { if (err) *err = le; if (r) *r = nil; return nil; }
     MTLStageInputOutputDescriptor *stageIn = NVMTL_SINCE(10.12, MTLStageInputOutputDescriptor *, d.stageInputDescriptor, nil);
@@ -3069,7 +3080,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     }
     NSString *tgWhy = nvmtl_tg_mismatch(kfn, NVMTL_SINCE(10.14, NSUInteger, d.maxTotalThreadsPerThreadgroup, 0), "compute pipeline");
     if (tgWhy) { if (r) *r = nil; return nvmtl_fail(err, tgWhy); }
-    id<MTLComputePipelineState> ps = [self newComputePipelineStateWithFunction:kfn error:err];
+    id<MTLComputePipelineState> ps = [self xeKernel:kfn descriptor:d archive:xe_archive_use(d,o,writer) error:err];
     if ([(id)ps isKindOfClass:[NVMTLComputePipelineState class]]) { ((NVMTLComputePipelineState *)ps)->_icb = NVMTL_SINCE(11.0, BOOL, d.supportIndirectCommandBuffers, NO);
         if (NVMTL_SINCE(11.0, BOOL, d.supportIndirectCommandBuffers, NO)) nvmtl_icb_register_pipeline(ps, YES);
         ((NVMTLComputePipelineState *)ps)->_askT = NVMTL_SINCE(10.14, NSUInteger, d.maxTotalThreadsPerThreadgroup, 0);
@@ -3220,6 +3231,10 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     return s; }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)err {
+    return [self xeKernel:fn descriptor:nil archive:nil error:err];
+}
+- (id<MTLComputePipelineState>)xeKernel:(id<MTLFunction>)fn descriptor:(MTLComputePipelineDescriptor *)d
+                               archive:(XeArchiveUse *)archive error:(NSError **)err {
     if (err) *err = nil;
     if (nvmtl_vk_init()) return nvmtl_fail(err, @"newComputePipelineState: Vulkan is not up in this process");
     if (fn && ![(id)fn isKindOfClass:[NVMTLFunction class]])
@@ -3244,6 +3259,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     // instead of a Vulkan pipeline, which is then never built for it.
     id sass = f ? (f->_sassKernel ?: nvmtl_sass_kernel_for_function(f)) : nil;
     if (sass && f.functionType == MTLFunctionTypeKernel) {
+        if (archive && (archive->_strict || archive->_record)) return nvmtl_fail(err,@"Vulkan archive cannot hold machine-code-only kernels");
         NVMTLComputePipelineState *ps = [NVMTLComputePipelineState new];
         ps->_function = f; ps->_attrT = nvmtl_air_max_tg(f); ps->_sassKernel = sass; ps->_sassOnly = YES;
         nvlog("newComputePipelineStateWithFunction: %s -> %p from compiled machine code",
@@ -3281,8 +3297,14 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     ps->_function = f;
     nvmtl_pipeline_key_log(f, "kernel", &ps->_p);
     ps->_attrT = nvmtl_air_max_tg(f);
-    if (nvmtl_vk_compute_pipeline_create(f->_spirv.bytes, f->_spirv.length, &ps->_p)) {
+    NSData *cs = f->_spirv;
+    if (archive) {
+        if (![archive select:@[cs] descriptor:d error:err]) return nil;
+        cs = archive->_modules[0];
+    }
+    if (nvmtl_vk_compute_pipeline_create_cached(cs.bytes, cs.length, &ps->_p, archive ? archive->_native : NULL)) {
         return nvmtl_fail(err, @"newComputePipelineState: vkCreateComputePipelines FAILED"); }
+    if (archive && ![archive finish:err]) return nil;
     if (g_app_edit_last) {
         objc_setAssociatedObject(ps, &g_app_edit_ps_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         nvlog("profile: %s: edited kernel %s (module %08x -> %08x)", g_app_profile->exe, f->_fname.UTF8String,
