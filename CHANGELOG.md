@@ -9,6 +9,19 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
   before changing only dithering and rounding fields. It keeps 8/10-bit panels on their original policy.
   `debug.xefb_visual` reports the last check. Writing zero to the existing pipe control restores saved fields.
   A synthetic Acer joins the display simulation. Lab runs do not qualify a kernel for boot.
+- Fixed stale writes when compute encoders reuse writable IOSurface views on the 46A3.
+  Added offline readback comparisons for bindings, layers, alpha and sRGB.
+- Validated the Tahoe Metal 4 feedback dispatcher before use. Grouped commits aggregate
+  completion and errors and notify the registered queue once.
+- Added versioned binary archives with validated compute, vertex and fragment SPIR-V
+  and a Vulkan pipeline cache. The two-process test checks native cache feedback and readback.
+- Negotiated the sampled texture heap and formatless access with Vulkan. Reflection
+  records the shared heap views. Shader cache identities include the negotiated modes.
+  Restored public translator fixtures and pinned the exported translator ABI.
+- Validated the two video planes, aligned the requested IOSurface allocation for the
+  opt-in direct output path, bounded Vulkan host imports and checked encoder inputs.
+  Video tests report which local decoder and encoder actually ran.
+- See [continuar.md](continuar.md) for the remaining hardware qualification and test commands.
 
 ## rodgod-rr 0.3.2 (not released yet; 0.3.2-beta.2 is a pre-release of it)
 
