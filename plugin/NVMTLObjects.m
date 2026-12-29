@@ -6734,6 +6734,9 @@ static void nvmtl_g79_flush(NVMTLCommandBuffer *cb) {
     NVMTLComputePipelineState *_e78VarFor, *_e78VarSel;
     NSUInteger _e78NDisp; BOOL _e78Concurrent, _e78Loose;
     BOOL _g79Bar;
+@private
+    // A nil cache means the encoder has never seen an eligible IOSurface.
+    NSMutableDictionary<NSNumber *, NVMTLTexture *> *_vfeBindings;
 }
 @end
 enum { NVMTL_E78_RING = 64 * 1024, NVMTL_E78_RING_ALIGN = 256, NVMTL_E78_RING_MAX = 16 * 1024 };
@@ -7127,6 +7130,38 @@ static int nvmtl_misaligned_copy_on(void) {
     if (on < 0) { const char *e = getenv("NVMTL_MISALIGNED_BUFFER_COPY"); on = e && *e && *e != '0'; }
     return on;
 }
+// VFE 46A3: the sampled texture and its writable storage image need not be the
+// same object. Only an identity view may borrow the root's whole-image twin.
+// Cache aliases (nil viewParent), sliced, swizzled and reinterpreted views,
+// scanout and explicitly read-only owners must keep their original policy.
+static NVMTLTexture *nvmtl_vfe_owner(NVMTLTexture *t, NSUInteger index) {
+    if (!t || !t->_surf || t->_stex || index >= 128 || t->_plane || t->_fbo ||
+        t->_hasSwz || t->_swzView || t->_tbView || t->_baseLevel || t->_baseSlice) return nil;
+    NVMTLTexture *r = t->_parent ?: t;
+    if (!r->_hostImg || r->_stex || r->_usage != MTLTextureUsageUnknown ||
+        r->_tiledX || r->_plane || r->_fbo || r->_hasSwz || r->_swzView || r->_tbView ||
+        (r->_ropt & MTLResourceStorageModeMask) != MTLResourceStorageModeShared ||
+        (r->_fmt != MTLPixelFormatBGRA8Unorm && r->_fmt != MTLPixelFormatRGBA8Unorm)) return nil;
+    if (t != r && (t->_viewParent != r || t->_surf != r->_surf || t->_fmt != r->_fmt ||
+                   t->_viewType != MTLTextureType2D || t->_viewSlices != 1 || t->_mips != 1)) return nil;
+    const nvk_image *im = &r->_i;
+    if (!im->linear || im->mtl_type != MTLTextureType2D || im->bpp != 4 ||
+        im->mips > 1 || im->layers > 1 || im->samples > 1 || !nvmtl_xe_vfe_enabled() ||
+        IOSurfaceGetPlaneCount(r->_surf) > 1) return nil;
+    return r;
+}
+
+// A dispatch already published all active twins. A detached one must not
+// overwrite a later writer to the same pages. Resources still live in the
+// command buffer until completion. A second writable slot keeps the twin live.
+static void nvmtl_vfe_retire(NVMTLCommandBuffer *cb, NSDictionary<NSNumber *, NVMTLTexture *> *bindings,
+                             NVMTLFunction *fn, NVMTLTexture *old) {
+    if (![cb->_stTwins containsObject:old]) return;
+    for (NSNumber *slot in bindings)
+        if (bindings[slot] == old && nvmtl_function_writes_texture(fn, slot.unsignedIntegerValue)) return;
+    [cb->_stTwins removeObject:old];
+}
+
 @implementation NVMTLComputeCommandEncoder
 - (unsigned long long)globalTraceObjectID { return nvmtl_global_trace_id(self); }
 static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said && st) { said = YES;
@@ -7190,8 +7225,22 @@ static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said &&
     return selected;
 }
 static int nvmtl_zprobe_on(void);
-- (void)setComputePipelineState:(id<MTLComputePipelineState>)ps { NVPROF(NVP2_ENC); _ps = (NVMTLComputePipelineState *)ps; nvmtl_retain_resource(_cb, ps);
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)ps { NVPROF(NVP2_ENC);
+    NVMTLFunction *previous = _vfeBindings && _ps ? _ps->_function : nil;
+    _ps = (NVMTLComputePipelineState *)ps; nvmtl_retain_resource(_cb, ps);
     if (nvmtl_hz_mode()) nvmtl_hz_compute_writes(_cb, _ps);
+    if (_vfeBindings) {
+        NVMTLFunction *fn = _ps ? _ps->_function : nil;
+        if (previous != fn) for (NSNumber *slot in _vfeBindings) {
+            const NSUInteger i = slot.unsignedIntegerValue;
+            const BOOL writes = nvmtl_function_writes_texture(fn, i);
+            if (writes == nvmtl_function_writes_texture(previous, i)) continue;
+            NVMTLTexture *r = _vfeBindings[slot];
+            if (!writes) nvmtl_vfe_retire(_cb, _vfeBindings, fn, r);
+            nvmtl_hz_bind_storage(&_cb->_c, [r nvi], nvmtl_hz_untracked_tex(r), NVMTL_SET_VERTEX,
+                                  (uint32_t)i, nvmtl_storage_view_for(_cb, r, writes));
+        }
+    }
     if (ps && nvmtl_zprobe_on())
         nvlog("ZENC setPipeline %s  tew=%lu maxT=%lu staticTG=%lu",
               _ps && _ps->_function ? _ps->_function->_fname.UTF8String : "?",
@@ -7354,17 +7403,41 @@ static void nvmtl_zprobe_drain(void) {
         if (!_sassTextures) _sassTextures = [NSMutableDictionary new];
         if (nt) _sassTextures[@(i)] = nt; else [_sassTextures removeObjectForKey:@(i)];
     }
-    if (!nt) { nvlog("compute setTexture: nil at %lu", (unsigned long)i); return; }
-    if (nt->_parent && nt->_baseLevel) nt->_parent->_mipsWritten = YES;
-    nvmtl_zprobe_record(nt, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, (unsigned)i, nt->_stex ? 1u : 0u);
-    nvmtl_retain_resource(_cb, nt);
-    nvmtl_surface_in_for_cb(_cb, nt); if (nt->_stex) nvmtl_surf_dirty(_cb, nt);
-    if (nt->_tbView) nvmtl_hz_bind_texel(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
-    else {
-    if (nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, [nt nvi], nt->_stex)) { nvlog("compute setTexture: image layout preparation refused"); return; }
-    if (nvmtl_hz_bind_texture(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_VERTEX, (uint32_t)i, [nt nvsampleview])) nvlog("compute setTexture: bind FAILED");
-    nvmtl_hz_bind_storage(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_VERTEX, (uint32_t)i, nvmtl_storage_view_for(_cb, nt, nt->_stex || nvmtl_function_writes_texture(_ps ? _ps->_function : nil, i)));
+    // Refused layout transitions must leave the old binding intact.
+    if (nt) {
+        if (nt->_parent && nt->_baseLevel) nt->_parent->_mipsWritten = YES;
+        nvmtl_zprobe_record(nt, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, (unsigned)i, nt->_stex ? 1u : 0u);
+        nvmtl_retain_resource(_cb, nt);
+        nvmtl_surface_in_for_cb(_cb, nt); if (nt->_stex) nvmtl_surf_dirty(_cb, nt);
+        if (!nt->_tbView && nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, [nt nvi], nt->_stex)) {
+            nvlog("compute setTexture: image layout preparation refused"); return;
+        }
     }
+    NVMTLTexture *owner = nvmtl_vfe_owner(nt, i);
+    if (_vfeBindings || owner) {
+        NSNumber *slot = @(i);
+        NVMTLTexture *old = _vfeBindings[slot];
+        if (old != owner) {
+            if (!_vfeBindings) _vfeBindings = [NSMutableDictionary new];
+            _vfeBindings[slot] = owner; // nil removes the slot
+            if (old) nvmtl_vfe_retire(_cb, _vfeBindings, _ps ? _ps->_function : nil, old);
+            if (!nt) {
+                nvmtl_vk_bind_texture_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, NULL);
+                nvmtl_vk_bind_storage_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, NULL);
+                return;
+            }
+        }
+    }
+    if (!nt) { nvlog("compute setTexture: nil at %lu", (unsigned long)i); return; }
+    if (nt->_tbView) {
+        nvmtl_hz_bind_texel(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
+        return;
+    }
+    if (nvmtl_hz_bind_texture(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_VERTEX, (uint32_t)i, [nt nvsampleview]))
+        nvlog("compute setTexture: bind FAILED");
+    const BOOL writes = nt->_stex || nvmtl_function_writes_texture(_ps ? _ps->_function : nil, i);
+    nvmtl_hz_bind_storage(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_VERTEX,
+                          (uint32_t)i, nvmtl_storage_view_for(_cb, owner ?: nt, writes));
 }
 - (void)nvmtlE78Barrier:(BOOL)indirect {
     int kind;
@@ -7618,7 +7691,8 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     for (NSUInteger k = 0; k < r.length; k++) if (b[k]) [self setBuffer:b[k] offset:offs ? offs[k] : 0 atIndex:r.location + k];
 }
 - (void)setTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r { NVPROF(NVP2_ENC);
-    for (NSUInteger k = 0; k < r.length; k++) if (t[k]) [self setTexture:t[k] atIndex:r.location + k];
+    for (NSUInteger k = 0; k < r.length; k++)
+        if (t[k] || (_vfeBindings && _vfeBindings[@(r.location + k)])) [self setTexture:t[k] atIndex:r.location + k];
 }
 - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])ss withRange:(NSRange)r { NVPROF(NVP2_ENC);
     for (NSUInteger k = 0; k < r.length; k++) [self setSamplerState:ss[k] atIndex:r.location + k];
@@ -7696,6 +7770,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     } else if (_e78Loose || _g79Bar) { if (nvmtl_hz_mode() != 1) { nvmtl_hz_shadow(1); nvmtl_vk_barrier_site(NVMTL_BARS_ENCODER_END); nvmtl_vk_cmd_barrier(&_cb->_c); nvmtl_hz_shadow(0); } _e78Loose = NO; _g79Bar = NO; nvmtl_enc78_count(E78C_ENDFULL, 1); }
     nvmtl_g79_census();
     nvmtl_hz_encoder_end(&_cb->_c);
+    _vfeBindings = nil;
     [_cb->_stTwins removeAllObjects];   // the next encoder copies each twin in again
     _cb->_nEnd++; nvmtl_enc78_census();
     // The command buffer holds every resource until the GPU is done; the encoder's own binding tables are dead after

@@ -6,6 +6,7 @@
 
 #include <syslog.h>
 #include "xg_env.h"
+#include "../aci/aci_target.h"
 #include "nvmtl_game_priority.h"
 #include "nvmtl_devtmp.h"
 #include "nvmtl_avail.h"
@@ -148,6 +149,10 @@ static inline const char *nvmtl_icd_lib_path(void) {
 
 static void *g_lib;
 static int g_sample_loader_unwrapped;
+// Initialized once before the device becomes available. Match the physical
+// device, not an IORegistry compatibility ID. Allow a per-process A/B test.
+static int g_xe_vfe;
+int nvmtl_xe_vfe_enabled(void) { return g_xe_vfe; }
 static VkInstance g_inst; static VkPhysicalDevice g_pdev; static VkDevice g_dev; static VkQueue g_queue;
 static int (*pxe_set_priority)(VkDevice, int);   // XeGfx's ANV only
 static void (*pxe_set_points)(int);
@@ -1255,6 +1260,8 @@ static int nvmtl_vk_initialize(void)
     nvlog("vk: pdev %u physical device(s) through this ICD (VkResult %d)", n, (int)er);
     VkPhysicalDevice pds[8]; if (n > 8) n = 8; pvkEnumeratePhysicalDevices(g_inst, &n, pds); g_pdev = pds[0];
     VkPhysicalDeviceProperties pp; pvkGetPhysicalDeviceProperties(g_pdev, &pp);
+    const char *xe_vfe = getenv("XEGFX_ACI_VFE");
+    g_xe_vfe = aci_target(pp.vendorID, pp.deviceID) && (!xe_vfe || strcmp(xe_vfe, "0"));
     if (pp.vendorID == 0x10de) {
         g_cbuf_limit = pp.limits.maxUniformBufferRange < 65536u ? pp.limits.maxUniformBufferRange : 65536u;
         g_cbuf_alignment = pp.limits.minUniformBufferOffsetAlignment;
@@ -8415,7 +8422,7 @@ static int nvmtl_scr_pass(nvk_cmdbuf *c, const nvk_pass *ps, const nvk_pipeline 
     if (on >= 3 && fresh) nvmtl_at_start(c, t, !clears);
     if (on >= 3 && clears) c->at_clr += (uint64_t)t->w * t->h;
     if (!c->scr && !c->scr_e && !c->scr_off && c->scr_first && !c->self_early && c->nlshs < 8 && (on == 2 || (on >= 3 ? c->at_use || on == 5 : clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < atomic_load(&g_scr_until)))) {
-        VkCommandBuffer cb = VK_NULL_HANDLE; const VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, (VkCommandPool)c->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
+        void *cb = NULL; const VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, (VkCommandPool)c->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
         nvmtl_lsh_entry *e = nvmtl_lsh_get(t->fmt, t->bpp, t->w, t->h);
         if (e) c->lshs[c->nlshs++] = e;
         if (e && nvmtl_opaque_AllocateCommandBuffers(g_dev, &ai, &cb) == VK_SUCCESS) {
