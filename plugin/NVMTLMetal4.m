@@ -553,32 +553,7 @@ API_AVAILABLE(macos(26.0))
 @end
 
 // ---- commit feedback ----------------------------------------------------------------------------------------------------
-API_AVAILABLE(macos(26.0))
-@interface NVMTL4Feedback : NSObject <MTL4CommitFeedback> { @public NSError *_err; CFTimeInterval _t0, _t1; } @end
-@implementation NVMTL4Feedback
-- (NSError *)error { return _err; }
-- (CFTimeInterval)GPUStartTime { return _t0; }
-- (CFTimeInterval)GPUEndTime { return _t1; }
-@end
-
-// MTL4CommitOptions keeps its handlers in a private ivar; read them through the public selector we also wrap.
-API_AVAILABLE(macos(26.0))
-static NSArray *nvmtl_m4_feedback_handlers(MTL4CommitOptions *o)
-{
-    if (!o) return nil;
-    static Ivar iv; static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        unsigned n = 0; Ivar *l = class_copyIvarList([MTL4CommitOptions class], &n);
-        for (unsigned i = 0; i < n; i++) { const char *nm = ivar_getName(l[i]); if (nm && (strstr(nm, "andler") || strstr(nm, "eedback"))) { iv = l[i]; break; } }
-        free(l);
-        if (!iv) nvlog("Metal 4: MTL4CommitOptions has no handler ivar this driver recognises - commit feedback handlers will not run");
-    });
-    if (!iv) return nil;
-    id v = object_getIvar(o, iv);
-    if ([v isKindOfClass:[NSArray class]]) return v;
-    if (v) return @[v];
-    return nil;
-}
+#include "fluid_feedback.h"
 
 // ---- queue --------------------------------------------------------------------------------------------------------------
 API_AVAILABLE(macos(26.0))
@@ -586,27 +561,50 @@ API_AVAILABLE(macos(26.0))
 @implementation NVMTL4Queue
 - (id<MTLDevice>)device { return _dev; }
 - (NSString *)label { return _label; }
-- (void)commit:(const id<MTL4CommandBuffer> __unsafe_unretained [])cbs count:(NSUInteger)n { [self commit:cbs count:n options:[MTL4CommitOptions new]]; }
-- (void)commit:(const id<MTL4CommandBuffer> __unsafe_unretained [])cbs count:(NSUInteger)n options:(MTL4CommitOptions *)options {
-    NSArray *handlers = nvmtl_m4_feedback_handlers(options);
-    for (NSUInteger i = 0; i < n; i++) {
-        NVMTL4CommandBuffer *c = (NVMTL4CommandBuffer *)cbs[i];
-        if (![c isKindOfClass:[NVMTL4CommandBuffer class]]) { nvlog("Metal 4: commit: a command buffer that is not this driver's - skipped"); continue; }
-        if (!c->_ended) { nvlog("Metal 4: commit: a command buffer that was not ended (endCommandBuffer) - ended for the app"); [c endCommandBuffer]; }
-        id<MTLCommandBuffer> u = c->_u;
-        if (!u) { nvlog("Metal 4: commit: an empty command buffer"); continue; }
-        NSArray *sets = [c->_sets copy];                                    // keep the sets alive until the GPU is done
-        BOOL last = (i == n - 1);
-        dispatch_queue_t fq = _fb ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+- (void)xeSubmit:(const id<MTL4CommandBuffer> __unsafe_unretained [])cbs count:(NSUInteger)n feedback:(MTL4CommitFeedbackHandler)send {
+    NVMTL4Feedback *batch=nil;
+    if (send) {
+        batch=[NVMTL4Feedback new];
+        batch->_left=n?n:1; batch->_send=[send copy];
+        @synchronized(self) {
+            if (!_fb) _fb=dispatch_queue_create("org.xegfx.metal4.feedback",DISPATCH_QUEUE_SERIAL);
+            batch->_queue=_fb;
+        }
+        if (!n) [batch xeStart:0 end:0 error:[NSError errorWithDomain:MTL4CommandQueueErrorDomain code:MTL4CommandQueueErrorInternal userInfo:nil]];
+    }
+    for (NSUInteger i=0;i<n;i++) {
+        NVMTL4CommandBuffer *c=(NVMTL4CommandBuffer *)cbs[i];
+        const BOOL valid=[c isKindOfClass:[NVMTL4CommandBuffer class]];
+        if (valid && !c->_ended) {
+            nvlog("Metal 4: commit: a command buffer that was not ended (endCommandBuffer) - ended for the app");
+            [c endCommandBuffer];
+        }
+        id<MTLCommandBuffer> u=valid?c->_u:nil;
+        if (!u) {
+            nvlog("Metal 4: commit: empty or foreign command buffer - skipped");
+            if (batch) [batch xeStart:0 end:0 error:[NSError errorWithDomain:MTL4CommandQueueErrorDomain code:MTL4CommandQueueErrorInternal userInfo:nil]];
+            continue;
+        }
+        NSArray *sets=[c->_sets copy];
         [u addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            (void)sets;
-            if (!(last && handlers.count)) return;
-            NVMTL4Feedback *fb = [NVMTL4Feedback new]; fb->_err = done.error; fb->_t0 = done.GPUStartTime; fb->_t1 = done.GPUEndTime;
-            dispatch_async(fq, ^{ for (id h in handlers) ((MTL4CommitFeedbackHandler)h)(fb); });
+            (void)sets;  // retain residency sets until completion
+            if (batch) [batch xeStart:done.GPUStartTime end:done.GPUEndTime error:done.error];
         }];
-        c->_committed = YES; c->_u = nil; c->_begun = NO;                   // a later begin starts a fresh recording
+        c->_committed=YES; c->_u=nil; c->_begun=NO;
         [u commit];
     }
+}
+- (void)commit:(const id<MTL4CommandBuffer> __unsafe_unretained [])cbs count:(NSUInteger)n {
+    [self xeSubmit:cbs count:n feedback:nil];
+}
+- (void)commit:(const id<MTL4CommandBuffer> __unsafe_unretained [])cbs count:(NSUInteger)n options:(MTL4CommitOptions *)options {
+    // Type safety is mandatory even if the timing optimizations are disabled.
+    // The validated Tahoe dispatcher is handled as an object on every GPU.
+    const BOOL enabled=YES;
+    int status=0;
+    MTL4CommitFeedbackHandler send=xe_feedback_take(options,enabled,&status);
+    if (status<0) nvlog("Metal 4: feedback dispatcher unavailable or disabled (%d)",status);
+    [self xeSubmit:cbs count:n feedback:send];
 }
 // Queue-level waits and signals ride a command buffer of their own on the private queue, so they order against commits.
 - (void)signalEvent:(id<MTLEvent>)e value:(uint64_t)v {
