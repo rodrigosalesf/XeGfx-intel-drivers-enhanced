@@ -1,5 +1,6 @@
 #include "xehost.h"
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOSurface/IOSurface.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -9,8 +10,7 @@ _Atomic unsigned xehost_copies;
 
 bool xehost_wanted(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, VkPhysicalDevice pd)
 {
-    const char *e = getenv("XEVIDEO_DIRECT");
-    if (e ? e[0] != '1' : access("/Library/GPUBundles/nvmtl-xe/video-direct", F_OK)) return false;
+    if (!xehost_requested()) return false;
     PFN_vkEnumerateDeviceExtensionProperties en = (PFN_vkEnumerateDeviceExtensionProperties)gipa(inst, "vkEnumerateDeviceExtensionProperties");
     uint32_t n = 0; bool ok = false;
     if (!en || en(pd, NULL, &n, NULL) != VK_SUCCESS || !n) return false;
@@ -77,20 +77,37 @@ static VkBuffer import(XeHost *h, uint8_t *base, size_t size)
 VkBuffer xehost_target(XeHost *h, uint8_t *y, size_t ystride, uint8_t *uv, size_t uvstride, unsigned x0, unsigned y0,
                        unsigned w, unsigned hgt, unsigned bps, VkBufferImageCopy c[2])
 {
-    if (!h->on || !xehost_surface) return VK_NULL_HANDLE;
+    if (!h || !h->on || !xehost_surface || !y || !uv || !c || !w || !hgt || (bps!=1 && bps!=2) ||
+        ((x0 | y0) & 1u) || x0>INT32_MAX || y0>INT32_MAX || w>INT32_MAX-x0 || hgt>INT32_MAX-y0 ||
+        !h->align || (h->align & (h->align-1))) return VK_NULL_HANDLE;
     const unsigned cw = (w + 1) / 2, ch = (hgt + 1) / 2;
-    // the planes in order, inside one allocation, with strides that are whole texels
-    if (!w || !hgt || uv < y + ystride * (hgt - 1) + (size_t)w * bps || (size_t)(uv - y) > ((size_t)1 << 28) || ystride % bps || uvstride % (2 * bps) ||
-        ystride < (size_t)w * bps || uvstride < (size_t)cw * 2 * bps) return VK_NULL_HANDLE;
-    uint8_t *base = (uint8_t *)((uintptr_t)y & ~(uintptr_t)(h->align - 1));
-    const size_t end = (size_t)(uv - base) + uvstride * (ch - 1) + (size_t)cw * 2 * bps, size = (end + h->align - 1) & ~(size_t)(h->align - 1);
-    if ((size_t)(y - base) % 4 || (size_t)(uv - base) % 4) return VK_NULL_HANDLE;
+    const size_t ybytes=(size_t)w*bps, uvbytes=(size_t)cw*2*bps;
+    if (ystride % bps || uvstride % (2*bps) || ystride < ybytes || uvstride < uvbytes ||
+        ystride/bps > UINT32_MAX || uvstride/(2*bps) > UINT32_MAX) return VK_NULL_HANDLE;
+
+    // The host import covers aligned pages, including any padding after the last UV row.
+    // Keep both ends in this IOSurface. A layout we cannot import uses the staging path.
+    // https://docs.vulkan.org/refpages/latest/refpages/source/VkImportMemoryHostPointerInfoEXT.html
+    IOSurfaceRef surface=(IOSurfaceRef)xehost_surface;
+    const uintptr_t addr=(uintptr_t)IOSurfaceGetBaseAddress(surface), ya=(uintptr_t)y, ua=(uintptr_t)uv;
+    const size_t capacity=IOSurfaceGetAllocSize(surface), mask=(size_t)h->align-1;
+    const uintptr_t start=ya & ~(uintptr_t)mask;
+    if (!addr || start<addr || ua<ya || ua-ya>((size_t)1<<28) || ((ya-start)|(ua-start))%4 ||
+        capacity>UINTPTR_MAX-addr || ua-addr>capacity) return VK_NULL_HANDLE;
+    const size_t split=ua-ya, remaining=capacity-(ua-addr);
+    if (split<ybytes || hgt-1>(split-ybytes)/ystride ||
+        remaining<uvbytes || ch-1>(remaining-uvbytes)/uvstride) return VK_NULL_HANDLE;
+    const size_t end=ua-start+uvstride*(ch-1)+uvbytes;
+    if (end>SIZE_MAX-mask) return VK_NULL_HANDLE;
+    const size_t size=(end+mask)&~mask;
+    if (size>capacity-(start-addr)) return VK_NULL_HANDLE;
+    uint8_t *base=(uint8_t *)start;
     VkBuffer b = import(h, base, size);
     if (!b) { if (++h->refused >= 8 && !h->direct) h->on = false; return VK_NULL_HANDLE; }
-    h->direct++; xehost_copies++;
-    c[0] = (VkBufferImageCopy){ (VkDeviceSize)(y - base), (uint32_t)(ystride / bps), 0, { VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1 },
+    h->direct++;
+    c[0] = (VkBufferImageCopy){ (VkDeviceSize)(ya-start), (uint32_t)(ystride / bps), 0, { VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1 },
         { (int32_t)x0, (int32_t)y0, 0 }, { w, hgt, 1 } };
-    c[1] = (VkBufferImageCopy){ (VkDeviceSize)(uv - base), (uint32_t)(uvstride / (2 * bps)), 0, { VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1 },
+    c[1] = (VkBufferImageCopy){ (VkDeviceSize)(ua-start), (uint32_t)(uvstride / (2 * bps)), 0, { VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1 },
         { (int32_t)(x0 / 2), (int32_t)(y0 / 2), 0 }, { cw, ch, 1 } };
     return b;
 }

@@ -12,12 +12,28 @@
 #include <stdio.h>
 #include <time.h>
 #include <sys/resource.h>
+#include <mach/mach.h>
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 int32_t NMXVT_Register(int rating);
 
 static NSMutableDictionary<NSNumber *, NSString *> *gGot;
-static int gErrs, gN;
+static int gErrs, gN, gIOSurface, gHDR;
+static BOOL gNoReadback, gRequireHDR;
+static uint64_t footprint(void)
+{
+    task_vm_info_data_t m={0};
+    mach_msg_type_number_t n=TASK_VM_INFO_COUNT;
+    return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&m, &n)==KERN_SUCCESS ? m.phys_footprint : 0;
+}
+static bool attachment_matches(CVPixelBufferRef img, CFStringRef key, CFStringRef want)
+{
+    CFTypeRef a=CVBufferCopyAttachment(img,key,NULL);
+    if (!a) return false;
+    bool match=CFEqual(a,want);
+    CFRelease(a);
+    return match;
+}
 static double cpu_ms(void) { struct rusage u; getrusage(RUSAGE_SELF, &u); return (u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1e3 + (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e3; }
 static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 
@@ -26,9 +42,19 @@ static void out_cb(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, CVIm
     (void)ref; (void)src; (void)dur;
     if (st) { gErrs++; fprintf(stderr, "frame error %d at %.3f\n", (int)st, CMTimeGetSeconds(pts)); return; }
     if (!img) { if (!(fl & kVTDecodeInfo_FrameDropped)) gErrs++; return; }
-    gN++; if (getenv("NOMD5")) return;
-    CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+    ++gN;
     const OSType pf = CVPixelBufferGetPixelFormatType(img);
+    if (!CVPixelBufferIsPlanar(img) || CVPixelBufferGetPlaneCount(img)!=2) { ++gErrs; return; }
+    if (CVPixelBufferGetIOSurface(img)) ++gIOSurface;
+    if (gRequireHDR && pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange &&
+        attachment_matches(img,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_2020) &&
+        attachment_matches(img,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) &&
+        attachment_matches(img,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_2020)) ++gHDR;
+    if (gNoReadback) {
+        if (gN==1 || gN==120 || gN%300==0) { printf("memory frame=%d footprint=%llu\n",gN,footprint()); fflush(stdout); }
+        return;
+    }
+    if (CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess) { ++gErrs; return; }
     const size_t b = (pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) ? 2 : 1;
     const size_t w = CVPixelBufferGetWidth(img), h = CVPixelBufferGetHeight(img);
     CC_MD5_CTX c; CC_MD5_Init(&c);
@@ -36,9 +62,12 @@ static void out_cb(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, CVIm
         const uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(img, (size_t)pl);
         const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(img, (size_t)pl);
         const size_t rows = pl ? (h + 1) / 2 : h, bytes = (pl ? (w + 1) / 2 * 2 : w) * b;
+        if (!base || stride<bytes || CVPixelBufferGetHeightOfPlane(img,pl)<rows) {
+            ++gErrs; CVPixelBufferUnlockBaseAddress(img,kCVPixelBufferLock_ReadOnly); return;
+        }
         for (size_t r = 0; r < rows; r++) CC_MD5_Update(&c, base + r * stride, (CC_LONG)bytes);
     }
-    CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+    if (CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess) { ++gErrs; return; }
     uint8_t md[16]; CC_MD5_Final(md, &c);
     char hex[33]; for (int i = 0; i < 16; i++) snprintf(hex + 2 * i, 3, "%02x", md[i]);
     gGot[@(CMTimeGetSeconds(pts))] = [NSString stringWithFormat:@"%zux%zu %s", w, h, hex];
@@ -49,7 +78,9 @@ int main(int argc, char **argv)
     @autoreleasepool {
         if (argc < 3) { fprintf(stderr, "usage: xevtmovtest <movie> ref <out.md5> | xevtmovtest <movie> <ref.md5>\n"); return 2; }
         const bool mkref = !strcmp(argv[2], "ref");
-        if (mkref && argc < 4) return 2;
+        gNoReadback=getenv("NOMD5")!=NULL;
+        gRequireHDR=getenv("XEVT_REQUIRE_HDR10")!=NULL;
+        if ((mkref || !strcmp(argv[2],"ours")) && argc < 4) return 2;
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@(argv[1])] options:nil];
         AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
         if (!track) { fprintf(stderr, "no video track\n"); return 2; }
@@ -64,7 +95,7 @@ int main(int argc, char **argv)
         CFNumberRef bpc = CMFormatDescriptionGetExtension(fmt, CFSTR("BitsPerComponent"));
         int depth = 8; if (bpc) CFNumberGetValue(bpc, kCFNumberIntType, &depth);
         printf("%c%c%c%c %dx%d, %d-bit\n", cc >> 24, (cc >> 16) & 255, (cc >> 8) & 255, cc & 255, dim.width, dim.height, depth);
-        if (getenv("XEVT_PLUGIN")) { void *m = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW); id (*mk)(void) = (id (*)(void))dlsym(m, "MTLCreateSystemDefaultDevice"); static id dev; dev = mk(); }
+        if (getenv("XEVT_PLUGIN")) { void *m = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW); id (*mk)(void) = (id (*)(void))dlsym(m, "MTLCreateSystemDefaultDevice"); static id dev; if (!mk || !(dev=mk())) return 2; }
         else if (!mkref && NMXVT_Register(5000)) { fprintf(stderr, "register failed\n"); return 1; }
         OSType pf = depth > 8 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         CFNumberRef npf = CFNumberCreate(NULL, kCFNumberSInt32Type, &pf);
@@ -74,10 +105,12 @@ int main(int argc, char **argv)
         VTDecompressionOutputCallbackRecord cb = { out_cb, NULL };
         VTDecompressionSessionRef ses = NULL;
         OSStatus st = VTDecompressionSessionCreate(NULL, fmt, NULL, attrs, &cb, &ses);
+        CFRelease(attrs); CFRelease(npf);
         if (st) { fprintf(stderr, "VTDecompressionSessionCreate = %d\n", (int)st); return 1; }
         CFBooleanRef hw = NULL;
         VTSessionCopyProperty(ses, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &hw);
         printf("decoder: %s, hardware %s\n", mkref ? "Apple" : "XeGfx registered", hw == kCFBooleanTrue ? "yes" : "no");
+        const bool hardware = hw == kCFBooleanTrue; if (hw) CFRelease(hw);
         int samples = 0; const double t0 = now_ms();
         CMSampleBufferRef sb;
         const int limit = getenv("LIMIT") ? atoi(getenv("LIMIT")) : 0; const double c0 = cpu_ms();
@@ -89,10 +122,18 @@ int main(int argc, char **argv)
             }
             CFRelease(sb);
         }
-        VTDecompressionSessionWaitForAsynchronousFrames(ses);
+        if (rd.status==AVAssetReaderStatusFailed) ++gErrs;
+        if (VTDecompressionSessionFinishDelayedFrames(ses)) ++gErrs;
+        if (VTDecompressionSessionWaitForAsynchronousFrames(ses)) ++gErrs;
         const double ms = now_ms() - t0, cpu = cpu_ms() - c0;
-        if (getenv("NOMD5")) { printf("%d pictures: %.2f ms each, CPU %.2f ms each, %d errors\n", gN, ms / (gN ? gN : 1), cpu / (gN ? gN : 1), gErrs); return gErrs != 0; }
         VTDecompressionSessionInvalidate(ses); CFRelease(ses);
+        printf("output %d pictures, %d IOSurface, %d HDR10, %d errors\n",gN,gIOSurface,gHDR,gErrs);
+        if (gRequireHDR && (!gN || gHDR!=gN || gIOSurface!=gN)) return 1;
+        if (gNoReadback) {
+            printf("%d pictures: %.2f ms each, CPU %.2f ms each, %d errors, footprint=%llu\n",
+                gN, ms / (gN ? gN : 1), cpu / (gN ? gN : 1), gErrs, footprint());
+            return gErrs || !gN || (!mkref && !hardware);
+        }
         NSArray *keys = [gGot.allKeys sortedArrayUsingSelector:@selector(compare:)];
         if (mkref || !strcmp(argv[2], "ours")) {
             NSMutableString *s = [NSMutableString string];
@@ -115,6 +156,6 @@ int main(int argc, char **argv)
         }
         printf("%d samples, %lu pictures (reference %lu), %d bit-exact, %d different, %d errors; %.1f ms (%.2f ms/picture)\n", samples,
                (unsigned long)keys.count, (unsigned long)want.count, match, bad, gErrs, ms, keys.count ? ms / keys.count : 0);
-        return match == (int)want.count && !bad && !gErrs && hw == kCFBooleanTrue ? 0 : 1;
+        return match == (int)want.count && !bad && !gErrs && hardware && match>0 ? 0 : 1;
     }
 }

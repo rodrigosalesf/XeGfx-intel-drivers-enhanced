@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
+"""Validate the local VideoToolbox dylib on synthetic video. Requires XeGfx stage 7 and FFmpeg."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--bin', type=Path, required=True, help='signed outputs of video/build.sh')
+    p.add_argument('--output', type=Path, required=True, help='new local evidence directory')
+    p.add_argument('--long-hdr', action='store_true', help='add 9000 frames at 3840x2160, about 1 GB temporary')
+    args = p.parse_args()
+    require(os.geteuid() != 0 and subprocess.check_output(
+            ['/usr/sbin/sysctl', '-n', 'debug.xegfx_stage']).strip() == b'7', 'requires XeGfx stage 7 as a normal user')
+    exe = args.bin.resolve(strict=True)
+    lib = exe / 'libnmxvt.dylib'
+    ff = shutil.which('ffmpeg')
+    require(ff, 'ffmpeg required with libx265, libvpx-vp9 and libaom-av1')
+    out = args.output.resolve()
+    out.mkdir(mode=0o700)
+    hashes = {}
+    for name in [lib.name, 'xevtencdylib', 'xevtmovdylib', 'xevtvp9dylib']:
+        subprocess.run(['/usr/bin/codesign', '--verify', '--strict', exe / name], check=True, timeout=30)
+        hashes[name] = hashlib.sha256((exe / name).read_bytes()).hexdigest()
+    summary = {'sha256': hashes, 'tests': {}}
+    with tempfile.TemporaryDirectory(dir=out) as temp:
+        root = Path(temp)
+
+        def run(name, cmd, **flags):
+            env = {k: os.environ[k] for k in ('PATH', 'HOME', 'TMPDIR') if k in os.environ}
+            env.update(LC_ALL='C', XEVT_LOG='1', **flags)
+            result = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=420)
+            txt = result.stdout + result.stderr
+            (out / (name + '.log')).write_text(txt)
+            require(result.returncode == 0, name + ' failed, see log')
+            return txt
+
+        def ffmpeg(name, args):
+            return run(name, [ff, '-nostdin', '-loglevel', 'error', '-filter_threads', '2', '-threads', '2'] + args)
+
+        def passed(name, msg):
+            print(name, msg, flush=True)
+            summary['tests'][name] = msg
+
+        def decode(name, tool, src, ref, frames, direct, hdr=False):
+            extra = {'XEVT_REQUIRE_HDR10': '1', 'NOMD5': '1'} if hdr else {}
+            txt = run(name, [exe / tool, src, ref], XEVIDEO_DIRECT=str(direct), **extra)
+            require('xevt: decoder image ' + str(lib) + '\n' in txt, name + ' wrong provider')
+            counts = re.findall(r'(\d+) frames, (\d+) errors; (\d+) direct copies in the process', txt)
+            require(counts == [(str(frames), '0', str(frames * direct))], name + ' copy counts')
+            if tool == 'xevtvp9dylib':
+                require(f'output {frames} IOSurface' in txt and
+                        f'hw yes, {frames} samples, {frames} pictures, {frames} of {frames} MD5 match, 0 errors' in txt, name)
+            else:
+                require('decoder: XeGfx registered, hardware yes' in txt and
+                        f'output {frames} pictures, {frames} IOSurface, {frames if hdr else 0} HDR10, 0 errors' in txt, name)
+                if hdr:
+                    points = re.findall(r'memory frame=(\d+) footprint=(\d+)', txt)
+                    end = re.search(r'0 errors, footprint=(\d+)', txt)
+                    require(points and points[-1][0] == str(frames) and end, name + ' missing footprint')
+                    summary['phys_footprint_bytes'] = {f: int(n) for f, n in points}
+                    summary['after_invalidation_bytes'] = int(end.group(1))
+                else:
+                    require(f'{frames} samples, {frames} pictures (reference {frames}), {frames} bit-exact, 0 different, 0 errors' in txt, name)
+            passed(name, f'{frames} IOSurface, {frames * direct} direct, ' + ('PQ/BT.2020' if hdr else 'bit-exact'))
+
+        def testsrc(size, count, fmt):
+            return ['-f', 'lavfi', '-i', 'testsrc2=size=' + size + ':rate=30', '-frames:v', str(count), '-pix_fmt', fmt]
+
+        def hevc10(size, count, path):
+            ffmpeg('generate-' + path, testsrc(size, count, 'yuv420p10le') + [
+                '-c:v', 'libx265', '-preset', 'ultrafast', '-threads', '2', '-x265-params',
+                'pools=2:frame-threads=1:log-level=error:bframes=0', '-tag:v', 'hvc1',
+                '-color_primaries', 'bt2020', '-color_trc', 'smpte2084', '-colorspace', 'bt2020nc', path])
+
+        for codec in ('vp9', 'av1'):
+            for depth in (8, 10):
+                key = f'{codec}-{depth}'
+                fmt = 'yuv420p10le' if depth == 10 else 'yuv420p'
+                encoder = (['-c:v', 'libaom-av1', '-cpu-used', '8', '-row-mt', '1'] if codec == 'av1'
+                           else ['-c:v', 'libvpx-vp9', '-deadline', 'realtime', '-cpu-used', '7'])
+                ffmpeg(key + '-source', testsrc('640x360', 30, fmt) + encoder + [
+                    '-lag-in-frames', '0', '-threads', '2', '-g', '15', '-b:v', '1500k', '-f', 'ivf', key + '.ivf'])
+                txt = ffmpeg(key + '-reference', ['-i', key + '.ivf', '-pix_fmt', fmt, '-f', 'framemd5', '-'])
+                rows = re.findall(r',\s*([0-9a-f]{32})$', txt, re.M)
+                require(len(rows) == 30, key + ' missing reference')
+                (root / (key + '.md5')).write_text('\n'.join(rows) + '\n')
+                for direct in (0, 1):
+                    decode(f'{key}-{direct}', 'xevtvp9dylib', key + '.ivf', key + '.md5', 30, direct)
+
+        ffmpeg('input', testsrc('1920x1080', 60, 'nv12') + ['-f', 'rawvideo', 'frame.nv12'])
+        for codec, tag in [('h264', 'avc'), ('hevc', 'hevc')]:
+            name = 'encode-' + codec
+            txt = run(name, [exe / 'xevtencdylib', codec, 'frame.nv12', '1920', '1080', 'out.' + codec, '10000', '60'])
+            require('xevtenc: encoder image ' + str(lib) + '\n' in txt and '60 in, 60 out,' in txt
+                    and '0 errors' in txt and 'encoder: org.xegfx.videoencoder.' + tag in txt, name)
+            passed(name, '60 encoded')
+            ffmpeg('remux-' + codec, ['-r', '30', '-f', codec, '-i', 'out.' + codec, '-c', 'copy'] +
+                   (['-tag:v', 'hvc1'] if codec == 'hevc' else []) + [codec + '.mp4'])
+        hevc10('1920x1080', 60, 'hevc10.mp4')
+        for codec in ('h264', 'hevc', 'hevc10'):
+            txt = run(codec + '-ref', [exe / 'xevtmovdylib', codec + '.mp4', 'ref', codec + '.md5'])
+            require('decoder: Apple, hardware no' in txt and '60 samples, 60 pictures, 0 errors' in txt, codec + ' reference')
+            for direct in (0, 1):
+                decode(f'{codec}-{direct}', 'xevtmovdylib', codec + '.mp4', codec + '.md5', 60, direct)
+
+        if args.long_hdr:
+            hevc10('3840x2160', 90, 'short.mp4')
+            ffmpeg('loop', ['-stream_loop', '99', '-i', 'short.mp4', '-c', 'copy', '-tag:v', 'hvc1', 'long.mp4'])
+            decode('hdr-4k', 'xevtmovdylib', 'long.mp4', 'check', 9000, 1, hdr=True)
+
+    require(all(hashlib.sha256((exe / k).read_bytes()).hexdigest() == v for k, v in hashes.items()), 'images changed')
+    (out / 'summary.json').write_text(json.dumps(summary, indent=2, sort_keys=True) + '\n')
+
+
+if __name__ == '__main__':
+    main()

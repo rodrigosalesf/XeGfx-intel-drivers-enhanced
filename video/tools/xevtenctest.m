@@ -25,7 +25,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (argc < 7) { fprintf(stderr, "usage: see the head of the source\n"); return 2; }
     NSString *kind = @(argv[1]), *path = @(argv[5]); gHevc = [kind hasPrefix:@"hevc"]; const BOOL ten = [kind isEqual:@"hevc10"];
     const int w = atoi(argv[3]), h = atoi(argv[4]), kbit = atoi(argv[6]), max = argc > 7 ? atoi(argv[7]) : 1 << 30, bps = ten ? 2 : 1; const BOOL bgra = argc > 8;
-    if (getenv("XEVT_PLUGIN")) { void *m = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW); id (*mk)(void) = dlsym(m, "MTLCreateSystemDefaultDevice"); static id dev; dev = mk(); }
+    if (getenv("XEVT_PLUGIN")) { void *m = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW); id (*mk)(void) = dlsym(m, "MTLCreateSystemDefaultDevice"); static id dev; if (!mk || !(dev = mk())) return 2; }
     else NMXVT_Register(5000);
     NSString *prof = ten ? (__bridge id)kVTProfileLevel_HEVC_Main10_AutoLevel : gHevc ? (__bridge id)kVTProfileLevel_HEVC_Main_AutoLevel : [kind isEqual:@"h264base"] ? (__bridge id)kVTProfileLevel_H264_Baseline_AutoLevel
         : [kind isEqual:@"h264main"] ? (__bridge id)kVTProfileLevel_H264_Main_AutoLevel : (__bridge id)kVTProfileLevel_H264_High_AutoLevel;

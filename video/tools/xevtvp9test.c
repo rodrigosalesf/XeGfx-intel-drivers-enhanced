@@ -13,7 +13,7 @@
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 int32_t NMXVT_Register(int rating);
 
-static char (*WANT)[33]; static int NWANT, SHOWN, BAD, ERRS;
+static char (*WANT)[33]; static int NWANT, SHOWN, BAD, ERRS, SURFACES;
 static uint8_t *slurp(const char *p, size_t *n)
 {
     FILE *f = fopen(p, "rb"); if (!f) return NULL;
@@ -29,13 +29,28 @@ static void out_cb(void *ref, void *fref, OSStatus st, VTDecodeInfoFlags fl, CVI
     (void)ref; (void)fref; (void)pts; (void)dur;
     if (st) { ERRS++; return; }
     if (!pb || (fl & kVTDecodeInfo_FrameDropped)) return;
-    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    if (!CVPixelBufferIsPlanar(pb) || CVPixelBufferGetPlaneCount(pb) != 2 ||
+        CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        ERRS++;
+        return;
+    }
+    if (CVPixelBufferGetIOSurface(pb)) SURFACES++;
     const OSType pf = CVPixelBufferGetPixelFormatType(pb);
     const bool ten = pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
     const size_t w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb), cw = (w + 1) / 2, ch = (h + 1) / 2, b = ten ? 2 : 1;
     const uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
     const size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
-    uint8_t *i420 = malloc((w * h + 2 * cw * ch) * b), *U = i420 + w * h * b, *V = U + cw * ch * b;
+    const bool good = (ten || pf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                       pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) &&
+        y && uv && w && h && w <= 4096 && h <= 4096 && ys >= w * b && uvs >= 2 * cw * b &&
+        CVPixelBufferGetHeightOfPlane(pb, 0) >= h && CVPixelBufferGetHeightOfPlane(pb, 1) >= ch;
+    uint8_t *i420 = good ? malloc((w * h + 2 * cw * ch) * b) : NULL;
+    if (!i420) {
+        ERRS++;
+        CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+        return;
+    }
+    uint8_t *U = i420 + w * h * b, *V = U + cw * ch * b;
     for (size_t r = 0; r < h; r++) {
         if (!ten) memcpy(i420 + r * w, y + r * ys, w);
         else for (size_t c = 0; c < w; c++) ((uint16_t *)i420)[r * w + c] = ((const uint16_t *)(y + r * ys))[c] >> 6;
@@ -44,7 +59,7 @@ static void out_cb(void *ref, void *fref, OSStatus st, VTDecodeInfoFlags fl, CVI
         if (!ten) { U[r * cw + c] = uv[r * uvs + 2 * c]; V[r * cw + c] = uv[r * uvs + 2 * c + 1]; }
         else { const uint16_t *s = (const uint16_t *)(uv + r * uvs); ((uint16_t *)U)[r * cw + c] = s[2 * c] >> 6; ((uint16_t *)V)[r * cw + c] = s[2 * c + 1] >> 6; }
     }
-    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    if (CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly)) ERRS++;
     unsigned char dg[16]; CC_MD5(i420, (CC_LONG)((w * h + 2 * cw * ch) * b), dg); free(i420);
     char hex[33]; for (int i = 0; i < 16; i++) snprintf(hex + 2 * i, 3, "%02x", dg[i]);
     if (SHOWN >= NWANT || strcmp(hex, WANT[SHOWN])) { if (++BAD <= 3) printf("frame %d (%zux%zu %s): %s, want %s\n", SHOWN + 1, w, h, ten ? "x420" : "NV12", hex, SHOWN < NWANT ? WANT[SHOWN] : "-"); }
@@ -56,7 +71,7 @@ int main(int argc, char **argv)
     if (argc < 3) { fprintf(stderr, "usage: xevtvp9test file.ivf file.md5 [apple]\n"); return 2; }
     const bool apple = argc > 3 && !strcmp(argv[3], "apple");
     size_t n; uint8_t *ivf = slurp(argv[1], &n);
-    if (!ivf || n < 44 || memcmp(ivf, "DKIF", 4) || (memcmp(ivf + 8, "VP90", 4) && memcmp(ivf + 8, "AV01", 4))) { fprintf(stderr, "not a VP9 or AV1 .ivf\n"); return 2; }
+    if (!ivf || n <= 44 || !rd32(ivf + 32) || rd32(ivf + 32) > n - 44 || memcmp(ivf, "DKIF", 4) || (memcmp(ivf + 8, "VP90", 4) && memcmp(ivf + 8, "AV01", 4))) { fprintf(stderr, "not a VP9 or AV1 .ivf\n"); return 2; }
     const bool av1 = !memcmp(ivf + 8, "AV01", 4);
     FILE *f = fopen(argv[2], "r"); char line[512];
     if (!f) { fprintf(stderr, "no %s\n", argv[2]); return 2; }
@@ -103,7 +118,7 @@ int main(int argc, char **argv)
     int samples = 0;
     for (size_t o = 32; o + 12 <= n; ) {
         const size_t sz = rd32(ivf + o); o += 12;
-        if (o + sz > n) break;
+        if (!sz || sz > n - o) { ERRS++; break; }
         CMBlockBufferRef bb = NULL; CMSampleBufferRef sb = NULL;
         CMBlockBufferCreateWithMemoryBlock(NULL, ivf + o, sz, kCFAllocatorNull, NULL, 0, sz, 0, &bb);
         const size_t ssz = sz;
@@ -115,9 +130,16 @@ int main(int argc, char **argv)
         CFRelease(sb); CFRelease(bb);
         o += sz; samples++;
     }
-    VTDecompressionSessionWaitForAsynchronousFrames(ses);
+    if (VTDecompressionSessionFinishDelayedFrames(ses)) ERRS++;
+    if (VTDecompressionSessionWaitForAsynchronousFrames(ses)) ERRS++;
+    printf("output %d IOSurface\n", SURFACES);
     printf("%s: hw %s, %d samples, %d pictures, %d of %d MD5 match, %d errors\n", argv[1], hw == kCFBooleanTrue ? "yes" : "no",
            samples, SHOWN, SHOWN - BAD, NWANT, ERRS);
     VTDecompressionSessionInvalidate(ses); CFRelease(ses);
-    return BAD || ERRS || SHOWN != NWANT;
+    const bool hardware = hw == kCFBooleanTrue;
+    if (hw) CFRelease(hw);
+    if (spec) CFRelease(spec);
+    CFRelease(fmt); CFRelease(ext); CFRelease(atoms); CFRelease(d);
+    free(ivf); free(WANT);
+    return BAD || ERRS || !NWANT || SHOWN != NWANT || (!apple && (!hardware || SURFACES != SHOWN));
 }

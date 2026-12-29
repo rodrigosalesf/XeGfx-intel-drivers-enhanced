@@ -4,6 +4,7 @@
 // Registered by NMXVT_Register (xevt.c). Environment: XEVT_LOG=1 logs to stderr; XEVT_NO_ENC=1, XEVT_NO_H264ENC=1 and
 // XEVT_NO_HEVCENC=1 leave the encoders out.
 #include "../src/xeenc.h"
+#include "xe_input.h"
 #include <Accelerate/Accelerate.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -331,6 +332,8 @@ static OSStatus e_encodeFrame(EncRef e, VTEncoderFrameRef frame, CVImageBufferRe
     }
     if (s->failed) st = kVTVideoEncoderMalfunctionErr;
     else if (!(s->ten ? p010 : nv12 || (bgra && !s->fullRange)) || CVPixelBufferGetWidth(img) != (size_t)s->w || CVPixelBufferGetHeight(img) != (size_t)s->h) st = kVTPixelTransferNotSupportedErr;
+    if (!st && !xe_input_lock(img, (size_t)s->w, (size_t)s->h, bgra, s->ten))
+        st = kVTPixelTransferNotSupportedErr;
     if (!st) {
         uint32_t avg, max; rates(s, &avg, &max);
         xeenc_set_rate(s->enc, avg, max, (unsigned)(s->fps * 1000 + 0.5), 1000);   // nothing when unchanged
@@ -338,14 +341,12 @@ static OSStatus e_encodeFrame(EncRef e, VTEncoderFrameRef frame, CVImageBufferRe
         const int every = s->maxKey > 0 ? s->maxKey : s->maxKeySec > 0 ? 0 : 240;
         if (every > 0 && s->frames && s->frames % (unsigned)every == 0) key = true;
         if (s->maxKeySec > 0 && CMTIME_IS_NUMERIC(pts) && CMTIME_IS_NUMERIC(s->lastKey) && CMTimeGetSeconds(CMTimeSubtract(pts, s->lastKey)) >= s->maxKeySec - 1e-4) key = true;
-        CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
         const uint8_t *out = NULL; size_t n = 0; bool idr = false; double ms = 0;
         const size_t w = (size_t)s->w;
         const int r = bgra ? convert_bgra(s, img) || xeenc_frame(s->enc, s->yuv, w, s->yuv + w * (size_t)s->h, w, key, &out, &n, &idr, &ms)
                     : xeenc_frame(s->enc, CVPixelBufferGetBaseAddressOfPlane(img, 0), CVPixelBufferGetBytesPerRowOfPlane(img, 0),
                                   CVPixelBufferGetBaseAddressOfPlane(img, 1), CVPixelBufferGetBytesPerRowOfPlane(img, 1), key, &out, &n, &idr, &ms);
-        CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
-        if (r) { st = kVTVideoEncoderMalfunctionErr; s->failed = true; }
+        if (!xe_input_unlock(img) || r) { st = kVTVideoEncoderMalfunctionErr; s->failed = true; }
         else { if (idr) s->lastKey = pts; s->frames++; s->ms += ms; s->bytes += n; st = emit(s, frame, pts, dur, out, n, idr); }
     }
     if (st) VTEncoderSessionEmitEncodedFrame(s->session, frame, st, 0, NULL);
@@ -391,8 +392,18 @@ static OSStatus create_instance(FourCharCode codec, CFAllocatorRef al, EncRef *o
     const OSStatus st = CMDerivedObjectCreate(al, &gVT.base, VTVideoEncoderGetClassID(), &obj);
     if (st) return st;
     State *s = calloc(1, sizeof *s);
-    if (!s) { CFRelease(obj); return kVTAllocationFailedErr; }
-    pthread_mutex_init(&s->lock, NULL);
+    if (!s || pthread_mutex_init(&s->lock, NULL)) {
+        free(s);
+        CFRelease(obj);
+        return kVTAllocationFailedErr;
+    }
+    // Registration alone is not proof of which provider VT selected.
+    // Keep local image paths out of the public unified log.
+    if (gLog) {
+        Dl_info image;
+        if (dladdr((const void *)&create_instance, &image) && image.dli_fname)
+            fprintf(stderr, "xevtenc: encoder image %s\n", image.dli_fname);
+    }
     s->hevc = codec == kCMVideoCodecType_HEVC; s->entropy = -1; s->quality = -1; s->fps = 30; s->lastKey = kCMTimeInvalid; s->firstPts = kCMTimeInvalid;
     *(State **)CMBaseObjectGetDerivedStorage(obj) = s;
     *out = obj;

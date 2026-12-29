@@ -30,7 +30,7 @@ int main(int argc, char **argv)
     if (xeh264dec_open(&d, w, h)) { fprintf(stderr, "open failed\n"); return 1; }
     d.verbose = argc > 5 && !strcmp(argv[5], "-v");
     uint8_t *pic = malloc(fsz);
-    int got = 0, bad = 0; double worst = 99, sum = 0, ms = 0;
+    int got = 0, bad = 0; double worst = 99, sum = 0;
     size_t pos = 0; const uint8_t *nal; size_t len;
     struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
     for (int last = 0; ; ) {
@@ -38,7 +38,6 @@ int main(int argc, char **argv)
         if (h264_next_annexb(bs, n, &pos, &nal, &len)) r = xeh264dec_nal(&d, nal, len);
         else { r = xeh264dec_flush(&d); last = 1; }
         if (r < 0) { fprintf(stderr, "decode failed after %d pictures\n", got); return 1; }
-        ms += d.engine_ms;
         while (xeh264dec_pop(&d)) {
             if (xeh264dec_read_nv12(&d, d.cur_surf, pic, w, pic + (size_t)w * h, w, w, h)) { fprintf(stderr, "read failed\n"); return 1; }
             double best = 0; int bi = -1;

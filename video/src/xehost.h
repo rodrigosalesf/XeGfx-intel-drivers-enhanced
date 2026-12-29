@@ -5,6 +5,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <unistd.h>
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
@@ -22,6 +24,12 @@ typedef struct {
 // reference on it, so its pages stay the same ones while the GPU maps them.
 extern _Thread_local const void *xehost_surface;
 extern _Atomic unsigned xehost_copies;   // pictures copied this way in the process
+
+static inline bool xehost_requested(void)
+{
+    const char *e = getenv("XEVIDEO_DIRECT");
+    return e ? e[0]=='1' : !access("/Library/GPUBundles/nvmtl-xe/video-direct", F_OK);
+}
 
 bool xehost_wanted(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, VkPhysicalDevice pd);   // before vkCreateDevice: enable the extension
 void xehost_open(XeHost *h, PFN_vkGetInstanceProcAddr gipa, VkInstance inst, VkPhysicalDevice pd, VkDevice dev);

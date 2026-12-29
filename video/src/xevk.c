@@ -290,7 +290,7 @@ int xevk_read(XeVkVid *v, int surf, unsigned x0, unsigned y0, uint8_t *y, size_t
     barrier(v, cb, surf, VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
     VKCHK(v->vkEndCommandBuffer(cb));
     if (submit_wait(v, v->qXfer, cb)) return -1;
-    if (to) return 0;
+    if (to) { xehost_copies++; return 0; }
     const uint8_t *yp = v->rdCpu + ((size_t)y0 * aw + x0) * b;
     for (unsigned r = 0; r < h; r++) memcpy(y + r * ystride, yp + (size_t)r * aw * b, (size_t)w * b);
     const uint8_t *cp = v->rdCpu + (size_t)aw * ah * b + ((size_t)(y0 / 2) * aw + x0) * b;
