@@ -23,7 +23,7 @@ struct LinkPlan {
     XePacket::RgbRange rgb = XePacket::RgbRange::Limited;
     unsigned budgetKHz = 0;
     uint8_t scdc = 0; // SCDC TMDS_CONFIG bits 0 and 1
-    bool sinkScdc = false;
+    bool useScdc = false;
     bool ready() const { return mode.khz != 0; }
 };
 
@@ -74,7 +74,7 @@ inline SinkLimits sinkLimits(const uint8_t *edid, unsigned n) {
 }
 
 // A 4:2:0-only data block is not evidence of 8-bit RGB support.
-inline bool allowsUhd(const uint8_t *p, unsigned n, const XeTiming::Mode &m) {
+inline bool allowsUhdUnchecked(const uint8_t *p, unsigned n, const XeTiming::Mode &m) {
     if (XeModes::ctaVicUnchecked(p,n,m.vic)) return true;
     for (unsigned i = 54; i <= 108; i += 18)
         if (XeModes::dtdMode(p+i,m)) return true;
@@ -91,14 +91,14 @@ inline LinkPlan plan(const Source &s, const uint8_t *edid, unsigned n) {
     const auto sink = sinkLimits(edid,n);
     if (!sink.maxKHz) return {};
     LinkPlan p;
-    p.sinkScdc = sink.scdc;
+    p.useScdc = sink.scdc && s.scdc;
     p.budgetKHz = s.maxKHz < sink.maxKHz ? s.maxKHz : sink.maxKHz;
     if (s.route.limitKHz && s.route.limitKHz < p.budgetKHz) p.budgetKHz = s.route.limitKHz;
     if ((!s.scdc || !sink.scdc) && p.budgetKHz > 340000) p.budgetKHz = 340000;
-    if (p.budgetKHz >= uhd60.khz && allowsUhd(edid,n,uhd60)) {
+    if (p.budgetKHz >= uhd60.khz && allowsUhdUnchecked(edid,n,uhd60)) {
         p.mode = uhd60;
         p.scdc = 3; // scrambling enabled, clock ratio 1/40
-    } else if (p.budgetKHz >= uhd30.khz && allowsUhd(edid,n,uhd30)) {
+    } else if (p.budgetKHz >= uhd30.khz && allowsUhdUnchecked(edid,n,uhd30)) {
         p.mode = uhd30;
     } else {
         uint64_t mask = XeModes::advertised(edid,n);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "xefb_hdmi_mode_catalog.h"
 #include "xefb_hdmi_eld.h"
-#include "xefb_hdmi_link.h"
+#include "xefb_hdmi_session.h"
 #include <initializer_list>
 #include <cstdio>
 #include <cstring>
@@ -147,9 +147,111 @@ static void videoTests() {
     src.scdc=false; check(!choice(),"4K60-only sink has no fallback on an incompatible link");
 }
 
+// Synthetic DDC owner. A failed write may reach the sink. Never issue a
+// second bus request once a different cable generation owns the endpoint.
+struct Bus {
+    XeHDMI::Ticket key;
+    uint8_t value=0xa0;
+    unsigned calls=0, writes=0, failAt=0, loseAt=0;
+    bool stale=false, faultyRollback=false;
+    bool owns(XeHDMI::Ticket t) const { return !stale && t==key; }
+    bool access(XeHDMI::Ticket t, unsigned address, unsigned reg) {
+        check(owns(t) && address==0x54 && reg==0x20,"bounded owned TMDS config access");
+        if (++calls==loseAt) stale=true;
+        return calls!=failAt;
+    }
+    bool read(XeHDMI::Ticket t, unsigned a, unsigned r, uint8_t &out) {
+        out=value;
+        return access(t,a,r);
+    }
+    bool write(XeHDMI::Ticket t, unsigned a, unsigned r, uint8_t v) {
+        ++writes;
+        if (!faultyRollback || writes==1) value=v;
+        return access(t,a,r);
+    }
+};
+static void lifecycleTests() {
+    using namespace XeHDMI;
+    Sink a, b;
+    uhd(a);
+    b.b[8]=0x88; checksum(b.b);
+    b.cta()[5]=0x84; b.cta()[2]=14; checksum(b.cta());
+    Session hdmi(42), other(43);
+    auto first=hdmi.change(Event::Plug);
+    auto second=other.change(Event::Plug);
+    check(!hdmi.accept(second,source(),a.b,256),"other connector cannot complete probe");
+    check(hdmi.accept(first,source(),a.b,256) && other.accept(second,source(),b.b,256),"independent HDMI sessions");
+    Bus bus{first}, legacy{second};
+    check(!hdmi.eld(first) && !hdmi.active(first),"planning alone never publishes audio");
+    check(hdmi.configure(first,bus)==ChangeResult::Changed && bus.value==0xa3 && bus.writes==1,"enable and verify scrambling, preserve other bits");
+    check(!hdmi.eld(first) && !hdmi.active(first),"wait for link proof after SCDC");
+    check(hdmi.confirm(first,{1,594000,97,true,true,true}) && hdmi.eld(first) &&
+          hdmi.eld(first)->bytes[16]==0x11,"active 4K60 publishes A's ELD");
+    check(other.configure(second,legacy)==ChangeResult::Unchanged && !legacy.calls &&
+          other.confirm(second,{1,74250,4,true,false,false}) && !other.eld(second),"720p without audio or SCDC");
+    auto mode=hdmi.change(Event::Mode);
+    check(!hdmi.eld(first) && !hdmi.active(first) && !hdmi.accept(first,source(),a.b,256),"mode change invalidates old results");
+    Source reduced=source(); reduced.maxKHz=300000;
+    bus.key=mode;
+    check(hdmi.accept(mode,reduced,a.b,256) && hdmi.configure(mode,bus)==ChangeResult::Changed &&
+          bus.value==0xa0 && hdmi.confirm(mode,{1,297000,95,true,false,false}),"clear high-rate state on 4K30");
+    hdmi.change(Event::Unplug);
+    check(!hdmi.eld(mode) && !hdmi.active(mode) && !hdmi.accept(mode,source(),a.b,256),"unplug revokes the old sink");
+    check(other.active(second) && other.active(second)->mode.vic==4,"unplug leaves another output alone");
+    auto reconnect=hdmi.change(Event::Plug);
+    bus.key=reconnect;
+    check(hdmi.accept(reconnect,source(),b.b,256) && hdmi.configure(reconnect,bus)==ChangeResult::Unchanged &&
+          hdmi.confirm(reconnect,{1,74250,4,true,false,false}) && !hdmi.eld(reconnect),"A to B revokes audio");
+    hdmi.change(Event::Suspend);
+    check(!hdmi.change(Event::Plug).valid() && !hdmi.active(reconnect),"no hotplug publication during suspend");
+    auto wake=hdmi.change(Event::Resume);
+    check(!hdmi.eld(wake) && !hdmi.active(wake) && !hdmi.accept(reconnect,source(),a.b,256),"resume must reprobe");
+    a.b[255]^=1;
+    check(!hdmi.accept(wake,source(),a.b,256) && !hdmi.eld(wake),"bad replacement checksum never leaks old audio");
+    a.b[255]^=1;
+    for (unsigned step=1;step<=3;++step) {
+        auto t=hdmi.change(Event::Plug);
+        Bus broken{t}; broken.failAt=step;
+        check(hdmi.accept(t,source(),a.b,256),"accepted preflight");
+        auto r=hdmi.configure(t,broken);
+        check((r==(step==1?ChangeResult::Rejected:ChangeResult::Restored)) && broken.value==0xa0 &&
+              !hdmi.confirm(t,{1,594000,97,true,true,true}) && !hdmi.eld(t),"transfer error prevents commit");
+        t=hdmi.change(Event::Plug);
+        Bus gone{t}; gone.loseAt=step;
+        check(hdmi.accept(t,source(),a.b,256) && hdmi.configure(t,gone)==ChangeResult::Lost &&
+              gone.calls==step && !hdmi.active(t),"stop on lost ownership, even during verification");
+    }
+    auto t=hdmi.change(Event::Plug);
+    Bus broken{t}; broken.failAt=2; broken.faultyRollback=true;
+    check(hdmi.accept(t,source(),a.b,256) && hdmi.configure(t,broken)==ChangeResult::RestoreFailed &&
+          !hdmi.eld(t),"failed rollback is distinct");
+    t=hdmi.change(Event::Plug);
+    Bus unchanged{t}; unchanged.value=3;
+    check(hdmi.accept(t,source(),a.b,256) && hdmi.configure(t,unchanged)==ChangeResult::Unchanged &&
+          !unchanged.writes && !hdmi.confirm(t,{1,594000,97,true,false,true}) &&
+          !hdmi.active(t),"readback mismatch prevents activation");
+    t=hdmi.change(Event::Plug);
+    Source low=source(); low.scdc=false;
+    Bus blocked{t};
+    check(hdmi.accept(t,low,a.b,256) && hdmi.pending(t)->mode.vic==95 &&
+          success(hdmi.configure(t,blocked)) && blocked.calls==0 &&
+          !hdmi.confirm(t,{1,297000,95,true,true,true}),"no SCDC access on a source without it, stale high state refused");
+    for (unsigned i=0;i<1000;++i) {
+        auto now=hdmi.change(Event::Plug);
+        Bus port{now};
+        const Sink &s = (i&1) ? a : b;
+        check(hdmi.accept(now,source(),s.b,256) && success(hdmi.configure(now,port)) &&
+              hdmi.confirm(now,(i&1)?Observed{1,594000,97,true,true,true}:Observed{1,74250,4,true,false,false}) &&
+              bool(hdmi.eld(now))==bool(i&1) && !hdmi.eld(t),"repeated A/B plug and removal");
+        t=now;
+        hdmi.change(Event::Unplug);
+    }
+}
+
 int main() {
     identityTests();
     videoTests();
+    lifecycleTests();
     std::printf("HDMI hotplug: %u checks, %u failures\n",checks,failures);
     return failures ? 1 : 0;
 }
