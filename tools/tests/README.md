@@ -148,3 +148,45 @@ The 2560 × 1440 and 2880 × 1620 modes describe desktop buffers.
 The panel timing stays fixed. The tests also reject oversized modes and
 detect missing SAGV updates, clock drift and missing cursor restoration.
 These checks exercise a model. Physical scaling still needs a separate boot.
+
+### Output identity and VBlank
+
+`k5_scaled` runs the AGDC loader and vendor methods against a synthetic
+IORegistry. It checks independent colour, timing and scaler replies, mixed
+implicit and explicit indices, duplicate indices, GPU ownership, retirement
+during a query and publication while four readers are active. The missing
+index of a single internal framebuffer maps to slot zero. A competing zero
+makes that slot ambiguous. K5's slot number, the panel's DDC connection
+and the physical display pipe are separate identifiers.
+
+`xifb_vblank` compiles IntelFB's registration and interrupt code with the
+`xg_vblank.c` bridge and simulated registers. It checks the pending interrupt,
+mask transitions, rollback, self-removal, foreign removal and slot reuse.
+Both jobs run AddressSanitizer with UndefinedBehaviorSanitizer, then
+ThreadSanitizer separately. The simulator also checks EDID block bounds,
+a retired panel, the wrong connector, and the source size and link timing
+at each Display 13 mode change.
+
+```bash
+out="$(mktemp -d)/outputs"
+python3 -IB tools/test.py --output "$out" --only 'xifb_*' --require 'xifb_*' \
+  --require k5_scaled --require panel_depth --require visual_roundtrip \
+  --require colour_coefficients --require colour_writer \
+  --require build_intelfb --require build_agdc \
+  --kext-sdk "$SDKK" --ogkm "$OGKM" --deps "$XEGFX_DEPS"
+python3 -IB tools/test.py --verify "$out"
+```
+
+The full simulator matrix currently exercises 118 passing cases and 21
+injected faults. To reproduce the forced power-loss scenario in isolation,
+use the recovery options below **only as arguments to the simulator**.
+Omitting its recovery mask while forcing the same power cut produced 198
+faults on both the previous revision and the session 03 code.
+
+```bash
+bash tools/tests/test_xifb_sim.sh acer46a3 modes xeintelfbpower=0x38000 \
+  xeintelfbhidpi=1 -xegfx-adlp-visual +check13=1 +expect_misc=0x01800150 \
+  +expect_maxw=2880 +modesleep=3
+```
+
+No physical display or sleep transition is involved. Keep the raw logs local.

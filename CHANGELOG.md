@@ -4,6 +4,15 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Resolve AGDC colour, timing and scaler replies on the loader's PCI
+  device and the requested framebuffer. Retain the map through concurrent
+  reads and reject ambiguous indices or removed outputs. An unindexed
+  internal panel can occupy slot zero alongside an indexed display.
+- Restrict cached eDP EDID, built-in panel identity and backlight controls
+  to their local connection. Check the EDID block number before multiplying.
+- Keep a pending VBlank when listeners change on an enabled pipe. Drain
+  in-flight callbacks before returning a registration to another client.
+  The new paths have host and simulator coverage. Physical testing is pending.
 - Wired opt-in Display 13 HiDPI modes into IntelFB. Check the clock, plane
   layout and buffer budget before switching. Restore plane and cursor
   watermarks, including SAGV, on return to native mode. Simulator coverage

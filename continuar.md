@@ -1,13 +1,13 @@
 # XeGfx Enhanced · roteiro de retomada
 
-**Pausa em 30/12/2026, após a sessão 02. Começar pela sessão 03, cor por saída e VBlank.** A próxima entrega é um teste com dois framebuffers e a correção de seleção no AGDC. Reservar os testes físicos com o novo kernel para a sessão 13.
+**Sessão 03 encerrada em 30/12/2026. Retomar pela sessão 04, HDMI, DP e áudio.** A primeira entrega é integrar os seis testes de `harness/hdmi` ao executor. O painel eDP continua na configuração anterior. A validação física dos novos binários está prevista para a sessão 13.
 
 | Referência | Estado |
 | --- | --- |
 | Branch de trabalho | [engineering/46a3-display-sync-pm](https://github.com/rodrigosalesf/XeGfx-intel-drivers-enhanced/tree/engineering/46a3-display-sync-pm) |
 | Base de comparação | `7007e77e1b77525f27dc9ed2ff7504258c29f6a0` na `main` |
-| Última alteração de código da sessão 02 | `62b2f798e604dc3cb33102a9e0329f0fc1ff40af`. O commit seguinte contém este roteiro e o relatório. |
-| Estimativa de escopo | **47%** do pedido completo e **43%** dos sete pilares. [Relatório e critérios](docs/relatorio-sessao-02.md) |
+| Última alteração de código da sessão 03 | `3d58840f7cc8c39945f70289111190aabeea8e6b`. O commit seguinte contém este roteiro e o relatório. |
+| Estimativa de escopo | **47%** do pedido completo e **43%** dos sete pilares. [Relatório e critérios](docs/relatorio-sessao-03.md) |
 | Bancada | Acer Aspire 5 A515-57, Intel ADL-H `8086:46A3`, macOS Tahoe 26.7.3 `25G342`, painel eDP CMN15F5 de 6 bpc, 1920 × 1080 |
 | Sistema em uso na pausa | ACI-R1 anterior, estágio 7, suspensão bloqueada e HDMI desconectado. Nenhum candidato desta rodada foi instalado. |
 
@@ -21,7 +21,7 @@
 ```bash
 git status -sb
 git log -3 --oneline
-git diff --stat 62b2f798e604dc3cb33102a9e0329f0fc1ff40af..HEAD
+git diff --stat 3d58840f7cc8c39945f70289111190aabeea8e6b..HEAD
 sw_vers
 sysctl debug.xegfx_stage debug.xefb_sleep_info
 python3 -IB tools/test.py --list
@@ -33,24 +33,28 @@ python3 -IB tools/test.py --list
 
 **02 · Sincronização e estabilidade.** Entraram o executor de regressão, filas Metal 4 independentes, retenção de recursos até a conclusão, drenagem de submissões, recuperação opcional de memória, comparação de GGTT, marcas de superfície por conexão e HiDPI no Display 13 em simulação. Os testes de GPU, host e modelo têm alcances distintos. O [relatório](docs/relatorio-sessao-02.md) registra as versões e omissões.
 
-## Sessão 03 · AGDC, HiDPI e cor por saída — próxima
+**03 · AGDC, HiDPI, EDID e VBlank.** O [relatório da sessão 03](docs/relatorio-sessao-03.md) registra as reproduções e os limites. O AGDC passou a identificar cada saída pela GPU e pelo índice, mantendo referências durante consultas. O IntelFB limita o EDID à conexão local e preserva o VBlank pendente quando um segundo cliente se registra. Os testes no notebook cobriram 118 cenários de framebuffer, 21 falhas induzidas detectadas, 47 verificações de AGDC e 38 de VBlank. O Accel ainda usa a posição lógica 4 no caminho Intel. O teste de cor com duas saídas usa serviços simulados.
 
-**Primeira reprodução.** Em `kexts/XeGfxAGDC/nvrm-agdc.cpp`, `xegfxColourStages()` consulta o primeiro serviço encontrado e `xegfxFbcapexAnswer()` limita o índice. A nova varredura libera entradas de `gAgdcFB` antes de reconstruir a lista. Verificar o contrato do índice e a vida útil das referências. O risco é associar as capacidades de cor de uma saída a outra.
+## Sessão 04 · HDMI, DisplayPort e áudio — próxima
 
-1. Rodar a linha de base abaixo com os SDKs e dependências configurados. Adicionar ao teste `k5_scaled` dois framebuffers com capacidades diferentes, ordem invertida, remoção durante a leitura, índice inválido e uma GPU desconhecida.
-2. Resolver a saída pelo identificador correto de GPU e framebuffer. Manter referências válidas durante a leitura e trocar a lista sob proteção adequada. Preservar o comportamento padrão quando a identidade for incerta.
-3. Revisar `xegfxagdc_scaled`, gamma, Night Shift, dithering e `kIOFBVBLInterruptType` em `kexts/XeGfxIntelFB/intelfb.cpp`. Verificar retorno ao modo nativo, restauração de WM0/SAGV, cursor, DDB e relógio fixo. Registrar separadamente o que exigir medição física.
+1. Executar o teste isolado abaixo. Seus seis programas cobrem DDC, relógio, catálogo, pacotes de temporização, ELD e extensões. Registrar o conjunto em `tools/xe_test_jobs.py` e testar os requisitos em `runner_contract`. Fazer o executor falhar se algum programa deixar de executar ou falhar. Guardar os casos que já passam.
+2. Comparar `kexts/XeGfxIntelFB/xefb_hdmi_*.h` com os contratos de `kern_hdmi_audio_payload.hpp` e `kern_hdmi_dip_transaction.hpp` no acervo Acer do WhateverXe. Conferir VBT/DDI, HPD, EDID/CTA, SCDC e limites TMDS. Identificar primeiro um defeito reproduzível com um controle válido. Usar um teste de recusa antes de aplicar a correção.
+3. Simular a troca entre monitores A e B com extensões e áudio diferentes. Verificar descarte de EDID e ELD, checksum ruim, áudio PCM e pacotes DIP, reconexão e falhas em cada etapa. Separar HDMI, DP e USB-C. Preservar o painel interno e revalidar se a associação lógica no Accel permite encaminhar a cor para uma segunda saída. Manter o caminho seguro se a associação for incerta.
+4. Validar os limites para 4K60 e a volta a um modo seguro quando o link não comportar a configuração. Repetir os testes da sessão 03 e as compilações afetadas. Diferenciar suporte demonstrado no modelo, código integrado e recursos ainda sem implementação. Reservar monitor externo, áudio após wake e hotplug físico para teste autorizado.
 
 ```bash
-out="$(mktemp -d)/display03"
+bash harness/hdmi/run.sh
+out="$(mktemp -d)/display04"
 python3 -IB tools/test.py --output "$out" --only 'xifb_*' --require 'xifb_*' \
   --require k5_scaled --require panel_depth --require visual_roundtrip \
   --require colour_coefficients --require build_intelfb --require build_agdc \
-  --kext-sdk "$SDKK" --ogkm "$OGKM" --deps "$XEGFX_DEPS"
+  --require runner_contract --kext-sdk "$SDKK" --ogkm "$OGKM" --deps "$XEGFX_DEPS"
 python3 -IB tools/test.py --verify "$out"
 ```
 
-**Concluir quando** os testes demonstrarem isolamento entre saídas, sem referência vencida ou EDID reaproveitado após remoção, com os controles de HiDPI e as compilações de IntelFB e AGDC aprovados. Preservar pelo menos os 114 cenários e as 19 falhas intencionais atuais. Documentar o que falta medir no painel.
+**Para fechar a etapa**, incluir o novo teste HDMI como obrigatório na rodada final, mostrar que as saídas permanecem independentes após reconexão e documentar a capacidade real e as recusas por transporte. Se surgir um bloqueio, registrar a primeira reprodução pendente e o último resultado válido.
+
+**Pendência já isolada para a sessão 07.** No modelo Acer, forçar `+modesleep=3` sem a máscara de recuperação resulta nas mesmas 198 falhas na base e no código da sessão 03. Com a configuração do [guia do simulador](tools/tests/README.md#output-identity-and-vblank), foram 1.004 quadros, oito treinamentos e zero falhas. Conferir as precondições de energia antes de interpretar os resultados. Manter a suspensão real bloqueada nesta bancada.
 
 ## Sessões seguintes
 
@@ -58,7 +62,6 @@ A sequência abaixo organiza o trabalho por dependência. Se uma etapa ultrapass
 
 | Sessão | Trabalho e ponto de entrada | Critério para fechar a etapa |
 | --- | --- | --- |
-| **04 · HDMI, DP e áudio** | Integrar `harness/hdmi/run.sh` ao executor. Revisar `xefb_hdmi_*.h`, VBT/DDI, EDID, SCDC, TMDS e HPD. Comparar os contratos de ELD, áudio PCM e pacotes DIP do WhateverXe. Incluir DP e USB-C. | Testar troca de monitor, checksum inválido, 4K60 aceito ou recusado com modo seguro e reconexões. Reservar áudio após wake e monitor real para a matriz física. |
 | **05 · Energia em repouso** | Conferir FBC, PSR1/2, DMC, DC5/DC6, RC6 e GuC SLPC. Isolar os efeitos de brilho, frequência de atualização, alimentação e apps. | Medir janelas comparáveis sem compilações e identificar o domínio da potência. Relatar residência e consumo com dispersão. A meta de cerca de 3 W exige medição. |
 | **06 · IOSurface e sincronização** | Auditar `XeGfxAccel`, `plugin/`, `userland/` e `xkpi/`. Negociar Linear, Tile-Y, Tile-4 e CCS com ANV. Conferir resolve antes da leitura, cache Mach/LLC, DMA-BUF, `dma_fence`, `drm_syncobj` e timelines. | Cobrir atraso, cancelamento, reuso, produtor encerrado, duas filas e leitura por CPU. Comparar pixels em controles positivos e negativos. Contabilizar cada cópia até o consumidor. |
 | **07 · Suspensão e pressão de memória** | Em `shim/` e `xkpi/`, comparar os caminhos com FreeBSD drm-kmod. Auditar `ww_mutex`, RCU, workqueues, fences, shrinker e memória wired. Revisar `xegfxpm`, GuC/HuC, PPGTT, GGTT, rails e DarkWake. | Injetar falhas de prazo, retomada parcial e concorrência no modelo. Exigir contadores equilibrados, reversão e ausência de referências perdidas. Programar pressão física e ciclos reais para a etapa controlada. |
