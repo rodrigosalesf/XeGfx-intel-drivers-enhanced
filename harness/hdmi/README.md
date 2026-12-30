@@ -1,45 +1,46 @@
-# Standalone HDMI helper tests
+# HDMI and audio contracts
 
-Run from a repository checkout:
+Run `bash harness/hdmi/run.sh` for the ten portable C++17 programs.
+For AddressSanitizer, UndefinedBehaviorSanitizer, per-program completion
+checks and a verified manifest, use the [runner](../../tools/tests/README.md).
 
 ```sh
-bash harness/hdmi/run.sh
-CXX=clang++ bash harness/hdmi/run.sh
+out="$(mktemp -d)/hdmi"
+python3 -IB tools/test.py --output "$out" --only 'xifb_hdmi*' \
+  --require xifb_hdmi --require xifb_hdmi_probe --require runner_contract
+python3 -IB tools/test.py --verify "$out"
 ```
 
-These six portable C++17 tests use synthetic VBT and fake register I/O,
-sanitized EDID fixtures and standard timing data. No kernel build, device
-access, privileged operation, EFI change or IOGraphics service is needed.
+The six original programs cover DDC, the isolated clock diagnostic, the
+38 legacy modes, PLL and AVI data, ELD, CTA extensions and RGB range.
+Sanitized Samsung, LG and Odyssey fixtures retain timings and audio data.
+A verified EDID prefix remains useful for diagnostics. Active planning
+requires all declared blocks and rejects extension-count overrides.
 
-- DDC: unique fixed DDI B VBT route, EDID bounds/checksums, busy, unplug,
-  NAK, timeout and restricted register writes.
-- Clock (harness-only diagnostic, not a driver header): isolated TGL DPLL1 85.5 MHz probe, lock and rollback; no DDI routing.
-- Catalogue: 38 known progressive timing IDs, only advertised modes admitted,
-  malformed EDID and a sink without 1080p; not every mode is physically tested.
-- Timing/AVI: TGL PLL calculation and infoframe checksum/VIC across the catalogue.
-- ELD: stereo PCM 48 kHz/16-bit, two verified sink EDIDs and invalid checksum.
-- Extensions/RGB: checked partial EDID, CTA after DisplayID, multiple CTA blocks,
-  cross-block ELD, malformed extension refusal, QS versus YQ and Q/checksum
-  tests on all 38 timing IDs.
+| Additional program | Coverage |
+| --- | --- |
+| `hotplug` | Monitor replacement, fresh EDID and ELD per connection, CTA VICs 97 and 95, 1,000 alternating connections, SCDC verification and rollback after failed signal confirmation. |
+| `audio` | Stereo LPCM at 48 kHz and 16 bits in one descriptor, N/CTS, packet zero, full and compact layouts, readback and rollback. |
+| `route` | Selected HDA converter on the same connector, generation and transcoder. Short and long connection lists, explicit and inherited formats, loss of ownership. |
+| `segments` | Combined E-DDC transactions, extensions beyond 256 bytes, short reads, checksum, base recheck and removal during every transfer. |
 
-The DDC reader is still deliberately bounded to base plus first extension
-in the fixed 256-byte buffer. The parser accepts this verified prefix even
-when more extensions are advertised and walks every supplied CTA block
-when a longer contiguous EDID is provided. Missing blocks are not read or
-invented; E-DDC segment-pointer transport and DisplayID timing decoding
-are separate integration work. The RGB helper selects the standard range
-without QS and permits an explicit preference with QS. The AVI packet
-signals the actual range only when selection is supported or it matches
-the mode default. Part 2 must program the corresponding physical output
-range; these tests do not change the current driver's output.
+The model covers fixed native HDMI on DDI B with an identified DDC pin,
+8-bit RGB and a verified 38.4 MHz reference. It intersects firmware, source
+and sink limits. 3840 × 2160 at 60 Hz needs a 594 MHz budget and SCDC at
+both ends. Lower advertised timings can qualify independently. DP, USB-C,
+eDP, DVI, LSPCON and ambiguous routes stay outside this path.
 
-The helpers are intentionally **not wired into the driver** in this change.
-They are scoped to the existing TGL physical DDI B assumptions; the caller
-in a future change must check board, VBT, ownership, power, clocks and locking.
-They are not a generic link-training or high-refresh implementation.
+The display owner must serialize the connector, provide live HPD, power,
+clock and link evidence and revoke ownership at every hotplug and power
+transition. Each adapter must enforce ownership and deadlines internally.
+The hardware adapters for extended DDC, SCDC, external scanout and HDA
+remain open work. Tests issue no hardware commands.
 
-EDID fixtures: numeric and ASCII serials and manufacture dates were replaced,
-base-block checksum recomputed, timings and audio descriptors retained. No user
-paths, EFI, logs, firmware, Apple binaries or machine-specific credentials
-are included. See `licenses/XeGfx-HDMI-references.txt` and the project LICENSE
-for source provenance and licensing.
+On macOS, `python3 -IB tools/hdmi_probe.py` reads a filtered inventory.
+It emits no display names, EDIDs, serials or IORegistry paths. A failed
+source yields `null`, an error category and a nonzero exit. Empty arrays
+mean no matching entries were observed. The optional `xeintelfbhdmiinfo=1`
+diagnostic only reports a valid route when a Display 13 panel path already
+reads its VBT. A route cannot establish a live signal or audible playback.
+
+[Reference revisions and licences](../../licenses/XeGfx-HDMI-references.txt)

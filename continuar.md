@@ -1,13 +1,13 @@
 # XeGfx Enhanced · roteiro de retomada
 
-**Sessão 03 encerrada em 30/12/2026. Retomar pela sessão 04, HDMI, DP e áudio.** A primeira entrega é integrar os seis testes de `harness/hdmi` ao executor. O painel eDP continua na configuração anterior. A validação física dos novos binários está prevista para a sessão 13.
+**Sessão 04 encerrada em 30/12/2026. Retomar pela sessão 05, energia em repouso.** Começar pela conferência do estado da bancada e pelas medições de referência. A saída HDMI física continua pendente.
 
 | Referência | Estado |
 | --- | --- |
 | Branch de trabalho | [engineering/46a3-display-sync-pm](https://github.com/rodrigosalesf/XeGfx-intel-drivers-enhanced/tree/engineering/46a3-display-sync-pm) |
 | Base de comparação | `7007e77e1b77525f27dc9ed2ff7504258c29f6a0` na `main` |
-| Última alteração de código da sessão 03 | `3d58840f7cc8c39945f70289111190aabeea8e6b`. O commit seguinte contém este roteiro e o relatório. |
-| Estimativa de escopo | **47%** do pedido completo e **43%** dos sete pilares. [Relatório e critérios](docs/relatorio-sessao-03.md) |
+| Última alteração de código da sessão 04 | `f00346c81163363b75e09e3581614903bd8458cf`. O commit seguinte contém este roteiro e o relatório. |
+| Estimativa de escopo | **50%** do pedido completo e **43%** dos sete pilares. [Relatório e critérios](docs/relatorio-sessao-04.md) |
 | Bancada | Acer Aspire 5 A515-57, Intel ADL-H `8086:46A3`, macOS Tahoe 26.7.3 `25G342`, painel eDP CMN15F5 de 6 bpc, 1920 × 1080 |
 | Sistema em uso na pausa | ACI-R1 anterior, estágio 7, suspensão bloqueada e HDMI desconectado. Nenhum candidato desta rodada foi instalado. |
 
@@ -21,7 +21,7 @@
 ```bash
 git status -sb
 git log -3 --oneline
-git diff --stat 3d58840f7cc8c39945f70289111190aabeea8e6b..HEAD
+git diff --stat f00346c81163363b75e09e3581614903bd8458cf..HEAD
 sw_vers
 sysctl debug.xegfx_stage debug.xefb_sleep_info
 python3 -IB tools/test.py --list
@@ -35,28 +35,20 @@ python3 -IB tools/test.py --list
 
 **03 · AGDC, HiDPI, EDID e VBlank.** O [relatório da sessão 03](docs/relatorio-sessao-03.md) registra as reproduções e os limites. O AGDC passou a identificar cada saída pela GPU e pelo índice, mantendo referências durante consultas. O IntelFB limita o EDID à conexão local e preserva o VBlank pendente quando um segundo cliente se registra. Os testes no notebook cobriram 118 cenários de framebuffer, 21 falhas induzidas detectadas, 47 verificações de AGDC e 38 de VBlank. O Accel ainda usa a posição lógica 4 no caminho Intel. O teste de cor com duas saídas usa serviços simulados.
 
-## Sessão 04 · HDMI, DisplayPort e áudio — próxima
+**04 · HDMI 4K60 e áudio.** O [relatório da sessão 04](docs/relatorio-sessao-04.md) separa o código integrado dos contratos em simulação. O Accel protege a posição do painel. O IntelFB dispõe de leitura opcional da rota VBT, desligada por padrão. Dez programas HDMI cobrem EDID, E-DDC, SCDC, troca de monitor, conversor HDA, LPCM, ELD e DIP. A regressão fechou com 83 tarefas aprovadas e 13 omitidas. [Guia de reprodução](harness/hdmi/README.md). O notebook mostrou apenas o painel interno, sem saída de áudio HDMI. O encerramento antecipado deixou a rodada isolada de GPU e a cadência sem repetição nesta sessão.
 
-1. Executar o teste isolado abaixo. Seus seis programas cobrem DDC, relógio, catálogo, pacotes de temporização, ELD e extensões. Registrar o conjunto em `tools/xe_test_jobs.py` e testar os requisitos em `runner_contract`. Fazer o executor falhar se algum programa deixar de executar ou falhar. Guardar os casos que já passam.
-2. Comparar `kexts/XeGfxIntelFB/xefb_hdmi_*.h` com os contratos de `kern_hdmi_audio_payload.hpp` e `kern_hdmi_dip_transaction.hpp` no acervo Acer do WhateverXe. Conferir VBT/DDI, HPD, EDID/CTA, SCDC e limites TMDS. Identificar primeiro um defeito reproduzível com um controle válido. Usar um teste de recusa antes de aplicar a correção.
-3. Simular a troca entre monitores A e B com extensões e áudio diferentes. Verificar descarte de EDID e ELD, checksum ruim, áudio PCM e pacotes DIP, reconexão e falhas em cada etapa. Separar HDMI, DP e USB-C. Preservar o painel interno e revalidar se a associação lógica no Accel permite encaminhar a cor para uma segunda saída. Manter o caminho seguro se a associação for incerta.
-4. Validar os limites para 4K60 e a volta a um modo seguro quando o link não comportar a configuração. Repetir os testes da sessão 03 e as compilações afetadas. Diferenciar suporte demonstrado no modelo, código integrado e recursos ainda sem implementação. Reservar monitor externo, áudio após wake e hotplug físico para teste autorizado.
+## Sessão 05 · Energia em repouso — próxima
 
-```bash
-bash harness/hdmi/run.sh
-out="$(mktemp -d)/display04"
-python3 -IB tools/test.py --output "$out" --only 'xifb_*' --require 'xifb_*' \
-  --require k5_scaled --require panel_depth --require visual_roundtrip \
-  --require colour_coefficients --require build_intelfb --require build_agdc \
-  --require runner_contract --kext-sdk "$SDKK" --ogkm "$OGKM" --deps "$XEGFX_DEPS"
-python3 -IB tools/test.py --verify "$out"
-```
+1. Reler o pedido original e os relatórios 03 e 04. Validar os hashes e a branch. Manter o ACI-R1, a tela e as configurações atuais. O comando `python3 -IB tools/hdmi_probe.py` coleta o inventário filtrado, sem tocar na saída.
+2. Conferir no código o que cada contador de FBC, PSR1/2, DMC, DC5/DC6, RC6 e GuC SLPC realmente mede. Separar capacidade, habilitação e residência observada. Consultar apenas fontes de leitura acessíveis e registrar as ausências.
+3. Antes de compilar, medir pelo menos três janelas comparáveis em repouso. Registrar brilho, alimentação, frequência, temperatura e carga dos aplicativos. Distinguir potência do pacote, descarga da bateria e consumo na tomada. Evitar conclusões sobre a meta de 3 W sem domínio e duração conhecidos.
+4. Reproduzir uma divergência de energia em teste de host, manter controles de recusa e revalidar `xg_pm_gates`, `xg_pm_down`, `xifb_*` e builds afetados. Repetir a medição apenas com condições compatíveis. Encerrar com relatório, hashes, patch e branch conferida.
 
-**Para fechar a etapa**, incluir o novo teste HDMI como obrigatório na rodada final, mostrar que as saídas permanecem independentes após reconexão e documentar a capacidade real e as recusas por transporte. Se surgir um bloqueio, registrar a primeira reprodução pendente e o último resultado válido.
+**Pendência de integração para a sessão 12.** Implementar os adaptadores físicos de DDC/SCDC, controle de uma segunda saída e associação ao HDA antes da qualificação. Repetir a GPU isolada e a cadência antes de comparar versões. DP e USB-C precisam de seus próprios caminhos. Na sessão 13, verificar 4K60 real, PCM, remoção e retorno após repouso antes e depois de reconectar o cabo. O modelo não substitui essa verificação.
 
-**Pendência já isolada para a sessão 07.** No modelo Acer, forçar `+modesleep=3` sem a máscara de recuperação resulta nas mesmas 198 falhas na base e no código da sessão 03. Com a configuração do [guia do simulador](tools/tests/README.md#output-identity-and-vblank), foram 1.004 quadros, oito treinamentos e zero falhas. Conferir as precondições de energia antes de interpretar os resultados. Manter a suspensão real bloqueada nesta bancada.
+**Pendência já isolada para a sessão 07.** No modelo Acer, forçar `+modesleep=3` sem a máscara de recuperação resulta nas mesmas 198 falhas na base e no código da sessão 04. Com a configuração do [guia do simulador](tools/tests/README.md#output-identity-and-vblank), foram 1.004 quadros, oito treinamentos e zero falhas. Conferir as precondições de energia antes de interpretar os resultados. Manter a suspensão real bloqueada nesta bancada.
 
-## Sessões seguintes
+## Roadmap das sessões 05 a 13
 
 A sequência abaixo organiza o trabalho por dependência. Se uma etapa ultrapassar uma sessão, registrar a primeira pendência reproduzível e retomar a mesma etapa antes de avançar.
 

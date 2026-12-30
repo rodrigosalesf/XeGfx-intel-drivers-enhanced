@@ -4,6 +4,11 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Protect the Intel panel copy and colour path from secondary and
+  unidentified framebuffers. Add an opt-in, passive Display 13 VBT report.
+- Register the [HDMI contracts](harness/hdmi/README.md) and a read-only
+  inventory. HDMI 4K60, HDA and rollback use simulated adapters.
+
 - Resolve AGDC colour, timing and scaler replies on the loader's PCI
   device and the requested framebuffer. Retain the map through concurrent
   reads and reject ambiguous indices or removed outputs. An unindexed

@@ -177,7 +177,7 @@ python3 -IB tools/test.py --output "$out" --only 'xifb_*' --require 'xifb_*' \
 python3 -IB tools/test.py --verify "$out"
 ```
 
-The full simulator matrix currently exercises 118 passing cases and 21
+The full simulator matrix currently exercises 130 passing cases and 22
 injected faults. To reproduce the forced power-loss scenario in isolation,
 use the recovery options below **only as arguments to the simulator**.
 Omitting its recovery mask while forcing the same power cut produced 198
@@ -190,3 +190,13 @@ bash tools/tests/test_xifb_sim.sh acer46a3 modes xeintelfbpower=0x38000 \
 ```
 
 No physical display or sleep transition is involved. Keep the raw logs local.
+
+
+### HDMI and audio
+
+The [ten HDMI programs](../../harness/hdmi/README.md) run as `xifb_hdmi`.
+Each program must finish exactly once with its own completion record.
+`xifb_hdmi_probe` uses synthetic inputs for privacy and failure checks.
+`k5_scaled` also exercises the Accel panel slot and colour lookup. The
+simulator checks the optional VBT property and catches a corrupted limit.
+The live inventory is a separate manual read with `python3 -IB tools/hdmi_probe.py`.
