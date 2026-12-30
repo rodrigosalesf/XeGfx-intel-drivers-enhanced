@@ -95,6 +95,7 @@ def jobs(a, out):
         yield Job(name, 'cpu', [('compile', compiler + flags + [source, '-o', binary]),
                                 ('execute', [binary])])
     for name, script in [('runner_contract', 'tools/tests/host/runner_contract.py'),
+                         ('xifb_hdmi_probe', 'tools/tests/host/hdmi_observation.py'),
                          ('colour_writer', 'aci/tests/colour_writer.py')]:
         yield Job(name, 'cpu', [('script', python + [script])])
     for mode in ('address,undefined', 'thread'):
