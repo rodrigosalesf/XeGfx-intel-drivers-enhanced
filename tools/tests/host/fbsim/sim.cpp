@@ -100,6 +100,12 @@ static void same(const std::map<uint32_t, uint32_t> &a, const std::map<uint32_t,
 static void boot() {
     static std::vector<uint8_t> store(33u << 20); uint8_t *bar = (uint8_t *)(((uintptr_t)store.data() + 0xffffff) & ~(uintptr_t)0xffffff);
     hw().edid = makeEdid(*M);
+    if (opt["extension"]) {
+        hw().edid[126] = 1; --hw().edid[127];
+        hw().edid.resize(256);
+        hw().edid[128] = 2; hw().edid[129] = 3; hw().edid[130] = 4;
+        hw().edid[255] = 247;
+    }
     if (opt["corrupt"]) hw().edid.back() ^= 1;
     hw().boot(*M, bar);
     if (opt["invalidClock"]) hw().r(0x46000) ^= 1;
@@ -212,6 +218,57 @@ static void light() {
     step("brightness, awake again"); to(2); picture(); fb->getAttribute(XIFB_ATTR_BKSV, &v); if (v + 8 < 40000 || v > 40000) fault(str("after waking the level is %lu, it was 40000", (unsigned long)v));
 }
 
+// A display's connection index is local to its framebuffer. Only connection
+// zero of this panel may supply its EDID, built-in flags or backlight.
+static void ddc() {
+    step("panel DDC");
+    uint8_t data[136] = {};
+    IOByteCount size = sizeof data;
+    uintptr_t attr[16] = {};
+    auto refused = [&](IOIndex ci, UInt32 block, IOSelect type) {
+        memset(data, 0x5a, sizeof data);
+        size = sizeof data;
+        if (fb->getDDCBlock(ci, block, type, 0, data, &size) == kIOReturnSuccess || size != sizeof data)
+            fault(str("unexpected EDID answer for connection %u block %u type %u", (unsigned)ci, block, (unsigned)type));
+        for (auto b : data) if (b != 0x5a) { fault("refused DDC request wrote data"); break; }
+    };
+    if (opt["corrupt"]) {
+        if (fb->hasDDCConnect(0)) fault("invalid EDID advertised");
+        refused(0, 1, 0);
+        return;
+    }
+    if (!fb->hasDDCConnect(0) || fb->getAttributeForConnection(0, kConnectionSupportsHLDDCSense, attr))
+        fault("valid panel missing");
+    for (unsigned i = 0; i < hw().edid.size() / 128; ++i) {
+        memset(data, 0x5a, sizeof data);
+        size = sizeof data;
+        if (fb->getDDCBlock(0, i + 1, 0, 0, data, &size) || size != 128 || data[128] != 0x5a ||
+            memcmp(data, hw().edid.data() + i * 128, 128)) fault("wrong panel block");
+    }
+    size = 32;
+    if (fb->getDDCBlock(0, 1, 0, 0, data, &size) || size != 32 || memcmp(data, hw().edid.data(), 32))
+        fault("short DDC read");
+    if (fb->hasDDCConnect(1) || !fb->getAttributeForConnection(1, kConnectionSupportsHLDDCSense, attr))
+        fault("panel DDC advertised on a different connection");
+    refused(1, 1, 0);
+    refused(0, 1, 1);
+    refused(0, 0, 0);
+    refused(0, (UInt32)hw().edid.size() / 128 + 1, 0);
+    if (!fb->getAttributeForConnection(1, kConnectionFlags, attr) && (*attr & kIOConnectionBuiltIn))
+        fault("foreign connection marked built in");
+    if (!fb->getAttributeForConnection(1, kConnectionCheckEnable, attr) && *attr)
+        fault("foreign connection forced online");
+    UInt32 display = 0;
+    if (!fb->getAppleSense(1, nullptr, nullptr, nullptr, &display) && display == kPanelTFTConnect)
+        fault("foreign connection called a panel");
+    if (!fb->setAttributeForConnection(1, XIFB_ATTR_BKLT, 10000)) fault("foreign backlight changed this panel");
+    fb->inactive = true;
+    if (fb->hasDDCConnect(0) || !fb->getAttributeForConnection(0, kConnectionSupportsHLDDCSense, attr))
+        fault("retired panel still advertises DDC");
+    refused(0, 1, 0);
+    fb->inactive = false;
+}
+
 int main(int argc, char **argv) {
     std::string what = argc > 2 ? argv[2] : ""; for (auto &m : machines()) if (argc > 1 && !strcmp(argv[1], m.name)) M = &m;
     if (!M) { printf("sim <machine> <scenario> [-v] [boot-arg=value]\n"); return 2; }
@@ -223,7 +280,8 @@ int main(int argc, char **argv) {
     }
     boot(); mapped(0x10000000, 0x3000000); mapped(0x14000000, 0x3000000); step("in use"); use(); picture();
     step("a picture in X tiles"); { const bool took = flip(0x10000000, (M->w * 4 + 511) / 512 * 512, true); idle(40); if (took != (M->ver == 12)) fault(took ? "X tiles are taken on a display that cannot read them" : "X tiles are refused"); picture(); use(); picture(); }
-    if (what == "modes") modes();
+    if (what == "ddc") ddc();
+    else if (what == "modes") modes();
     else if (what == "light") light();
     else if (what == "panel") { for (int i = 0; i < 2; i++) { step("panel test"); const auto was = settings(); if (const int e = sysctlSet("xefb_panel_test", 2)) fault(str("the panel test is refused: %d", e)); idle(5000); picture(); same(was, settings()); use(); picture(); } }
     else if (what == "sleep") for (int i = 1; i <= 2; i++) { sleepOnce(DISPLAY, str("display sleep %d", i)); sleepOnce(KEEPS, str("sleep with the power kept %d", i)); sleepOnce(DARK, str("sleep with a dark wake %d", i)); }

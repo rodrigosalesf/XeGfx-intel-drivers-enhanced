@@ -221,6 +221,8 @@ public:
 class IOService : public IORegistryEntry {
 public:
     IOService *provider = nullptr;
+    bool inactive = false;
+    bool isInactive() const { return inactive; }
     IOService *getProvider() const { return provider; }
     OSIterator *getClientIterator() const { return new OSIterator; }
     virtual IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) { return kIOReturnUnsupported; }
@@ -243,7 +245,7 @@ inline IOService *copyMatchingService(OSDictionary *d) {
 // --- memory: every piece gets a made-up physical address, so that the GGTT can be followed back ---
 typedef uint64_t addr64_t;
 #define kernel_task 0
-enum { kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 0x10, kIOMemoryMapperNone = 0x800, kEnabledInterruptState = 1 };
+enum { kIODDCBlockTypeEDID = 0, kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 0x10, kIOMemoryMapperNone = 0x800, kEnabledInterruptState = 1 };
 struct Phys { std::vector<uint8_t> mem; uint64_t pa; };
 inline std::map<uint64_t, Phys *> &physMap() { static std::map<uint64_t, Phys *> m; return m; }
 inline Phys *physNew(uint64_t bytes, uint64_t at = 0) {

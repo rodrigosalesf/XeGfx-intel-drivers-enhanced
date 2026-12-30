@@ -2342,7 +2342,7 @@ public:
     }
     IOReturn connectFlags(IOIndex ci, IODisplayModeID id, IOOptionBits *flags) override {
         uint32_t m;
-        if (!modeOf(id, &m) || !flags) return IONDRVFramebuffer::connectFlags(ci, id, flags);
+        if (ci != 0 || isInactive() || !modeOf(id, &m) || !flags) return IONDRVFramebuffer::connectFlags(ci, id, flags);
         *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (m ? 0 : kDisplayModeDefaultFlag);
         return kIOReturnSuccess;
     }
@@ -2843,15 +2843,25 @@ public:
         if (!fVblLock) fVblLock = IOLockAlloc();
         return IONDRVFramebuffer::start(provider);
     }
-    bool hasDDCConnect(IOIndex ci) override { return fMux.offline ? false : fEdidLen ? true : IONDRVFramebuffer::hasDDCConnect(ci); }
+    // The eDP AUX cache and panel controls belong to connection zero of
+    // this framebuffer. AGDC's framebuffer index is a different namespace.
+    bool hasDDCConnect(IOIndex ci) override {
+        if (ci != 0 || isInactive() || fMux.offline) return false;
+        return fEdidLen || IONDRVFramebuffer::hasDDCConnect(ci);
+    }
     IOReturn getDDCBlock(IOIndex ci, UInt32 block, IOSelect type, IOOptionBits opt, UInt8 *data, IOByteCount *len) override {
-        if (fMux.offline) return kIOReturnUnsupported;
+        if (ci != 0 || isInactive() || fMux.offline) return kIOReturnUnsupported;
         if (!fEdidLen) return IONDRVFramebuffer::getDDCBlock(ci, block, type, opt, data, len);
-        if (!data || !len || block < 1 || (int)(block * 128) > fEdidLen) return kIOReturnUnsupported;
-        IOByteCount n = *len < 128 ? *len : 128; bcopy(fEdid + (block - 1) * 128, data, n); *len = n;
+        if (!data || !len || type != kIODDCBlockTypeEDID || !block || block > (UInt32)fEdidLen / 128)
+            return kIOReturnUnsupported;
+        IOByteCount n = *len < 128 ? *len : 128;
+        bcopy(fEdid + (block - 1) * 128, data, n);
+        *len = n;
         return kIOReturnSuccess;
     }
     IOReturn getAttributeForConnection(IOIndex ci, IOSelect attr, uintptr_t *value) override {
+        if (isInactive()) return kIOReturnNotReady;
+        if (ci != 0) return IONDRVFramebuffer::getAttributeForConnection(ci, attr, value);
         if (attr == kConnectionCheckEnable || attr == kConnectionEnable) {
             fMuxAsked = fMuxAsked + 1;
             if (fMux.offline) { if (value) *value = 0; return kIOReturnSuccess; }   // success with 0: the display is not here
@@ -2941,7 +2951,8 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn setAttributeForConnection(IOIndex ci, IOSelect attr, uintptr_t value) override {
-        if (fBlPeriod && attr == XIFB_ATTR_BKLT) {
+        if (isInactive()) return kIOReturnNotReady;
+        if (ci == 0 && fBlPeriod && attr == XIFB_ATTR_BKLT) {
             if (fMux.away() && fPanelOff) fPnl.blduty = blDuty(value);  // for when the panel is back
             else blSet(blDuty(value));
             return kIOReturnSuccess;
@@ -2950,7 +2961,7 @@ public:
     }
     IOReturn getAppleSense(IOIndex ci, UInt32 *sense, UInt32 *primary, UInt32 *extended, UInt32 *displayType) override {
         IOReturn r = IONDRVFramebuffer::getAppleSense(ci, sense, primary, extended, displayType);
-        if (fBlPeriod && displayType && !primary && !extended) { *displayType = kPanelTFTConnect; return kIOReturnSuccess; }
+        if (ci == 0 && !isInactive() && fBlPeriod && displayType && !primary && !extended) { *displayType = kPanelTFTConnect; return kIOReturnSuccess; }
         return r;
     }
     // the panel's size and refresh, and ValidForHiRes so the 2x sizes reach Displays settings (I-059 on NVRMFB)

@@ -51,6 +51,11 @@ done; wait
 one acer46a3 start xegfxaci=1 -xegfx-adlp-visual-st1 +expect_misc=0x01800154 & N=$((N + 1))
 one lat7430 start -xegfx-adlp-visual +expect_misc=0 & N=$((N + 1))
 wait
+# One EDID cache per built-in panel, across valid and corrupt extensions.
+for args in "" "+extension=1" "+corrupt=1" "+extension=1 +corrupt=1"; do
+    one acer46a3 ddc $args & N=$((N + 1))
+done
+wait
 # Display 13 never raises the firmware clock. Test both new sizes, rollback,
 # level 0 and separate SAGV settings before and after panel / system sleep.
 one acer46a3 modes +expect_maxw=1920 & N=$((N + 1))
@@ -90,6 +95,8 @@ plant wells-at-once 's/for \(unsigned i = 4; i > 0; i--\) \{/for (unsigned i = 0
 plant no-training 's/const bool trained = linkTrain\(\);/const bool trained = true;/' g15 panel &
 plant pwm-period 's/xifbPwmRestore\(lost, fSeqKept, fBlCtl\)/0u/' xps9320 s3 $ALL &
 plant no-backlight 's/wr\(0xc7204, rd\(0xc7204\) \| 4u\);$/;/' xps9320 sleep $P=0x8000 & wait
+plant wrong-connector 's/ci != 0 \|\| isInactive\(\) \|\| fMux.offline/isInactive() || fMux.offline/' acer46a3 ddc &
+plant stale-edid 's/ci != 0 \|\| isInactive\(\) \|\| fMux.offline/ci != 0 || fMux.offline/' acer46a3 ddc &
 plant no-sagv 's/wr\(XIFB_P1_SAGV, plan.sagv.plane\);/;/' acer46a3 modes xeintelfbhidpi=1 +check13=1 &
 plant no-cursor-restore 's/wr\(XIFB_CUR_SAGV, fSagvWas.cursor\);/;/' acer46a3 modes xeintelfbhidpi=1 +check13=1 &
 plant fixed-clock-drift 's/!fPlan13\[m >> 4\].count \|\| !fixedLayout13\(\)/!fPlan13[m >> 4].count/' acer46a3 modes xeintelfbhidpi=1 +check13=1 & wait
