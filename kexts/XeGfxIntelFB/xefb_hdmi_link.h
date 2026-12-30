@@ -18,6 +18,7 @@ struct Source {
     bool scdc, hpd, owned;
     unsigned refKHz; // verified combo-PLL reference
 };
+enum class Selection { Best, Fhd60 };
 struct LinkPlan {
     XeTiming::Mode mode {};
     uint32_t pll0 = 0, pll1 = 0, avi[8] {};
@@ -90,7 +91,7 @@ inline bool only420Unchecked(const uint8_t *p, unsigned n, unsigned vic) {
         return false;
     });
 }
-inline bool allowsUhdUnchecked(const uint8_t *p, unsigned n, const XeTiming::Mode &m) {
+inline bool explicitRgbUnchecked(const uint8_t *p, unsigned n, const XeTiming::Mode &m) {
     if (only420Unchecked(p,n,m.vic)) return false;
     if (XeModes::ctaVicUnchecked(p,n,m.vic)) return true;
     for (unsigned i = 54; i <= 108; i += 18)
@@ -107,7 +108,7 @@ inline bool supportsSource(const Source &s) {
            s.route.pin>=1 && s.route.pin<=3 && s.maxKHz && s.maxKHz<=600000 &&
            s.route.limitKHz<=594000 && s.bpc==8 && s.refKHz==38400;
 }
-inline LinkPlan plan(const Source &s, const uint8_t *edid, unsigned n) {
+inline LinkPlan plan(const Source &s, const uint8_t *edid, unsigned n, Selection select=Selection::Best) {
     if (!supportsSource(s)) return {};
     const auto sink = sinkLimits(edid,n);
     if (!sink.maxKHz) return {};
@@ -116,10 +117,16 @@ inline LinkPlan plan(const Source &s, const uint8_t *edid, unsigned n) {
     p.budgetKHz = s.maxKHz < sink.maxKHz ? s.maxKHz : sink.maxKHz;
     if (s.route.limitKHz && s.route.limitKHz < p.budgetKHz) p.budgetKHz = s.route.limitKHz;
     if ((!s.scdc || !sink.scdc) && p.budgetKHz > 340000) p.budgetKHz = 340000;
-    if (p.budgetKHz >= uhd60.khz && allowsUhdUnchecked(edid,n,uhd60)) {
+    if (select==Selection::Fhd60) {
+        // The first link must explicitly announce CTA-16 or its exact DTD.
+        // A standard timing with the same size cannot establish blanking.
+        const auto &fhd=XeTiming::get(XeTiming::FHD60);
+        if (p.budgetKHz<fhd.khz || !explicitRgbUnchecked(edid,n,fhd)) return {};
+        p.mode=fhd;
+    } else if (p.budgetKHz >= uhd60.khz && explicitRgbUnchecked(edid,n,uhd60)) {
         p.mode = uhd60;
         p.scdc = 3; // scrambling enabled, clock ratio 1/40
-    } else if (p.budgetKHz >= uhd30.khz && allowsUhdUnchecked(edid,n,uhd30)) {
+    } else if (p.budgetKHz >= uhd30.khz && explicitRgbUnchecked(edid,n,uhd30)) {
         p.mode = uhd30;
     } else {
         uint64_t mask = XeModes::advertised(edid,n);

@@ -342,3 +342,35 @@ https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  * DEALINGS IN THE SOFTWARE.
  */
+
+Alder Lake DDI B diagnostic, 1080p plan and host model
+
+The segmented GMBUS reader extends the standalone helper by ClaudevanAndrade
+(BSD-2-Clause AND MIT, see LICENSE and the MIT notices above). The review
+branches below informed the semaphore and STOP handling. Their board policy,
+display activation, allocations and audio driver are not imported.
+
+https://github.com/ClaudevanAndrade/XeGfx-intel-drivers/blob/aafbf2ce6130a63c681c881b3e0459514094c7f6/kexts/XeGfxIntelFB/xefb_hdmi_edid.h
+https://github.com/ClaudevanAndrade/XeGfx-intel-drivers/blob/7148fb9181c11ace660a05cb5ce970baf1812b26/kexts/XeGfxIntelFB/xefb_hdmi_edid.h
+
+Linux v6.18 register definitions, topology and allocation constraints.
+The Intel MIT permission and disclaimer above apply to these references.
+Copyright © 2014-2019, 2020, 2022, 2023, 2025 Intel Corporation.
+The Dave Airlie, Intel and Tungsten Graphics notices for GMBUS, DPLL
+and i915_reg.h are retained above.
+
+https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/drivers/gpu/drm/i915/display/intel_display_regs.h
+https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/drivers/gpu/drm/i915/display/intel_gmbus.c
+https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/drivers/gpu/drm/i915/display/intel_gmbus_regs.h
+https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/drivers/gpu/drm/i915/display/skl_watermark.c
+https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/drivers/gpu/drm/i915/display/skl_watermark_regs.h
+https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/drivers/gpu/drm/i915/display/intel_dpll_mgr.c
+https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/drivers/gpu/drm/i915/display/intel_display_device.c
+https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/drivers/gpu/drm/i915/display/intel_hotplug_irq.c
+https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/drivers/gpu/drm/i915/display/intel_display_power_map.c
+https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/drivers/gpu/drm/i915/i915_reg.h
+https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/drivers/gpu/drm/i915/gt/intel_ggtt.c
+https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/drivers/gpu/drm/i915/gt/uc/intel_guc.h
+
+The GuC exclusion was also checked against the drm-kmod build input.
+https://github.com/freebsd/drm-kmod/blob/c16de0f9fa84f70b9551f69fde837a7f3a73c0e9/drivers/gpu/drm/i915/gt/intel_ggtt.c

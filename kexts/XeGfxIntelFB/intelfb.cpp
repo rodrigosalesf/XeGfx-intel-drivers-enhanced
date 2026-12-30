@@ -179,7 +179,8 @@ static bool xifbReadEdid(uint8_t *edid, int *len)
     return true;
 }
 #include "xifb_vbt.h"
-#include "xefb_hdmi_edid.h"
+#include "xefb_hdmi_acer.h"
+#include "xefb_hdmi_adlp.h"
 #include "xifb_wm.h"
 #include "xifb_hidpi13.h"
 #include "xifb_auxbl.h"
@@ -1618,6 +1619,8 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         return o;
     }
 public:
+    static int hdmiProbeCtl(struct sysctl_oid *, void *, int, struct sysctl_req *);
+    static int hdmiLastCtl(struct sysctl_oid *, void *, int, struct sysctl_req *);
     static int powerCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req);
     static int powerInfoCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req);
     static int regCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req);
@@ -1773,12 +1776,14 @@ public:
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - fDiagDownAt, &ns); return (uint32_t)(ns / 1000000);
     }
     IOReturn powerStateWillChangeTo(IOPMPowerFlags flags, unsigned long st, IOService *dev) override {
+        if (st<2) hdmiHold(fHdmiDown,true);
         if (st < 2) fDiagDownAt = mach_absolute_time();
         fDiagWillFlags = (uint32_t)flags; fDiagWillState = (uint32_t)st; fDiagWillMs = 0;
         XIFBLOG("power: will change to %lu, flags %08lx (usable %d)", st, (unsigned long)flags, !!(flags & kIOPMDeviceUsable));
         return IONDRVFramebuffer::powerStateWillChangeTo(flags, st, dev);
     }
     IOReturn setPowerState(unsigned long ord, IOService *dev) override {
+        if (ord<2) hdmiHold(fHdmiDown,true);
         if (ord < 2) XIFBLOG("power: setPowerState %lu, %u ms after will-change", ord, sinceDownMs());
         if (ord < 2 && fPwrState == 2 && fDownCall && gDownWaitMs > 0 && !fWsAsleep && !fMux.offline) {   // offline: WindowServer has nothing to blank
             fDownOrd = ord; fDownDev = dev;
@@ -1790,6 +1795,7 @@ public:
     }
     // the next start is the firmware's: it draws on the integrated GPU
     void systemWillShutdown(IOOptionBits spec) override {
+        hdmiHold(fHdmiDown,true);
         if (fMux.moved) { XIFBLOG("mux: back to the integrated GPU before the shutdown"); fMuxAcpi.order(XIFB_MUX_IGPU); }
         IONDRVFramebuffer::systemWillShutdown(spec);
     }
@@ -1821,6 +1827,7 @@ public:
             IOLockLock(fPowerLock); dcSet(fPower & XIFB_PW_DC6 ? 2 : 1); IOLockUnlock(fPowerLock);
         }
         if (fMuxLock) IOLockUnlock(fMuxLock);
+        if (ord==2) hdmiHold(fHdmiDown,false);
         if (up && (away || fPsrLate) && fMuxCall) thread_call_enter(fMuxCall);   // asked back while asleep, the firmware moved the mux, or self refresh still to come
         return r;
     }
@@ -2267,15 +2274,95 @@ private:
         for (uint32_t i = 0; i < n; i++) to[i] = s[i];
         map->release(); return true;
     }
+    // An explicit command on a qualified board, never a worker at boot.
+    // Power, panel tests, modesets and probe I/O share the existing sleeping
+    // lock. No service matching, allocation or user copy under this lock.
+    bool fHdmiWant=false, fHdmiHeld=false, fHdmiDown=false;
+    XeHDMI::Route fHdmiRoute{};
+    XeHDMI::Adlp::Sample fHdmiLast{};
+
+    void hdmiHold(bool &hold,bool on) {
+        if (!fHdmiWant || !fPowerLock) return;
+        IOLockLock(fPowerLock);
+        hold=on;
+        IOLockUnlock(fPowerLock);
+    }
+    bool hdmiOwner() {
+        auto *pci=OSDynamicCast(IOPCIDevice,getProvider());
+        if (!pci || pci->isInactive() || pci->getProperty("nmxgpu-claimed")!=kOSBooleanTrue) return false;
+        // XeGfxResident lives under IOResources. The claim belongs to the
+        // framebuffer's own provider. Stage alone cannot identify a GPU.
+        auto *matching=serviceMatching("XeGfxResident");
+        if (!matching) return false;
+        IOService *resident=copyMatchingService(matching);
+        matching->release();
+        if (!resident) return false;
+        OSObject *value=resident->copyProperty("XeGfxStage");
+        const auto *stage=OSDynamicCast(OSNumber,value);
+        const bool ready=!resident->isInactive() && stage && stage->unsigned32BitValue()==7;
+        if (value) value->release();
+        resident->release();
+        return ready;
+    }
+    bool hdmiAvailable() {
+        // The furthest access in the plan is DPCLKA_CFGCR0, above GMBUS.
+        return fR && fMmio && fMmio->getLength()>=0x164284 && !isInactive() &&
+               !fHdmiDown && !fHdmiHeld && !fPower && !fSleepOn && fPwrState==2 &&
+               (fWsaa&15)==kIOWSAA_Accelerated && !fWsAsleep && !fPanelOff &&
+               !fBlank && !fMuxOn && !fBig && fTimingOk && fEdidLen>=128 &&
+               fT[NVK5_T_HVIS]==1920 && fT[NVK5_T_VVIS]==1080;
+    }
+    struct HdmiProbeIO {
+        XeGfxIntelFramebuffer *fb;
+        uint64_t start;
+        uint32_t read(uint32_t r) { return fb->rd(r); }
+        void write(uint32_t r,uint32_t v) { fb->wr(r,v); }
+        void delay() { IOSleep(1); }
+        bool available() { return fb->hdmiAvailable() && msSince(start)<750; }
+    };
+    int hdmiSample(bool owner,XeHDMI::Adlp::Scratch *scratch) {
+        auto &out=fHdmiLast;
+        const uint32_t seq=out.sequence;
+        out={};
+        out.sequence=seq==~0u ? seq : seq+1;
+        out.state="unavailable";
+        if (seq==~0u || !owner || !hdmiAvailable()) return EBUSY;
+        if (!fHdmiRoute.pin) { out.state="route"; return EINVAL; }
+        if (!scratch) return ENOMEM;
+        // Reject an unavailable register bank before touching pipe registers.
+        const uint32_t wells=rd(XIFB_PWR_DRIVER);
+        if (wells==~0u || (wells&0x401)!=0x401 || (rd(XIFB_DC_STATE)&0xf)) return EBUSY;
+        const uint32_t dssm=rd(0x51004), panel=rd(0x70008);
+        if (xifbCdclkRef(dssm)!=38400 ||
+            XifbHiDPI13::fixedClock(dssm,rd(0x46070),rd(0x46000))<148500 ||
+            (rd(XIFB_PSR_CTL)|rd(XIFB_PSR2_CTL))>>31 ||
+            panel==~0u || panel>>30!=3 || rd(0x6001c)!=((1919u<<16)|1079u) ||
+            (rd(0x60400)&0xff000000u)!=0x8a000000u || (rd(0x64100)&0x80000080u)!=0x80u ||
+            (rd(0x70280)>>31)) return EBUSY;
+        // On display 13 the secondary pipes have separate wells 6..8.
+        for (unsigned i=0;i<3;++i)
+            if ((wells&(1u<<(12+2*i))) && rd(0x71008+0x1000*i)>>30) return EBUSY;
+        HdmiProbeIO io{this,mach_absolute_time()};
+        using XeHDMI::Adlp::Outcome;
+        switch (XeHDMI::Adlp::sample(io,fHdmiRoute,xifbCdclkRef(dssm),fLat[0],fSagvUs,*scratch,out)) {
+        case Outcome::Prepared: return 0;
+        case Outcome::Absent: return ENXIO;
+        case Outcome::Busy: return EBUSY;
+        case Outcome::Failed: return EIO;
+        }
+        return EIO;
+    }
+
     // Optional read-only wiring evidence from the VBT already copied
     // for the panel. Do not probe DDC, claim a port, publish an EDID
     // or advertise a mode on the internal framebuffer.
-    void reportHdmiRoute(const uint8_t *v, size_t n) {
+    void reportHdmiRoute(const uint8_t *v, size_t n, bool trusted) {
+        if (fHdmiWant && trusted) fHdmiRoute=XeHDMI::Acer::wiring(v,n);
         int enabled = 0;
         if (fVendor != 0x8086 || !isDisplay13() ||
             !PE_parse_boot_argn("xeintelfbhdmiinfo", &enabled, sizeof enabled) || enabled != 1) return;
         const auto route = XeHDMI::firmwareRoute(v, n);
-        if (!route.pin) return;
+        if (!route.pin || route.pin>2) return; // ADL-P/H code 3 is TC1
         // Version, fixed DDI B, DDC pin, firmware limit in kHz (0 = platform).
         const uint32_t info[] = {1, 1, route.pin, route.limitKHz};
         if (OSData *d = OSData::withBytes(info, sizeof info)) {
@@ -2293,6 +2380,7 @@ private:
         if (physCopy(asls, r, rs) && !memcmp(r, "IntelGraphicsMem", 16)) {
             const uint32_t major = r[0x17], minor = r[0x16], n = xifbLe(r + 0x3c2, 4);
             uint64_t pa = (uint64_t)xifbLe(r + 0x3be, 4) << 32 | xifbLe(r + 0x3ba, 4);
+            const bool raw=major>=2 && (xifbLe(r+0x58,4)&4) && (pa || n);
             if (major >= 2 && (xifbLe(r + 0x58, 4) & 4) && pa && n >= 64 && n <= (1u << 20)) {
                 if (major > 2 || minor >= 1) {
                     if (pa > UINT64_MAX-asls) { IOFree(r, rs); return -1; }
@@ -2300,7 +2388,7 @@ private:
                 }             // 2.0 gives a physical address, later ones an offset
                 if (uint8_t *v = (uint8_t *)IOMalloc(n)) {
                     if (pa <= UINT64_MAX-n && physCopy(pa, v, n)) {
-                        reportHdmiRoute(v, n);
+                        reportHdmiRoute(v, n, pa>=uint64_t(asls)+rs || pa+n<=asls);
                         fVbtBpc = xifbVbtBpc(v, n);
                         min = xifbVbtMinBrightness(v, n);
                         if (auxWait) *auxWait = xifbVbtAuxWait(v, n);
@@ -2308,7 +2396,7 @@ private:
                     IOFree(v, n);
                 }
             } else {
-                reportHdmiRoute(r + 0x400, 0x1800);
+                reportHdmiRoute(r + 0x400, 0x1800, !raw);
                 if (auxWait) *auxWait = xifbVbtAuxWait(r + 0x400, 0x1800);
             }
             if (!fVbtBpc) fVbtBpc=xifbVbtBpc(r+0x400,0x1800);
@@ -2704,6 +2792,7 @@ public:
     // A mode change or display sleep takes the plane back to the GOP's surface and holds it there until it is over,
     // so the plane never reads a frame XeGfxAccel may unmap meanwhile; its flips are refused (it copies) while held.
     void scanoutHold(bool on, const char *why) {
+        if (on) hdmiHold(fHdmiHeld,true);
         IOLock *l = fR ? flipLock() : nullptr;
         if (!l) return;
         IOLockLock(l);
@@ -2722,6 +2811,7 @@ public:
         if (back) scanoutArm(0, 0);
         const uint32_t surf = fArmedSurf;
         IOLockUnlock(l);
+        if (!on) hdmiHold(fHdmiHeld,false);
         if (!back) return;
         int i = 0;
         while (i < 50 && (rd(0x701ac) & ~0xfffu) != (surf & ~0xfffu)) { IOSleep(1); i++; }
@@ -2732,7 +2822,9 @@ public:
         if (attr == kIOWindowServerActiveAttribute) {                       // state in bits 3:0: 4 sleep, 5 hibernate
             const uint32_t st = (uint32_t)value & 0xf;
             const bool wasSleep = fWsAsleep;
+            if (fHdmiWant && fPowerLock) IOLockLock(fPowerLock);
             fWsaa = (uint32_t)value; fWsAsleep = st == kIOWSAA_Sleep;
+            if (fHdmiWant && fPowerLock) IOLockUnlock(fPowerLock);
             if (wasSleep && !fWsAsleep) visualResume();
             if (fBig && !fWsAsleep) bigShow();
             XIFBLOG("power: WindowServer WSAA %08lx (state %u)", (unsigned long)value, st);
@@ -2826,6 +2918,10 @@ public:
         if (IOPCIDevice *d = OSDynamicCast(IOPCIDevice, provider)) {
             fVendor = d->configRead16(kIOPCIConfigVendorID);
             fDevice = d->configRead16(kIOPCIConfigDeviceID);
+            int experimental=0;
+            fHdmiWant=PE_parse_boot_argn("xeintelfbhdmiprobe",&experimental,sizeof experimental) &&
+                      experimental==1 && isDisplay13() &&
+                      XeHDMI::Acer::board(fVendor,fDevice,d->configRead16(0x2c),d->configRead16(0x2e));
         }
         // System Profiler names the GPU from the PCI device's "model"; without it About This Mac shows a bare "Display"
         if (!provider->getProperty("model")) {
@@ -3075,6 +3171,41 @@ SYSCTL_INT(_debug, OID_AUTO, xefb_restore, CTLFLAG_RW | CTLFLAG_LOCKED, &XeGfxIn
            "after a sleep, give back what the display lost, and only that: 1 panel power sequencer and backlight period, 2 the port's PHY, 4 the cursor, 8 display 12's bus credits and line time; 16 says in the log what else changed (default 15; boot-arg xeintelfbrestore)");
 SYSCTL_INT(_debug, OID_AUTO, xefb_down_wait_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &XeGfxIntelFramebuffer::gDownWaitMs, 0,
            "longest wait, ms, for WindowServer to blank the display before the framebuffer powers down (0: no wait)");
+// No CTLFLAG_ANYBODY. Reading either control never starts a transaction.
+int XeGfxIntelFramebuffer::hdmiProbeCtl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int command=0;
+    const int err=sysctl_handle_int(oidp,&command,0,req);
+    if (err || !req->newptr) return err;
+    if (command!=1) return EINVAL;
+    auto *fb=gFb;
+    if (!fb || !fb->fHdmiWant || !fb->fPowerLock) return ENXIO;
+    const bool owner=fb->hdmiOwner();
+    using Scratch=XeHDMI::Adlp::Scratch;
+    auto *scratch=static_cast<Scratch *>(IOMalloc(sizeof(Scratch)));
+    IOLockLock(fb->fPowerLock);
+    const int result=fb->hdmiSample(owner,scratch);
+    IOLockUnlock(fb->fPowerLock);
+    if (scratch) IOFree(scratch,sizeof(Scratch));
+    return result;
+}
+int XeGfxIntelFramebuffer::hdmiLastCtl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    auto *fb=gFb;
+    if (!fb || !fb->fHdmiWant || !fb->fPowerLock) return ENXIO;
+    IOLockLock(fb->fPowerLock);
+    const auto s=fb->fHdmiLast;
+    IOLockUnlock(fb->fPowerLock);
+    char b[128];
+    snprintf(b,sizeof b,"v1 %u %s %s %u %u %u %u %u %s",s.sequence,s.state,s.ddc,s.pin,
+             s.sink.blocks,s.sink.maxKHz,s.sink.flags,s.clockKHz,s.clock);
+    return SYSCTL_OUT(req,b,strlen(b)+1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, xefb_hdmi_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            XeGfxIntelFramebuffer::hdmiProbeCtl, "I", "write 1 for one DDI B EDID diagnostic, no modeset");
+SYSCTL_PROC(_debug, OID_AUTO, xefb_hdmi_last, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            XeGfxIntelFramebuffer::hdmiLastCtl, "A", "last DDI B diagnostic, not current link state");
+
 int XeGfxIntelFramebuffer::powerCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     int v = gFb ? (int)gFb->fPower : 0, e = sysctl_handle_int(oidp, &v, 0, req);
@@ -3211,6 +3342,10 @@ void XeGfxIntelFramebuffer::powerStart()
     fDownCall = thread_call_allocate(&XeGfxIntelFramebuffer::downWait, this);
     gFb = this; fFwClkreq = rd(XIFB_CLKREQ); fFwDcpr2 = rd(XIFB_DCPR2); fFwWells = rd(XIFB_PWR_DRIVER);
     visualStart();
+    if (fHdmiWant) {
+        sysctl_register_oid(&sysctl__debug_xefb_hdmi_last);
+        sysctl_register_oid(&sysctl__debug_xefb_hdmi_probe);
+    }
     sysctl_register_oid(&sysctl__debug_xefb_power); sysctl_register_oid(&sysctl__debug_xefb_power_info); sysctl_register_oid(&sysctl__debug_xefb_reg);
     sysctl_register_oid(&sysctl__debug_xefb_sleep_info); sysctl_register_oid(&sysctl__debug_xefb_panel_test);
     PE_parse_boot_argn("xeintelfbscalerfix", &gScalerFix, sizeof gScalerFix);

@@ -69,6 +69,31 @@ one acer46a3 start xeintelfbhdmiinfo=1 +wire=1 +cap=7 & N=$((N + 1))
 one xps9320 start xeintelfbhdmiinfo=1 +wire=1 +expect_wire=1 & N=$((N + 1))
 one g15 start xeintelfbhdmiinfo=1 +wire=1 & N=$((N + 1))
 wait
+# South-display HDMI. No access at boot or on other boards. The accepted
+# path has a real framebuffer and an independently modelled E-DDC wire.
+HD=xeintelfbhdmiprobe=1
+one acer46a3 hdmi +wire=1 +acer=1 +absent=1 & N=$((N + 1))
+one acer46a3 hdmi xeintelfbhdmiprobe=2 +wire=1 +acer=1 +absent=1 & N=$((N + 1))
+one acer46a3 hdmi xeintelfbhdmiinfo=1 +wire=6 +acer=1 +absent=1 & N=$((N + 1))
+one xps9320 hdmi $HD +wire=1 +acer=1 +absent=1 & N=$((N + 1))
+one g15 hdmi $HD +wire=1 +acer=1 +absent=1 & N=$((N + 1))
+wait
+for board in 0 2 3; do
+    one acer46a3 hdmi $HD +wire=1 +acer=$board +absent=1 & N=$((N + 1))
+done
+wait
+for arg in +unclaimed=1 +early=1 +shortBar=1 +invalidClock=1 $P=0x8000 -xefbsleep; do
+    one acer46a3 hdmi $HD +wire=1 +acer=1 +rejected=1 "$arg" & N=$((N + 1))
+done
+wait
+for wire in 0 2 3 4 5 6 7 8 9; do
+    one acer46a3 hdmi $HD +wire=$wire +acer=1 +badroute=1 & N=$((N + 1))
+    if [ "$wire" = 5 ]; then wait; fi
+done
+wait
+one acer46a3 hdmi $HD +wire=1 +acer=1 +cap=3 +panelpll1=1 -xegfx-adlp-visual +expect_misc=0x01800150 & N=$((N + 1))
+one acer46a3 hdmi $HD +wire=1 +acer=1 +rvda=1 +cap=2 & N=$((N + 1))
+wait
 # Display 13 never raises the firmware clock. Test both new sizes, rollback,
 # level 0 and separate SAGV settings before and after panel / system sleep.
 one acer46a3 modes +expect_maxw=1920 & N=$((N + 1))
@@ -108,6 +133,10 @@ plant wells-at-once 's/for \(unsigned i = 4; i > 0; i--\) \{/for (unsigned i = 0
 plant no-training 's/const bool trained = linkTrain\(\);/const bool trained = true;/' g15 panel &
 plant pwm-period 's/xifbPwmRestore\(lost, fSeqKept, fBlCtl\)/0u/' xps9320 s3 $ALL &
 plant no-backlight 's/wr\(0xc7204, rd\(0xc7204\) \| 4u\);$/;/' xps9320 sleep $P=0x8000 & wait
+plant hdmi-foreign-board 's/subsystem==0x1616/true/' acer46a3 hdmi $HD +wire=1 +acer=3 +absent=1 &
+plant hdmi-wrong-segment 's/io.write\(G3,segment\)/io.write(G3,segment+1)/' acer46a3 hdmi $HD +wire=1 +acer=1 &
+plant hdmi-stale-extension 's/const bool verifyAll=selection_==Selection::Fhd60 .+;/const bool verifyAll=false;/' acer46a3 hdmi $HD +wire=1 +acer=1 &
+plant hdmi-lost-edge 's/now==initial/true/' acer46a3 hdmi $HD +wire=1 +acer=1 & wait
 plant wrong-hdmi-limit 's/route.pin, route.limitKHz/route.pin, 0/' acer46a3 start xeintelfbhdmiinfo=1 +wire=1 +cap=3 +expect_wire=1 +expect_cap=594000 &
 plant wrong-connector 's/ci != 0 \|\| isInactive\(\) \|\| fMux.offline/isInactive() || fMux.offline/' acer46a3 ddc &
 plant stale-edid 's/ci != 0 \|\| isInactive\(\) \|\| fMux.offline/ci != 0 || fMux.offline/' acer46a3 ddc &

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause AND MIT
 // Origin: Linux v6.12 intel_vbt_defs.h, intel_bios.c, intel_gmbus_regs.h, intel_gmbus.c (MIT); independent local VBT parser, wire fields also verified in the earlier local WhateverXe/kern_vbt.hpp prototype.
 // Reference attribution and retained notices: licenses/XeGfx-HDMI-references.txt.
-// TGL DDI B HDMI DDC probe, no modesetting. Caller must validate board and serialize access.
+// Native DDI B HDMI DDC probe, no modesetting. Caller must validate board and serialize access.
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -17,7 +17,7 @@ static inline bool eq(const uint8_t *p,const char *s,unsigned n) {
 // Unique native DDI B HDMI record, no USB-C/LSPCON/shared DDC.
 // Fail closed rather than guessing a port for malformed firmware.
 struct Route { unsigned pin = 0, limitKHz = 0; };
-static inline Route firmwareRoute(const uint8_t *v,size_t n) {
+static inline Route firmwareRoute(const uint8_t *v,size_t n,bool strict=false) {
     if(!v || n<48 || !eq(v,"$VBT",4)) return {};
     const size_t h=le(v+22,2),sz=le(v+24,2),off=le(v+28,4);
     if(h<48 || sz<h || sz>n || off<h || off>sz || sz-off<22) return {};
@@ -25,9 +25,26 @@ static inline Route firmwareRoute(const uint8_t *v,size_t n) {
     if(!eq(b,"BIOS_DATA_BLOCK ",16)) return {};
     unsigned ver=le(b+16,2); size_t bh=le(b+18,2),bs=le(b+20,2);
     if(ver<216 || ver>256 || bh<22 || bs<bh || bs>sz-off) return {};
-    for(size_t i=bh;i+3<=bs;) {
-        size_t m=le(b+i+1,2); if(m>bs-i-3) return {};
+    if (strict) {
+        uint8_t sum=0;
+        for (size_t i=0;i<sz;++i) sum+=v[i];
+        if (sum) return {};
+    }
+    Route route{};
+    for(size_t i=bh;i<bs;) {
+        if (bs-i<3) return {};
+        size_t m=le(b+i+1,2);
+        if (b[i]==53) { // MIPI sequence v3+ uses a separate 32-bit size
+            if (!strict || bs-i<4) return {};
+            if (b[i+3]>=3) {
+                if (bs-i<8) return {};
+                m=le(b+i+4,4);
+                if (m<5) return {};
+            }
+        }
+        if(m>bs-i-3) return {};
         if(b[i]==2) {
+            if (route.pin) return {}; // ambiguous duplicate general definitions
             const uint8_t *p=b+i+3;
             if(m<5 || p[4]<38 || p[4]>64 || (m-5)%p[4]) return {};
             unsigned pin=0; const uint8_t *chosen=nullptr;
@@ -38,6 +55,7 @@ static inline Route firmwareRoute(const uint8_t *v,size_t n) {
                 if((t&0x12)!=0x12 || (t&(4|0x1000|0x400|0x20|1)) ||
                    (c[23]&0x17) || (c[24]&2) || (c[33]&3) || c[19]<1 || c[19]>3) return {};
                 if(chosen) {
+                    if (strict) return {};
                     for(unsigned k=0;k<p[4];++k) if(chosen[k]!=c[k]) return {};
                 } else { chosen=c; pin=c[19]; }
             }
@@ -52,14 +70,12 @@ static inline Route firmwareRoute(const uint8_t *v,size_t n) {
             const unsigned code = chosen[7] >> 5;
             constexpr unsigned limit[] = {0, 297000, 165000, 594000, 340000, 300000};
             if (code >= 6 || (code >= 3 && ver < 249)) return {};
-            return {pin, limit[code]};
+            route={pin,limit[code]};
+            if (!strict) return route;
         }
-        // MIPI v3+ BDB block size is not the 16-bit size. Refuse unexpected
-        // block before general definitions rather than walking past it.
-        if(b[i]==53) return {};
         i+=3+m;
     }
-    return {};
+    return route;
 }
 static inline unsigned vbtPin(const uint8_t *v, size_t n) {
     return firmwareRoute(v, n).pin;
@@ -100,8 +116,8 @@ template<class IO> bool idle(IO &io) {
 // Caller serializes with framebuffer power transitions and admits exact board.
 // Only take an already-idle, disabled GMBUS controller. Never use global
 // interrupt registers, power wells, PLLs, pipe timings, planes, or AUX.
-template<class IO> Result block(IO &io,unsigned pin,unsigned offset,uint8_t *p) {
-    if(pin<1 || pin>3 || (offset!=0 && offset!=128)) return BadPin;
+template<class IO> Result block(IO &io,unsigned pin,unsigned offset,uint8_t *p,unsigned segment=0) {
+    if(!p || pin<1 || pin>3 || segment>127 || (offset!=0 && offset!=128)) return BadPin;
     uint32_t h=io.read(HPD);
     if(h==~0u || !(h&HPDB)) return NoHPD;
     // GMBUS2 read can acquire the software semaphore. Check other state first.
@@ -113,10 +129,20 @@ template<class IO> Result block(IO &io,unsigned pin,unsigned offset,uint8_t *p) 
         io.write(G2,INUSE); return Busy; // relinquish only our acquisition
     }
     io.write(G0,pin);  // 100 kHz; only the firmware-selected DDC pin
-    io.write(G1,VALID|INDEX|WAIT|(128u<<16)|(offset<<8)|(0x50u<<1)|1u);
+    // Keep the E-DDC segment pointer and the 0x50 index/read under one
+    // START ... repeated START ... STOP. Older sinks need no 0x30 for
+    // blocks 0 and 1. Share a single delay budget over both commands.
     unsigned budget=100;
     Result r=OK;
-    for(unsigned i=0;i<128;i+=4) {
+    if (segment) {
+        io.write(G3,segment);
+        io.write(G1,VALID|WAIT|(1u<<16)|(0x30u<<1));
+        r=wait(io,WAITPHASE,budget);
+        h=io.read(HPD);
+        if (r==OK && (h==~0u || !(h&HPDB))) r=Removed;
+    }
+    if (r==OK) io.write(G1,VALID|INDEX|WAIT|(128u<<16)|(offset<<8)|(0x50u<<1)|1u);
+    for(unsigned i=0;r==OK && i<128;i+=4) {
         r=wait(io,READY,budget);
         if(r!=OK) break;
         uint32_t v=io.read(G3);
@@ -146,7 +172,7 @@ template<class IO> Result block(IO &io,unsigned pin,unsigned offset,uint8_t *p) 
 }
 // The fixed 256-byte caller buffer permits the base plus first extension.
 // Preserve the original advertised count: this is a verified prefix, not
-// a rewritten EDID. E-DDC segment-pointer reads belong to the wired driver.
+// a rewritten EDID. The wired driver uses Session::probe for whole EDIDs.
 template<class IO> Result edid(IO &io, unsigned pin, uint8_t (&out)[256], unsigned &n) {
     // Never expose a half-read extension or the previous sink's data when
     // HPD drops, the transfer times out or a checksum fails.

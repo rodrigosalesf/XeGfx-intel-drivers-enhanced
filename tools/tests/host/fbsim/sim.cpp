@@ -107,6 +107,16 @@ static void boot() {
         hw().edid[255] = 247;
     }
     if (opt["corrupt"]) hw().edid.back() ^= 1;
+    if (opt["panelpll1"]) {
+        // Second 46A3 firmware layout. The observed panel used PLL1.
+        static Machine alternate;
+        alternate=*M;
+        alternate.regs.insert(alternate.regs.end(),{
+            {0x46010,0},{0x46014,0xcc000000},{0x164280,0x01e07801},
+            {0x16428c,0x00e001a5},{0x164290,0x88},{0x64100,0x80},{0x4438c,0x1c000700}
+        });
+        M=&alternate;
+    }
     hw().boot(*M, bar);
     if (opt["invalidClock"]) hw().r(0x46000) ^= 1;
     if (opt["transition"]) hw().r(0x7025c) |= 1u << 31;
@@ -116,6 +126,15 @@ static void boot() {
     auto *panel = new IOService; auto *pnlf = new IOService; pnlf->setProperty("_UID", "19"); panel->provider = pnlf;
     auto *tab = new OSDictionary; panel->setProperty("ApplePanels", tab); services()["AppleIntelPanel"] = panel;
     pci = new IOPCIDevice; pci->dev = M->dev; pci->bar = bar;
+    if (opt["acer"]) {
+        hw().r(0x4438c)=0x1c000700; // separate MBUS halves on both PLL layouts
+        hw().r(0x64100)=0x80;
+        if (opt["shortBar"]) pci->barLength=0x164280; // excludes DPCLKA_CFGCR0
+        pci->subsystemVendor=opt["acer"]==2 ? 0x1028 : 0x1025;
+        pci->subsystem=opt["acer"]==3 ? 0x1617 : 0x1616;
+        if (!opt["unclaimed"]) pci->setProperty("nmxgpu-claimed",kOSBooleanTrue);
+        services()["XeGfxResident"]->setProperty("XeGfxStage",opt["early"]?6:7,32);
+    }
     if (opt["wire"]) {
         // Firmware data only. Use the same simulated OpRegion read as the
         // panel, with either an inline table or a version 2.1 RVDA.
@@ -125,7 +144,7 @@ static void boot() {
         op[16]=8; op[0x17]=2; op[0x16]=1; op[0x58]=4;
         auto *v=op+0x400;
         if (opt["rvda"]) {
-            op[0x3bb]=0x30; op[0x3c2]=118;
+            op[0x3bb]=0x30; op[0x3c2]=opt["wire"]==8 ? 166 : 118;
             v=physPtr(physNew(4096,pci->asls+0x3000));
         }
         memcpy(v,"$VBT",4); v[22]=48; v[24]=118; v[28]=48;
@@ -138,11 +157,23 @@ static void boot() {
         if (opt["wire"]==3) child[2]|=4;  // DP capable
         if (opt["wire"]==4) child[23]=4;  // LSPCON
         if (opt["wire"]==5) b[23]=90;    // truncated
+        if (opt["wire"]==6) child[19]=3; // ADL-P TC1
+        if (opt["wire"]==7) child[19]=1; // not the qualified pair
+        if (opt["wire"]==8) {            // second general definitions record
+            v[24]+=48; b[20]+=48; memcpy(b+70,b+22,48);
+        }
+        for (unsigned i=0;i<v[24];++i) if (i!=26) v[26]-=v[i];
+        if (opt["wire"]==9) ++v[26];
     }
     fb = new XeGfxIntelFramebuffer; fb->gop = IODeviceMemory::withRange(gop->pa, bytes);
     fb->pix.activeWidth = M->w; fb->pix.activeHeight = M->h; fb->pix.bytesPerRow = M->w * 4; fb->pix.bitsPerPixel = 32; fb->pix.bitsPerComponent = 8; fb->pix.componentCount = 3; fb->pix.pixelType = kIORGBDirectPixels;
     step("start"); SInt32 score = 0;
     if (!fb->probe(pci, &score) || !fb->start(pci)) { fault("the framebuffer does not start"); return; }
+    // IONDRVFramebuffer::initForPM is where -xefbsleep takes effect.
+    IOPMPowerState pm[3]={};
+    for (auto &st:pm) st.capabilityFlags=kIOPMPreventSystemSleep;
+    if (fb->registerPowerDriver(fb,pm,3)!=kIOReturnSuccess) fault("PM registration failed");
+    if (fb->sleepAllowed!=(sim().args.count("-xefbsleep")!=0)) fault("PM policy not forwarded");
     auto *route=OSDynamicCast(OSData,fb->getProperty("XeFBHDMIRoute"));
     if (opt["expect_wire"]) {
         uint32_t desc[4]={};
@@ -310,6 +341,100 @@ static void ddc() {
     fb->inactive = false;
 }
 
+static void hdmi() {
+    step("one-shot external DDC");
+    auto &w=hw().hdmi;
+    const char *trigger="xefb_hdmi_probe", *last="xefb_hdmi_last";
+    if (opt["absent"]) {
+        if (sysctlSet(trigger,1)!=ENOENT || !sysctlText(last).empty()) fault("HDMI control escaped the board gate");
+        return;
+    }
+    if (sysctlSet(trigger,2)!=EINVAL || sysctlText(last)!="v1 0 none idle 0 0 0 0 0 none") {
+        fault("HDMI control missing or not initially idle"); return;
+    }
+    auto attempt=[&](unsigned kind,const char *state,int error,bool beforeBus=false) {
+        static unsigned seq=0;
+        w.reset(kind);
+        const auto was=settings();
+        const uint64_t start=sim().ns;
+        const int err=sysctlSet(trigger,1);
+        const unsigned reads=w.accesses+w.irqReads;
+        w.admitted=false;
+        const auto report=sysctlText(last);
+        const auto want=str("v1 %u %s %s",++seq,state,error?"none":opt["panelpll1"]?"dpll0":"dpll1");
+        if (err!=error || report!=want) fault(str("case %u: %d '%s', expected %d '%s'",kind,err,report.c_str(),error,want.c_str()));
+        if (w.accesses+w.irqReads!=reads || (beforeBus && (w.accesses || w.writes))) fault("unexpected DDC traffic");
+        if ((kind==2 || kind==9) && w.writes) fault("busy GMBUS modified");
+        if (w.locks!=w.releases || w.owned || w.pin || w.segmentPending || w.left || w.pos || w.nack) fault("GMBUS state leaked");
+        if (sim().ns-start>300000000u) fault("probe held the display for too long");
+        if (!error) {
+            const unsigned n=kind==20?8:kind==21?2:4;
+            std::vector<unsigned> wanted;
+            for (unsigned i=0;i<n;++i) wanted.push_back(i);
+            for (unsigned i=1;i<=n;++i) wanted.push_back(i%n);
+            if (w.blocks!=wanted || w.selected!=2*n || w.segments!=2*(n-2) ||
+                w.stops!=2*n || w.locks!=2*n) fault("incomplete or split E-DDC transfer");
+        }
+        same(was,settings()); picture();
+    };
+    if (opt["rejected"]) {
+        attempt(0,"unavailable idle 0 0 0 0 0",EBUSY,true);
+        if (w.irqReads) fault("unavailable parent sampled HPD");
+    } else if (opt["badroute"]) {
+        attempt(0,"route idle 0 0 0 0 0",EINVAL,true);
+        if (w.irqReads) fault("invalid VBT sampled HPD");
+    } else {
+        attempt(0,"prepared ok 2 4 600000 31 148500",0);
+        attempt(1,"absent idle 2 0 0 0 0",ENXIO,true);
+        attempt(2,"transfer busy 2 0 0 0 0",EIO);
+        attempt(3,"unsafe idle 2 0 0 0 0",EBUSY,true);
+        attempt(4,"unsafe idle 2 0 0 0 0",EBUSY,true);
+        attempt(5,"too_large ok 2 0 0 0 0",EIO);
+        attempt(6,"unsupported ok 2 0 0 0 0",EIO);
+        attempt(7,"prepared ok 2 4 600000 15 148500",0);
+        attempt(8,"malformed ok 2 0 0 0 0",EIO);
+        attempt(9,"transfer busy 2 0 0 0 0",EIO);
+        attempt(10,"lost removed 2 0 0 0 0",EIO);
+        attempt(11,"lost ok 2 0 0 0 0",EIO);
+        attempt(12,"lost removed 2 0 0 0 0",EIO);
+        if (w.starts!=2 || w.stops!=3) fault("read proceeded after segment removal");
+        attempt(13,"transfer nak 2 0 0 0 0",EIO);
+        attempt(14,"transfer timeout 2 0 0 0 0",EIO);
+        attempt(15,"changed ok 2 0 0 0 0",EIO);
+        attempt(16,"changed ok 2 0 0 0 0",EIO);
+        attempt(17,"unsafe idle 2 0 0 0 0",EBUSY,true);
+        attempt(18,"lost ok 2 0 0 0 0",EIO);
+        attempt(19,"unsafe idle 2 0 0 0 0",EBUSY,true);
+        attempt(20,"prepared ok 2 8 600000 31 148500",0);
+        attempt(21,"prepared ok 2 2 600000 31 148500",0);
+        hw().r(0x64100)=0; // disabled but not yet idle
+        attempt(0,"unavailable idle 0 0 0 0 0",EBUSY,true);
+        hw().r(0x64100)=0x80;
+        fb->powerStateWillChangeTo(0,1,fb);
+        attempt(0,"unavailable idle 0 0 0 0 0",EBUSY,true);
+        fb->setPowerState(2,fb);
+        fb->scanoutHold(true,"pending modeset");
+        attempt(0,"unavailable idle 0 0 0 0 0",EBUSY,true);
+        fb->scanoutHold(false,"");
+        use(); picture();
+        auto blocked=[&](unsigned reg,unsigned value,const char *why) {
+            const auto previous=G(reg);
+            hw().r(reg)=value;
+            attempt(0,why,EBUSY);
+            hw().r(reg)=previous;
+        };
+        blocked(0x46010+4*(hw().pll()^1),0xcc000000,"clock ok 2 0 0 0 0");
+        blocked(0x46144,0x20000000,"clock ok 2 0 0 0 0");
+        blocked(0x4438c,0xc0000000,"buffer ok 2 0 0 0 0");
+        blocked(0x44304,0,"buffer ok 2 0 0 0 0");
+        wsaa(kIOWSAA_Sleep);
+        attempt(0,"unavailable idle 0 0 0 0 0",EBUSY,true);
+        wsaa(kIOWSAA_Accelerated);
+        attempt(0,"prepared ok 2 4 600000 31 148500",0);
+        ddc();  // still only the internal panel on connection zero
+    }
+}
+
 int main(int argc, char **argv) {
     std::string what = argc > 2 ? argv[2] : ""; for (auto &m : machines()) if (argc > 1 && !strcmp(argv[1], m.name)) M = &m;
     if (!M) { printf("sim <machine> <scenario> [-v] [boot-arg=value]\n"); return 2; }
@@ -321,13 +446,17 @@ int main(int argc, char **argv) {
     }
     boot(); mapped(0x10000000, 0x3000000); mapped(0x14000000, 0x3000000); step("in use"); use(); picture();
     step("a picture in X tiles"); { const bool took = flip(0x10000000, (M->w * 4 + 511) / 512 * 512, true); idle(40); if (took != (M->ver == 12)) fault(took ? "X tiles are taken on a display that cannot read them" : "X tiles are refused"); picture(); use(); picture(); }
-    if (what == "ddc") ddc();
+    if (what == "hdmi") hdmi();
+    else if (what == "ddc") ddc();
     else if (what == "modes") modes();
     else if (what == "light") light();
     else if (what == "panel") { for (int i = 0; i < 2; i++) { step("panel test"); const auto was = settings(); if (const int e = sysctlSet("xefb_panel_test", 2)) fault(str("the panel test is refused: %d", e)); idle(5000); picture(); same(was, settings()); use(); picture(); } }
     else if (what == "sleep") for (int i = 1; i <= 2; i++) { sleepOnce(DISPLAY, str("display sleep %d", i)); sleepOnce(KEEPS, str("sleep with the power kept %d", i)); sleepOnce(DARK, str("sleep with a dark wake %d", i)); }
     else if (what == "s3") for (int i = 1; i <= 2; i++) { sleepOnce(S3, str("S3 %d", i)); sleepOnce(DISPLAY, str("display sleep after S3 %d", i)); }
     else if (what != "start") { printf("no scenario %s\n", what.c_str()); return 2; }
+    if (what=="sleep" && fb->sleepAllowed &&
+        (!fb->getProperty("XeFBSleepDown") || !fb->getProperty("XeFBSleepUp")))
+        fault("PM registration did not reach sleep snapshots");
     for (uint32_t o : hw().odd) fault(str("register %05x is not in the model", o));
     for (auto &f : sim().faults) printf("  %s\n", f.c_str());
     printf("%s %s %s: %zu faults, %u frames, %lu trainings, %.1f s\n", sim().faults.empty() ? "ok  " : "FAIL", M->name, what.c_str(), sim().faults.size(), hw().frames, hw().trainings, sim().ns / 1e9);

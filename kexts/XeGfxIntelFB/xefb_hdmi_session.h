@@ -67,9 +67,17 @@ struct EdidRead {
     unsigned pin, segmentAddress, segment, address, offset, length;
 };
 
+// No EDID bytes or identifiers cross the diagnostic boundary. These are
+// sink descriptors, never an assertion that the source drove the mode.
+struct Advertisement {
+    unsigned blocks=0, maxKHz=0, flags=0;
+    enum : unsigned { Fhd=1, Uhd30=2, Uhd60=4, Scdc=8, Pcm=16 };
+};
+
 class Session {
     enum class State { Absent, Probe, Prepared, AwaitSignal, Active, Sleeping, Failed, Exhausted };
     Ticket current_;
+    const Selection selection_;
     State state_ = State::Absent;
     LinkPlan plan_;
     XeEld::Data eld_;
@@ -87,7 +95,8 @@ class Session {
         return t.valid() && t == current_ && state_ == state;
     }
 public:
-    explicit Session(uint64_t connector) : current_{connector,0} {}
+    explicit Session(uint64_t connector, Selection selection=Selection::Best)
+        : current_{connector,0}, selection_(selection) {}
     Session(const Session &) = delete;
     Session &operator=(const Session &) = delete;
 
@@ -125,7 +134,7 @@ public:
     // an EDID pointer into another owner's scratch buffer.
     bool accept(Ticket t, const Source &source, const uint8_t *edid, unsigned n) {
         if (!in(t,State::Probe)) return false;
-        plan_ = plan(source,edid,n);
+        plan_ = plan(source,edid,n,selection_);
         if (!plan_.ready()) { clear(State::Failed); return false; }
         XeEld::forStream(edid,n,eld_);
         state_ = State::Prepared;
@@ -135,7 +144,10 @@ public:
     // for each request. Scratch belongs to the caller, outside the kernel
     // stack. Never publish a prefix, including when the last read fails.
     template<class Reader, size_t N>
-    ProbeResult probe(Ticket t, Source src, Reader &reader, uint8_t (&scratch)[N]) {
+    ProbeResult probe(Ticket t, Source src, Reader &reader, uint8_t (&scratch)[N],
+                      Advertisement *report=nullptr) {
+        const bool verifyAll=selection_==Selection::Fhd60 || report;
+        if (report) *report={};
         static_assert(N>=128 && N%128==0 && N<=32768, "whole EDID blocks only");
         auto finish=[&](ProbeResult status) {
             for (auto &byte:scratch) byte=0;
@@ -146,24 +158,41 @@ public:
         auto owned=[&]{ return in(t,State::Probe) && reader.owns(t); };
         unsigned count=1;
         uint8_t recheck[128]={};
-        for (unsigned i=0; i<=count; ++i) {
-            const unsigned block=i==count?0:i;
+        // Re-read extensions on hardware where a latched HPD edge alone
+        // cannot distinguish two connections. Always check the base last.
+        for (unsigned i=0; i<count+(verifyAll ? count : 1u); ++i) {
+            const bool repeat=i>=count;
+            const unsigned block=!repeat ? i : (verifyAll ? (i-count+1)%count : 0);
             const EdidRead q{src.route.pin,block>=2?0x30u:0u,block/2,0x50,(block&1)*128,128};
-            uint8_t *dest=i==count?recheck:scratch+128*i;
+            uint8_t *dest=repeat?recheck:scratch+128*block;
             if (!owned()) return finish(ProbeResult::Lost);
             const auto received=reader.transfer(t,q,dest);
             if (!owned()) return finish(ProbeResult::Lost);
             if (received!=q.length) return finish(ProbeResult::TransferFailed);
             if (!checkedBlock(dest,!block)) return finish(ProbeResult::Malformed);
+            if (repeat) {
+                for (unsigned j=0;j<128;++j)
+                    if (recheck[j]!=scratch[128*block+j]) return finish(ProbeResult::Changed);
+            }
             if (!i) {
                 if (scratch[18]!=1 || !(scratch[20]&0x80)) return finish(ProbeResult::Malformed);
                 count=unsigned(scratch[126])+1;
                 if (count>N/128) return finish(ProbeResult::TooLarge);
             }
         }
-        for (unsigned j=0; j<128; ++j)
-            if (scratch[j]!=recheck[j]) return finish(ProbeResult::Changed);
-        return finish(accept(t,src,scratch,128*count) ? ProbeResult::Prepared : ProbeResult::Unsupported);
+        const unsigned n=128*count;
+        if (!accept(t,src,scratch,n)) return finish(ProbeResult::Unsupported);
+        if (report) {
+            const auto limits=sinkLimits(scratch,n);
+            report->blocks=count;
+            report->maxKHz=limits.maxKHz;
+            if (explicitRgbUnchecked(scratch,n,XeTiming::get(XeTiming::FHD60))) report->flags|=Advertisement::Fhd;
+            if (explicitRgbUnchecked(scratch,n,uhd30)) report->flags|=Advertisement::Uhd30;
+            if (explicitRgbUnchecked(scratch,n,uhd60)) report->flags|=Advertisement::Uhd60;
+            if (limits.scdc) report->flags|=Advertisement::Scdc;
+            if (eld_.len) report->flags|=Advertisement::Pcm;
+        }
+        return finish(ProbeResult::Prepared);
     }
     const LinkPlan *pending(Ticket t) const {
         return in(t,State::Prepared) || in(t,State::AwaitSignal) ? &plan_ : nullptr;

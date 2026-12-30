@@ -5,6 +5,7 @@
 // Lake and Alder Lake volumes 2 and 12) and of what the testers' machines sent. machines.h holds their values.
 #pragma once
 #include "kernel.h"
+#include "hdmi.h"
 
 struct Machine {
     const char *name; uint16_t dev; int ver;                             // display version
@@ -15,6 +16,7 @@ struct Machine {
 };
 
 struct Hw {
+    HdmiWire hdmi;
     const Machine *m = nullptr; std::vector<uint8_t> store; uint8_t *bar = nullptr; uint32_t *R = nullptr;
     struct Ev { uint64_t at; std::function<void()> f; }; std::vector<Ev> evs;
     std::set<uint32_t> odd;                                              // registers nobody described
@@ -165,6 +167,10 @@ struct Hw {
     // --- accesses ---
     uint32_t read(uint32_t o) {
         pass(300);
+        if (HdmiWire::handles(o)) return hdmi.read(o);
+        // Read-only sleep snapshots: GUC_STATUS, RC_CONTROL, RC_STATE and
+        // NDE_RSTWRN_OPT. Their contents do not model GT residency.
+        if (o==0xc000 || o==0xa090 || o==0x138104 || o==0x46408) return r(o);
         if (o >= 0x800000) return r(o);
         if (in(o, 0x162600, 0x162700)) return ~0u;                       // a write to all lanes at once: not for reading
         const int w = needs(o);
@@ -175,6 +181,7 @@ struct Hw {
     }
     void write(uint32_t o, uint32_t v) {
         pass(200);
+        if (HdmiWire::handles(o)) { hdmi.write(o,v); return; }
         if (o >= 0x800000) { r(o) = v; return; }
         const int w = needs(o);
         if (!well(w)) { fault(str("%05x is written with its power well (%d) off", o, w)); return; }
@@ -261,7 +268,7 @@ struct Hw {
         static const std::pair<uint32_t, uint32_t> known[] = {
             { 0x42000, 0x42004 }, { 0x42080, 0x42084 }, { 0x420c0, 0x420c4 }, { 0x4421c, 0x44220 }, { 0x44300, 0x44308 }, { 0x4438c, 0x44390 }, { 0x44400, 0x44410 }, { 0x44fe8, 0x44fec },
             { 0x45000, 0x4500c }, { 0x45130, 0x45148 }, { 0x45270, 0x45274 }, { 0x45400, 0x45410 }, { 0x45440, 0x45448 }, { 0x45450, 0x45458 }, { 0x45504, 0x45508 }, { 0x45520, 0x45524 },
-            { 0x46000, 0x46018 }, { 0x46070, 0x46074 }, { 0x46140, 0x46144 }, { 0x46430, 0x46438 }, { 0x46520, 0x46550 }, { 0x49000, 0x49060 }, { 0x4a400, 0x4a490 },
+            { 0x46000, 0x46018 }, { 0x46070, 0x46074 }, { 0x46140, 0x46150 }, { 0x46430, 0x46438 }, { 0x46520, 0x46550 }, { 0x49000, 0x49060 }, { 0x4a400, 0x4a490 },
             { 0x51000, 0x51008 }, { 0x60000, 0x60060 }, { 0x6007c, 0x60080 }, { 0x60400, 0x60440 }, { 0x60540, 0x60548 }, { 0x60800, 0x60870 }, { 0x60900, 0x60904 }, { 0x64000, 0x64028 }, { 0x64100, 0x64104 }, { 0x64c00, 0x64c04 },
             { 0x68170, 0x68198 }, { 0x68270, 0x68284 }, { 0x6fa88, 0x6fa8c }, { 0x70000, 0x70060 }, { 0x70080, 0x7008c }, { 0x700ac, 0x700b0 }, { 0x70140, 0x70180 }, { 0x70180, 0x701d0 }, { 0x70240, 0x70280 }, { 0x70280, 0x70284 },
             { 0x71008, 0x7100c }, { 0x72008, 0x7200c }, { 0x73008, 0x7300c }, { 0x80000, 0x90000 }, { 0xc2000, 0xc2004 }, { 0xc2020, 0xc2024 }, { 0xc6200, 0xc6208 }, { 0xc7200, 0xc7210 }, { 0xc8250, 0xc825c }, { 0xc8350, 0xc835c },

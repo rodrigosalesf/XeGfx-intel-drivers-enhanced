@@ -290,10 +290,16 @@ enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigBaseAddre
 class IOPCIDevice : public IOService {
 public:
     uint16_t dev = 0; uint8_t *bar = nullptr; int d3 = 0;
-    uint16_t configRead16(int r) { return r == kIOPCIConfigDeviceID ? dev : r == kIOPCIConfigVendorID ? 0x8086 : 0; }
+    uint16_t subsystemVendor=0, subsystem=0;
+    uint32_t barLength=16u<<20;
+    uint16_t configRead16(int r) {
+        if (r==0x2c) return subsystemVendor;
+        if (r==0x2e) return subsystem;
+        return r == kIOPCIConfigDeviceID ? dev : r == kIOPCIConfigVendorID ? 0x8086 : 0;
+    }
     uint32_t asls = 0;
     uint32_t configRead32(int r) { return r == 0xfc ? asls : 0; }
-    IOMemoryMap *mapDeviceMemoryWithRegister(int) { auto *m = new IOMemoryMap; m->p = bar; m->n = 16u << 20; return m; }
+    IOMemoryMap *mapDeviceMemoryWithRegister(int) { auto *m = new IOMemoryMap; m->p = bar; m->n = barLength; return m; }
     IOReturn enablePCIPowerManagement(int st) { d3 = st; return kIOReturnSuccess; }
 };
 
@@ -357,7 +363,13 @@ public:
     virtual IOReturn getPixelInformation(IODisplayModeID, IOIndex, IOPixelAperture, IOPixelInformation *p) { *p = pix; return kIOReturnSuccess; }
     virtual IOReturn setPowerState(unsigned long s, IOService *) { mayBlock("setPowerState"); pmState = s; return kIOPMAckImplied; }
     virtual IOReturn powerStateWillChangeTo(IOPMPowerFlags, unsigned long, IOService *) { return kIOPMAckImplied; }
-    virtual IOReturn registerPowerDriver(IOService *, IOPMPowerState *, unsigned long) { return kIOReturnSuccess; }
+    bool sleepAllowed=false;
+    virtual IOReturn registerPowerDriver(IOService *, IOPMPowerState *states, unsigned long n) {
+        sleepAllowed=n && states;
+        for (unsigned long i=0;i<n && states;++i)
+            if (states[i].capabilityFlags&kIOPMPreventSystemSleep) sleepAllowed=false;
+        return kIOReturnSuccess;
+    }
     void acknowledgeSetPowerState() { acks++; }
     virtual IOReturn setAttribute(IOSelect, uintptr_t) { return kIOReturnSuccess; }
     virtual IOReturn getAttribute(IOSelect, uintptr_t *) { return kIOReturnUnsupported; }
