@@ -68,11 +68,22 @@ coverage and the 192 optional binding checks.
 
 ### Power and memory pressure
 
-Run `--require 'xg_pm_*' --require xg_pressure --require xg_loose` to exercise
+Run `--only xg_ggtt --require xg_ggtt --require 'xg_pm_*' --require xg_pressure --require xg_loose` to exercise
 the two suspend gates, refusal and rollback, monitor transitions, reclaim
 admission and cached page release. The [pressure guide](../../docs/xg_pressure.md)
 details the host substitutions and the limits of those tests. These jobs
 leave the laptop awake and do not induce memory pressure.
+
+`xg_ggtt` injects loss between the original three probes, changes in snapshot
+size, invalid page ranges and allocation failures. The MMIO array records every
+address read or written. The experimental boot option `xegfxggttfull=1` reads
+every saved GGTT entry on wake and writes only mismatches. This covers only
+reserved GGTT ranges. It skips holes and does not inspect PPGTT mappings.
+Without the option the driver samples the first, middle and last entries of
+each range as before. In `debug.xegfx_pm_info`, `checked` counts entries in the
+full comparison, `rewritten` counts stored PTEs in either mode. On a separately
+authorized boot, compare `up` time, reset counts, repeated wake results and
+frame integrity. MMIO latency cannot be derived from this host test.
 
 ### Reading results
 

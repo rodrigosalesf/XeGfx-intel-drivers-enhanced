@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Added an optional full GGTT comparison on wake (`xegfxggttfull=1`) for
+  partial losses between the sampled entries. Reject invalid or resized
+  snapshots before powering down. The default keeps the three probes.
 - Added an [opt-in pressure monitor](docs/xg_pressure.md) for XNU. It can
   reduce the idle chunk pool and ask i915 to release discardable unbound
   pages. Observation and reclaim are both off by default.

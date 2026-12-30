@@ -476,6 +476,8 @@ xg_accel_claim(void)
 		int on = 1;
 		PE_parse_boot_argn("xegfxpm", &on, sizeof(on));
 		gPmOn = on == 1 || on == 2 ? on : 0;
+		if (PE_parse_boot_argn("xegfxggttfull", &on, sizeof(on)) && on == 1)
+			xg_ggtt_full = 1;
 		if (PE_parse_boot_argn("xegfxrevive", &on, sizeof(on)) && on >= 0 && on <= 100)
 			xg_revive_max = on;
 	}
@@ -1427,7 +1429,7 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_pressure, CTLTYPE_STRING | CTLFLAG_RD | CTLF
 static int
 xegfx_pm_info_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-	char b[384];
+	char b[512];
 
 	xg_i915_pm_info(b, sizeof(b));
 	return SYSCTL_OUT(req, b, strlen(b) + 1);

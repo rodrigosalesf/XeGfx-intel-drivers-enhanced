@@ -53,6 +53,7 @@ static struct task_struct *xg_pm_owner;	/* the thread taking the GPU down or up 
 static bool xg_pm_is_down;
 static bool xg_pm_gone;	/* the registers did not answer after a sleep: nothing here can bring it back */
 
+int xg_ggtt_full;	/* xegfxggttfull=1: compare all saved PTEs on resume */
 struct xg_pte_save {
 	u64 start;	/* first page of the range */
 	u64 n;
@@ -66,7 +67,7 @@ static struct {
 	unsigned int downs, ups, refused, lost, wedged, revived, unrevived;
 	int err;
 	unsigned int down_ms, up_ms, alive_ms, ranges, changed;
-	unsigned long long pages;
+	unsigned long long pages, checked, rewritten;
 } xg_pm_st;
 
 /* --- the gates --- */
@@ -165,6 +166,15 @@ xg_ggtt_forget(void)
 	xg_pte_pages = 0;
 }
 
+/* Reserve only complete PTEs inside the GGTT. Use subtraction so an
+ * invalid upper address cannot wrap back into the mapped aperture. */
+static bool
+xg_ggtt_valid(const struct i915_ggtt *ggtt, const struct drm_mm_node *node)
+{
+	return (node->size && !((node->start | node->size) & (I915_GTT_PAGE_SIZE - 1)) &&
+	    node->start < ggtt->vm.total && node->size <= ggtt->vm.total - node->start);
+}
+
 /* every range somebody has reserved: i915's own, the console, the frames on screen, and the top (firmware, cursor) */
 static int
 xg_ggtt_save(struct i915_ggtt *ggtt)
@@ -177,6 +187,10 @@ xg_ggtt_save(struct i915_ggtt *ggtt)
 	xg_ggtt_forget();
 	mutex_lock(&ggtt->vm.mutex);
 	drm_mm_for_each_node(node, &ggtt->vm.mm) {
+		if (!xg_ggtt_valid(ggtt, node)) {
+			mutex_unlock(&ggtt->vm.mutex);
+			return (-EINVAL);
+		}
 		ranges++;
 		pages += node->size / I915_GTT_PAGE_SIZE;
 	}
@@ -194,7 +208,7 @@ xg_ggtt_save(struct i915_ggtt *ggtt)
 	drm_mm_for_each_node(node, &ggtt->vm.mm) {
 		const u64 n = node->size / I915_GTT_PAGE_SIZE;
 
-		if (r == ranges || at + n > pages) {
+		if (r == ranges || !xg_ggtt_valid(ggtt, node) || n > pages - at) {
 			err = -EAGAIN;
 			break;
 		}
@@ -204,6 +218,8 @@ xg_ggtt_save(struct i915_ggtt *ggtt)
 			xg_pte[at++] = readq(&xg_gsm(ggtt)[node->start / I915_GTT_PAGE_SIZE + i]);
 	}
 	mutex_unlock(&ggtt->vm.mutex);
+	if (!err && (r != ranges || at != pages))
+		err = -EAGAIN;
 	if (err) {
 		xg_ggtt_forget();
 		return (err);
@@ -218,22 +234,46 @@ static unsigned int
 xg_ggtt_restore(struct i915_ggtt *ggtt)
 {
 	unsigned int r, changed = 0;
-	u64 at = 0, i;
+	u64 at = 0, i, checked = 0, rewritten = 0;
+	const bool full = READ_ONCE(xg_ggtt_full) == 1;
 
 	mutex_lock(&ggtt->vm.mutex);
 	for (r = 0; r < xg_pte_ranges; at += xg_pte_range[r].n, r++) {
 		u64 __iomem *p = xg_gsm(ggtt) + xg_pte_range[r].start;
 		const u64 n = xg_pte_range[r].n;
 
-		if (!n || (readq(&p[0]) == xg_pte[at] && readq(&p[n / 2]) == xg_pte[at + n / 2] &&
-		    readq(&p[n - 1]) == xg_pte[at + n - 1]))
+		if (!n)
 			continue;
-		for (i = 0; i < n; i++)
-			writeq(xg_pte[at + i], &p[i]);
-		(void)readq(&p[n - 1]);
+		if (full) {
+			/* A partial loss between the three probes otherwise goes
+			 * unnoticed. Never fill gaps between saved reservations. */
+			u64 last = n;
+
+			checked += n;
+			for (i = 0; i < n; i++) {
+				if (readq(&p[i]) == xg_pte[at + i])
+					continue;
+				writeq(xg_pte[at + i], &p[i]);
+				rewritten++;
+				last = i;
+			}
+			if (last == n)
+				continue;
+			(void)readq(&p[last]);	/* post the final store */
+		} else {
+			if (readq(&p[0]) == xg_pte[at] && readq(&p[n / 2]) == xg_pte[at + n / 2] &&
+			    readq(&p[n - 1]) == xg_pte[at + n - 1])
+				continue;
+			for (i = 0; i < n; i++)
+				writeq(xg_pte[at + i], &p[i]);
+			(void)readq(&p[n - 1]);
+			rewritten += n;
+		}
 		changed++;
 	}
 	mutex_unlock(&ggtt->vm.mutex);
+	xg_pm_st.checked = checked;
+	xg_pm_st.rewritten = rewritten;
 	return (changed);
 }
 
@@ -467,6 +507,9 @@ xg_i915_pm_resume(void)
 		goto out;
 	WRITE_ONCE(xg_pm_owner, current);
 	ggtt = to_gt(i915)->ggtt;
+	xg_pm_st.changed = 0;
+	xg_pm_st.checked = xg_pm_st.rewritten = 0;
+	xg_pm_st.alive_ms = 0;
 	if (!xg_pm_alive(i915)) {
 		/* let everybody go on to an error instead of waiting for good */
 		printf("xegfx: sleep: the GPU does not answer after the sleep\n");
@@ -629,8 +672,10 @@ int
 xg_i915_pm_info(char *buf, unsigned long len)
 {
 	return (snprintf(buf, len, "%s | downs %u ups %u refused %u lost %u wedged %u last %d | down %u ms up %u ms answered %u ms | "
-	    "ggtt ranges %u pages %llu written back %u | users %d in exec %d | given up: back %u not back %u",
+	    "ggtt ranges %u pages %llu written back %u | users %d in exec %d | given up: back %u not back %u | "
+	    "full %d checked %llu rewritten %llu",
 	    READ_ONCE(xg_pm_is_down) ? "down" : "up", xg_pm_st.downs, xg_pm_st.ups, xg_pm_st.refused, xg_pm_st.lost, xg_pm_st.wedged,
 	    xg_pm_st.err, xg_pm_st.down_ms, xg_pm_st.up_ms, xg_pm_st.alive_ms, xg_pm_st.ranges, xg_pm_st.pages, xg_pm_st.changed,
-	    atomic_read(&xg_rpm_users), atomic_read(&xg_exec_in), xg_pm_st.revived, xg_pm_st.unrevived));
+	    atomic_read(&xg_rpm_users), atomic_read(&xg_exec_in), xg_pm_st.revived, xg_pm_st.unrevived,
+	    xg_ggtt_full, xg_pm_st.checked, xg_pm_st.rewritten));
 }

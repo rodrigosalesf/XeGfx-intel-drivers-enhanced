@@ -74,6 +74,7 @@ int xg_i915_stress(struct xg_i915_stress *st, int seconds);
 int xg_i915_reclaim(unsigned long pages, unsigned long *scanned, unsigned long *freed);
 int xg_i915_pm_suspend(int reset);
 int xg_i915_pm_resume(void);
+extern int xg_ggtt_full;	/* boot-time choice, set before joining the power tree */
 int xg_i915_pm_down(void);
 int xg_i915_pm_info(char *buf, unsigned long len);
 /* a GPU that i915 gave up on after a failed reset is started again when somebody asks for it: at most this many times in ten
