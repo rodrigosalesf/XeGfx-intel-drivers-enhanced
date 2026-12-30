@@ -7,6 +7,7 @@
 #include "nvrm_off.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <sys/sysctl.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>          // clock_get_uptime/nanoseconds_to_absolutetime: the 0x980 rescan throttle
@@ -71,8 +72,16 @@ extern "C" { KMOD_EXPLICIT_DECL(com.nullmoth.NVRMAGDC, "0.1", _start, _stop) }
 #define AGDC_VENDOR       "NVIDIA"
 #define AGDC_VENDOR_ID    0x10de
 #endif
-extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
-extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
+static IOLock *gAgdcLock;
+extern "C" kern_return_t _start(kmod_info_t *ki, void *d) {
+    gAgdcLock = IOLockAlloc();
+    return gAgdcLock ? KERN_SUCCESS : KERN_FAILURE;
+}
+extern "C" kern_return_t _stop(kmod_info_t *ki, void *d) {
+    if (gAgdcLock) IOLockFree(gAgdcLock);
+    gAgdcLock = nullptr;
+    return KERN_SUCCESS;
+}
 #include "AppleGraphicsDeviceControl_re.h"
 #include "nvrm-agdc-k5.h"
 #pragma pack(push, 1)
@@ -117,112 +126,94 @@ static int    gAgdcFbcapex = -1;   // <wtl> -1: what the framebuffer says its pi
 static int    gAgdcFbcapexAsked = 0, gAgdcFbcapexServed = 0;
 static int    gAgdcScaled = 1;     // <wtl> 1 (xegfxagdc_scaled=0 turns it off): in a scaled mode the plane-scaler answer gives the picture's size (XeFBSource), not the panel's </wtl>
 #endif
-// Slot-table rescans done while answering 0x980 (see nvdaAgdcRescanForReply).
+// Slot-table rescans done while answering 0x980.
 static SInt64 gAgdcRescans = 0;
 
 enum { kAgdcMaxFB = 4 };
-static IOService *gAgdcFB[kAgdcMaxFB];
-static unsigned  gAgdcNFB = 0;
-enum { kAgdcFBMapBytes = 3 + kAgdcMaxFB * 25 + 52 + 1 };
-static_assert(kAgdcMaxFB >= 1 && kAgdcMaxFB <= 8, "IOPresentment's map holds 8 (kext 0x31b3), and kAgdcFBMapBytes assumes one digit for n and each slot index");
+enum { kAgdcFBMapBytes = 192 };
+static_assert(kAgdcMaxFB >= 1 && kAgdcMaxFB <= 8, "IOPresentment's map holds 8");
 static char   gAgdcFBMap[kAgdcFBMapBytes] = "never scanned";
 static int    gAgdcMaxFBOut = 0;
 static int    gAgdcK5Asked = 0, gAgdcK5LinkMask = 0, gAgdcK5CapsMask = 0;
 static int    gAgdcK5LastRefusedIdx = -1;
 
+#include "nvrm-agdc-outputs.h"
+
 class NVDADeviceControl : public AppleGraphicsDeviceControl {
     OSDeclareDefaultStructors(NVDADeviceControl)
 public:
-    IOService *fPci; IOService *fFB;
+    AgdcOutputs outputs;
     using AppleGraphicsDeviceControl::vendor_doDeviceAttribute;
     virtual IOReturn vendor_doDeviceAttribute(unsigned int cmd, unsigned long *in, unsigned long inSize,
                                               unsigned long *out, unsigned long *outSize, IOExternalMethodArguments *args) APPLE_KEXT_OVERRIDE;
 };
 OSDefineMetaClassAndStructors(NVDADeviceControl, AppleGraphicsDeviceControl)
 
-static IOReturn nvdaK5Answer(IOService *fb, unsigned int cmd, unsigned long *in, unsigned long inSize, unsigned long *out, unsigned long *outSize)
+static IOReturn nvdaK5Answer(const AgdcOutputs &outputs, const AgdcHeads &view, unsigned int cmd,
+                              unsigned long *in, unsigned long inSize, unsigned long *out, unsigned long *outSize)
 {
-    IOService *slot[kAgdcMaxFB]; unsigned nh = gAgdcNFB;
-    if (nh == 0 || nh > kAgdcMaxFB) { slot[0] = fb; nh = 1; } else for (unsigned i = 0; i < nh; i++) slot[i] = gAgdcFB[i];
-    uint32_t t[kAgdcMaxFB][NVK5_TIMING_WORDS]; struct nvk5_head h[kAgdcMaxFB];
-    for (unsigned i = 0; i < nh; i++) {
+    uint32_t t[NVK5_TIMING_WORDS] = {};
+    struct nvk5_head h[kAgdcMaxFB] = {};
+    // Both wire records begin with the framebuffer index. Let nvk5_answer_heads
+    // diagnose invalid records. Do not read other outputs for a single query.
+    uint32_t i = kAgdcMaxFB;
+    if (in && inSize >= sizeof i) memcpy(&i, in, sizeof i);
+    if (i < view.count && view.live(outputs.pci, i)) {
+        IOService *fb = view.fb[i];
         unsigned long tBytes = 0; bool have = false;
-        OSObject *o = slot[i] ? slot[i]->copyProperty("NVRMTiming") : NULL; OSData *d = OSDynamicCast(OSData, o);
-        if (d) { have = true; tBytes = d->getLength(); bzero(t[i], sizeof t[i]); if (tBytes == sizeof t[i]) memcpy(t[i], d->getBytesNoCopy(), sizeof t[i]); }
+        OSObject *o = fb->copyProperty("NVRMTiming"); OSData *d = OSDynamicCast(OSData, o);
+        if (d) { have = true; tBytes = d->getLength(); if (tBytes == sizeof t) memcpy(t, d->getBytesNoCopy(), sizeof t); }
         OSSafeReleaseNULL(o);
-        h[i].t = have ? t[i] : NULL; h[i].tBytes = tBytes; h[i].sw = h[i].sh = 0;
+        h[i].t = have ? t : nullptr; h[i].tBytes = tBytes;
 #ifdef NMX_XEGFX
         if (gAgdcScaled && have) {
-            OSObject *so = slot[i]->copyProperty("XeFBSource"); OSData *sd = OSDynamicCast(OSData, so); uint32_t z[2] = {};
+            OSObject *so = fb->copyProperty("XeFBSource"); OSData *sd = OSDynamicCast(OSData, so); uint32_t z[2] = {};
             if (sd && sd->getLength() == sizeof z) memcpy(z, sd->getBytesNoCopy(), sizeof z);
             OSSafeReleaseNULL(so);
             if (z[0] && z[1] && z[0] <= 16384 && z[1] <= 16384) { h[i].sw = z[0]; h[i].sh = z[1]; }
         }
 #endif
+        if (!outputs.current(view, i)) h[i].t = nullptr;
     }
     int why = 0; int32_t idx = -1;
-    int r = nvk5_answer_heads(cmd, in, inSize, out, outSize ? *outSize : 0, h, nh, &why, &idx);
+    int r = nvk5_answer_heads(cmd, in, inSize, out, outSize ? *outSize : 0, h, view.count, &why, &idx);
     const UInt32 bit = (idx >= 0 && idx < 32) ? (1u << idx) : 0;
     if (bit) OSBitOrAtomic(bit, (volatile UInt32 *)&gAgdcK5Asked);
     if (r == NVK5_R_LINK) { OSAddAtomic64(1, &gAgdcK5Link); OSBitOrAtomic(bit, (volatile UInt32 *)&gAgdcK5LinkMask); return kIOReturnSuccess; }
     if (r == NVK5_R_CAPS) { OSAddAtomic64(1, &gAgdcK5Caps); OSBitOrAtomic(bit, (volatile UInt32 *)&gAgdcK5CapsMask); return kIOReturnSuccess; }
     if (r == NVK5_R_UNSUPPORTED) return kIOReturnUnsupported;
-    if (r == NVK5_R_NOTFOUND && idx >= 0 && (unsigned)idx < nh && !slot[idx]) why = 0x30;
-    gAgdcK5Why = why; gAgdcK5LastRefusedIdx = idx;
-    if (gAgdcLogged < 40) { gAgdcLogged++; FBLOG("AGDC K5: command %#x index %d NOT answered (why %#x, %u slot(s)) [%d/40]", cmd, idx, why, nh, gAgdcLogged); }
+    __atomic_store_n(&gAgdcK5Why, why, __ATOMIC_RELAXED);
+    __atomic_store_n(&gAgdcK5LastRefusedIdx, idx, __ATOMIC_RELAXED);
+    int logged = OSIncrementAtomic(&gAgdcLogged);
+    if (logged < 40) FBLOG("AGDC K5: command %#x index %d NOT answered (why %#x, %u slot(s)) [%d/40]", cmd, idx, why, view.count, logged + 1);
     return r == NVK5_R_BADARG ? kIOReturnBadArgument : kIOReturnNotFound;
 }
 
-static void nvdaAgdcScan(IOService *pci);
-// WindowServer reads AGDC command 0x980 when it (re)starts and builds one display pipe per entry in the reply. The
-// slot table used to be scanned only once, when AGDC came up, so a framebuffer that started later -- a monitor
-// plugged in after boot -- was never in the answer: WindowServer then built a single display pipe, the second
-// display's composited frames had no pipe to go to, and the panel showed only its cursor while `screencapture -D 2`
-// showed a full desktop (iop_ok_h0 grew, iop_ok_h1 stayed 0). Re-scan before answering, at most once a second and
-// logging only when the count changes, so the reply is never stale. This runs in the vendor-call context, which
-// holds no registry lock, and nvdaAgdcScan only matches services and reads their properties.
-static void nvdaAgdcRescanForReply(IOService *pci)
-{
-    if (!pci) return;
-    static uint64_t last = 0;
-    uint64_t now = 0; clock_get_uptime(&now);
-    uint64_t per = 0; nanoseconds_to_absolutetime(1000000000ull, &per);
-    if (last && now - last < per) return;
-    last = now;
-    const unsigned before = gAgdcNFB;
-    nvdaAgdcScan(pci);
-    OSAddAtomic64(1, &gAgdcRescans);
-    if (gAgdcNFB != before)
-        FBLOG("AGDC: 0x980 rescan -> %u framebuffer slot(s) (was %u)", gAgdcNFB, before);
-}
-
 #ifdef NMX_XEGFX
-// <wtl>
-// 0x711 types 1 (colour matrix), 2 (gamma) and 4 (linearization) for framebuffer 0, with the values Apple's Ice Lake
-// built-in panel answers. A stage is announced only when its bit is in the switch, because XeGfxAccel and XeGfxIntelFB
-// then have to apply it (nvXeColour, colourSet). Anything else goes on to nvdaK5Answer.
-// </wtl>
-static int xegfxColourStages()
+// 0x711 types 1, 2 and 4 use the same index as the plane scaler. The
+// boot switch can override the primary as before, but cannot manufacture
+// a colour stage that a secondary framebuffer did not publish.
+static unsigned xegfxColourStages(const AgdcOutputs &outputs, const AgdcHeads &view, unsigned idx)
 {
-    if (gAgdcFbcapex >= 0) return gAgdcFbcapex;
-    int v = 0;
-    OSDictionary *m = IOService::serviceMatching(AGDC_FB_CLASS);
-    IOService *f = m ? IOService::copyMatchingService(m) : nullptr;
-    if (m) m->release();
-    if (f) {
-        OSObject *o = f->copyProperty("XeFBPipeColour");
-        if (OSNumber *n = OSDynamicCast(OSNumber, o)) v = (int)n->unsigned32BitValue() & 7;
-        if (o) o->release();
-        f->release();
+    const int mask = gAgdcFbcapex;
+    if (!mask || !view.live(outputs.pci, idx)) return 0;
+    unsigned value = 0;
+    if (idx == 0 && mask > 0) value = (unsigned)mask & 7;
+    else {
+        OSObject *o = view.fb[idx]->copyProperty("XeFBPipeColour");
+        if (OSNumber *n = OSDynamicCast(OSNumber, o)) value = n->unsigned32BitValue() & 7;
+        OSSafeReleaseNULL(o);
+        if (mask >= 0) value &= (unsigned)mask;
     }
-    return v;
+    return outputs.current(view, idx) ? value : 0;
 }
-static bool xegfxFbcapexAnswer(unsigned long *in, unsigned long inSize, unsigned long *out, unsigned long *outSize)
+static bool xegfxFbcapexAnswer(const AgdcOutputs &outputs, const AgdcHeads &view,
+                                unsigned long *in, unsigned long inSize, unsigned long *out, unsigned long *outSize)
 {
     if (!in || !out || !outSize || inSize != sizeof(NVAGDCFBExtCap) || *outSize != sizeof(NVAGDCFBExtCap)) return false;
     const uint32_t idx = ((const NVAGDCFBExtCap *)in)->fbIndex, type = ((const NVAGDCFBExtCap *)in)->type;
     if (type < 32) OSBitOrAtomic(1u << type, (volatile UInt32 *)&gAgdcFbcapexAsked);
-    if (!gAgdcK5 || idx != 0 || (type != 1 && type != 2 && type != 4) || !((uint32_t)xegfxColourStages() & type)) return false;
+    if (!gAgdcK5 || (type != 1 && type != 2 && type != 4) || !(xegfxColourStages(outputs, view, idx) & type)) return false;
     NVAGDCFBExtCap *c = (NVAGDCFBExtCap *)out; nvk5_zero(c, sizeof *c);   // in may be out: idx and type are read already
     c->fbIndex = idx; c->type = type; c->count = 1;
     uint8_t *e = c->entry[0];
@@ -253,101 +244,48 @@ IOReturn NVDADeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned 
     }
     if (cmd == 0x980) {
         if (!out || !outSize || *outSize != sizeof(NVAGDCGPUCapability)) return kIOReturnBadArgument;
-        nvdaAgdcRescanForReply(fPci);   // a framebuffer that started after boot has to be in this reply
+        outputs.refresh(false);
+        AgdcHeads view;
+        outputs.snapshot(view);
         NVAGDCGPUCapability *c = (NVAGDCGPUCapability *)out; bzero(c, sizeof *c);
-        unsigned n = gAgdcNFB;
-        if (n == 0 || n > kAgdcMaxFB) {
-            c->portMask = 1ull << 1;
-            c->countA = c->countB = c->countC = c->countD = 1;
-            c->maxFramebuffers = 1; c->pciDevice = fPci; c->framebuffer[0] = fFB;
-        } else {
-            for (unsigned i = 0; i < n; i++) { c->framebuffer[i] = gAgdcFB[i]; c->portMask |= 1ull << (1 + i); }
-            c->countA = c->countB = c->countC = c->countD = n;
-            c->maxFramebuffers = n; c->pciDevice = fPci;
-        }
-        gAgdcMaxFBOut = (int)c->maxFramebuffers;
-        return kIOReturnSuccess;
+        return outputs.capability(view, c) ? kIOReturnSuccess : kIOReturnNotFound;
     }
     if (cmd == 0x2001 && gAgdcClientAck) {
         if (!in || inSize != 4) return kIOReturnBadArgument;
         OSAddAtomic64(1, &gAgdcClientSet);
         return kIOReturnSuccess;
     }
+    if (cmd == NVK5_CMD_LINKCONFIG || cmd == NVK5_CMD_FBCAPEX) {
+        AgdcHeads view;
+        outputs.snapshot(view);
 #ifdef NMX_XEGFX
-    if (cmd == NVK5_CMD_FBCAPEX && xegfxFbcapexAnswer(in, inSize, out, outSize)) return kIOReturnSuccess;
+        if (cmd == NVK5_CMD_FBCAPEX && xegfxFbcapexAnswer(outputs, view, in, inSize, out, outSize)) return kIOReturnSuccess;
 #endif
-    if (gAgdcK5 && (cmd == NVK5_CMD_LINKCONFIG || cmd == NVK5_CMD_FBCAPEX)) {
-        IOReturn k5 = nvdaK5Answer(fFB, cmd, in, inSize, out, outSize);
-        if (k5 != kIOReturnUnsupported) return k5;
+        if (gAgdcK5) {
+            IOReturn k5 = nvdaK5Answer(outputs, view, cmd, in, inSize, out, outSize);
+            if (k5 != kIOReturnUnsupported) return k5;
+        }
     }
-    OSAddAtomic64(1, &gAgdcUnsupported); gAgdcLastRefused = (int)cmd;
-    if (gAgdcLogged < 40) { gAgdcLogged++; FBLOG("AGDC: command %#x (in %lu bytes) -> Unsupported [%d/40]", cmd, inSize, gAgdcLogged); }
+    OSAddAtomic64(1, &gAgdcUnsupported);
+    __atomic_store_n(&gAgdcLastRefused, (int)cmd, __ATOMIC_RELAXED);
+    int logged = OSIncrementAtomic(&gAgdcLogged);
+    if (logged < 40) FBLOG("AGDC: command %#x (in %lu bytes) -> Unsupported [%d/40]", cmd, inSize, logged + 1);
     return kIOReturnUnsupported;
 }
 
 static int gAgdcState = 0; static NVDADeviceControl *gAgdc = nullptr; static thread_call_t gAgdcCall = nullptr; static int gAgdcWant = 0;
-static IOService *gAgdcFBRef = nullptr;
-static void nvdaAgdcDropTable(void)
+// The loader has already matched the PCI device. Never choose another
+// device by walking up from the first global framebuffer match.
+static IOService *gAgdcProvider;
+static bool agdcAcceptProvider(IOService *pci)
 {
-    unsigned n = gAgdcNFB; gAgdcNFB = 0;
-    __asm__ __volatile__("" ::: "memory");
-    for (unsigned i = 0; i < kAgdcMaxFB; i++) { IOService *f = gAgdcFB[i]; gAgdcFB[i] = nullptr; if (f) f->release(); }
-    if (n) snprintf(gAgdcFBMap, sizeof gAgdcFBMap, "released (the last table had %u slot(s))", n);
-}
-static void nvdaAgdcDropFB(void) { if (gAgdcFBRef) { gAgdcFBRef->release(); gAgdcFBRef = nullptr; } nvdaAgdcDropTable(); }
-static void nvdaAgdcTargets(IOService **pci, IOService **fb)
-{
-    *pci = nullptr; *fb = nullptr;
-    OSDictionary *m = IOService::serviceMatching(AGDC_FB_CLASS); if (!m) return;
-    IOService *f = IOService::copyMatchingService(m); m->release(); if (!f) return;
-    IOService *p = f->getProvider(); int hops = 0;
-    while (p && !p->metaCast("IOPCIDevice") && hops++ < 8) p = p->getProvider();
-    if (!p || !p->metaCast("IOPCIDevice")) { f->release(); return; }
-#ifdef NMX_XEGFX
-    { OSData *v = OSDynamicCast(OSData, p->getProperty("vendor-id"));
-      if (!v || v->getLength() < 2 || *(const uint16_t *)v->getBytesNoCopy() != AGDC_VENDOR_ID) { f->release(); return; } }
-#endif
-    gAgdcFBRef = f; *fb = f; *pci = p;
-}
-
-static int gAgdcScanLogged = 0;
-#define SCANLOG(fmt, ...) do { if (gAgdcScanLogged < 8) { gAgdcScanLogged++; FBLOG("AGDC scan: " fmt " [%d/8]", ##__VA_ARGS__, gAgdcScanLogged); } } while (0)
-static void nvdaAgdcScan(IOService *pci)
-{
-    nvdaAgdcDropTable(); gAgdcScanLogged = 0;
-    IOService *tab[kAgdcMaxFB] = {}; unsigned seen = 0, noidx = 0, range = 0, dup = 0, other = 0, hole = 0;
-    OSDictionary *m = IOService::serviceMatching(AGDC_FB_CLASS);
-    OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr; OSSafeReleaseNULL(m);
-    if (!it) { snprintf(gAgdcFBMap, sizeof gAgdcFBMap, "n=0 (no iterator: the earlier one-head reply)"); FBLOG("AGDC: slot table %s", gAgdcFBMap); return; }
-    OSObject *o;
-    while (seen < 16 && (o = it->getNextObject())) {
-        seen++;
-        IOService *f = OSDynamicCast(IOService, o); if (!f) continue;
-        unsigned long long rid = f->getRegistryEntryID();
-        IOService *p = f->getProvider(); int hops = 0;
-        while (p && !p->metaCast("IOPCIDevice") && hops++ < 8) p = p->getProvider();
-        if (p != pci) { other++; SCANLOG("framebuffer id %#llx is under another PCI device: not ours to report", rid); continue; }
-        OSObject *io = f->copyProperty("IOFBDependentIndex"); OSNumber *num = OSDynamicCast(OSNumber, io);
-        long long ix = num ? (long long)num->unsigned32BitValue() : -1; OSSafeReleaseNULL(io);
-        if (ix < 0) { noidx++; SCANLOG("framebuffer id %#llx has no IOFBDependentIndex number: left out", rid); continue; }
-        if (ix >= kAgdcMaxFB) { range++; SCANLOG("framebuffer id %#llx IOFBDependentIndex %lld >= %d: left out", rid, ix, (int)kAgdcMaxFB); continue; }
-        if (tab[ix]) { dup++; SCANLOG("IOFBDependentIndex %lld claimed twice: id %#llx kept, id %#llx left out", ix, (unsigned long long)tab[ix]->getRegistryEntryID(), rid); continue; }
-        f->retain(); tab[ix] = f;
-    }
-    it->release();
-    unsigned n = 0; while (n < kAgdcMaxFB && tab[n]) n++;
-    for (unsigned i = n; i < kAgdcMaxFB; i++) if (tab[i]) {
-        hole++; SCANLOG("slot %u (id %#llx) sits beyond a hole at slot %u: left out", i, (unsigned long long)tab[i]->getRegistryEntryID(), n);
-        tab[i]->release(); tab[i] = nullptr;
-    }
-    for (unsigned i = 0; i < n; i++) gAgdcFB[i] = tab[i];
-    gAgdcNFB = n;
-    int w = snprintf(gAgdcFBMap, sizeof gAgdcFBMap, "n=%u", n);
-    for (unsigned i = 0; i < n && w > 0 && (unsigned)w < sizeof gAgdcFBMap; i++)
-        w += snprintf(gAgdcFBMap + w, sizeof gAgdcFBMap - (size_t)w, " [%u]id %#llx", i, (unsigned long long)gAgdcFB[i]->getRegistryEntryID());
-    if (w > 0 && (unsigned)w < sizeof gAgdcFBMap && (noidx | range | dup | other | hole))
-        snprintf(gAgdcFBMap + w, sizeof gAgdcFBMap - (size_t)w, " (left out: noidx %u range %u dup %u gpu %u hole %u)", noidx, range, dup, other, hole);
-    FBLOG("AGDC: slot table %s (%u framebuffer node(s) seen)", gAgdcFBMap, seen);
+    if (!pci || pci->isInactive() || !pci->metaCast("IOPCIDevice")) return false;
+    OSObject *o = pci->copyProperty("vendor-id");
+    OSData *data = OSDynamicCast(OSData, o);
+    uint16_t vendor = 0;
+    if (data && data->getLength() >= sizeof vendor) memcpy(&vendor, data->getBytesNoCopy(), sizeof vendor);
+    OSSafeReleaseNULL(o);
+    return vendor == AGDC_VENDOR_ID;
 }
 
 static SInt32 gAgdcBusy = 0;
@@ -359,20 +297,25 @@ static void nvdaAgdcWork(thread_call_param_t, thread_call_param_t)
 static void nvdaAgdcWorkBody(void)
 {
     if (gAgdcWant == 1 && !gAgdc) {
-        IOService *pci = nullptr, *fb = nullptr; nvdaAgdcTargets(&pci, &fb);
-        if (!pci || !fb) { gAgdcState = -1; FBLOG("AGDC: no PCI device or no framebuffer yet (pci %p fb %p)", pci, fb); return; }
-        nvdaAgdcScan(pci);
         NVDADeviceControl *d = OSTypeAlloc(NVDADeviceControl);
-        if (!d) { gAgdcState = -2; FBLOG("AGDC: alloc failed"); nvdaAgdcDropFB(); return; }
-        if (!d->init(nullptr)) { gAgdcState = -3; FBLOG("AGDC: init failed"); d->release(); nvdaAgdcDropFB(); return; }
-        d->fPci = pci; d->fFB = fb;
-        if (!d->attach(pci)) { gAgdcState = -4; FBLOG("AGDC: attach(%s) failed", pci->getName()); d->release(); nvdaAgdcDropFB(); return; }
-        if (!d->start(pci)) { gAgdcState = -5; FBLOG("AGDC: AppleGraphicsDeviceControl::start failed (vendor calls so far %lld)", gAgdcCmds); d->detach(pci); d->release(); nvdaAgdcDropFB(); return; }
+        if (!d) { gAgdcState = -2; return; }
+        if (!d->init(nullptr)) { gAgdcState = -3; d->release(); return; }
+        IOLockLock(gAgdcLock);
+        IOService *pci = gAgdcProvider;
+        if (pci) pci->retain();
+        IOLockUnlock(gAgdcLock);
+        d->outputs.pci = pci;
+        if (!pci || pci->isInactive()) { gAgdcState = -1; d->release(); return; }
+        d->outputs.refresh(true);
+        const unsigned count = d->outputs.heads.count;
+        if (!count) { gAgdcState = -1; FBLOG("AGDC: no unambiguous framebuffer yet"); d->release(); return; }
+        if (!d->attach(pci)) { gAgdcState = -4; FBLOG("AGDC: attach(%s) failed", pci->getName()); d->release(); return; }
+        if (!d->start(pci)) { gAgdcState = -5; FBLOG("AGDC: AppleGraphicsDeviceControl::start failed"); d->detach(pci); d->release(); return; }
         gAgdc = d; gAgdcState = 1;
-        FBLOG("AGDC: UP on %s — %u framebuffer slot(s), maxFramebuffers %d; vendor calls %lld, refused %lld (last %#x)", pci->getName(), gAgdcNFB, gAgdcMaxFBOut, gAgdcCmds, gAgdcUnsupported, gAgdcLastRefused);
+        FBLOG("AGDC: UP on %s with %u framebuffer slot(s)", pci->getName(), count);
     } else if (gAgdcWant == 0 && gAgdc) {
         NVDADeviceControl *d = gAgdc; gAgdc = nullptr;
-        bool ok = d->terminate(kIOServiceRequired | kIOServiceSynchronous); d->release(); nvdaAgdcDropFB(); gAgdcState = 2;
+        bool ok = d->terminate(kIOServiceRequired | kIOServiceSynchronous); d->release(); gAgdcState = 2;
         FBLOG("AGDC: terminate -> %d (a reboot is the certain way back; this is the polite one)", ok);
     }
 }
@@ -386,7 +329,6 @@ static int nvrmfb_agdc_sysctl SYSCTL_HANDLER_ARGS
     if (v == 0) return EPERM;
 #endif
     gAgdcWant = v;
-    if (!gAgdcCall) gAgdcCall = thread_call_allocate(nvdaAgdcWork, nullptr);
     if (!gAgdcCall) return ENOMEM;
     thread_call_enter(gAgdcCall); return 0;
 }
@@ -399,7 +341,16 @@ SYSCTL_INT (_debug, OID_AUTO, nvrmfb_agdc_k5,      CTLFLAG_RW | CTLFLAG_LOCKED |
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_agdc_k5_link, CTLFLAG_RD | CTLFLAG_LOCKED, &gAgdcK5Link,    "K5: kAGDCLinkConfig queries answered");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_agdc_k5_caps, CTLFLAG_RD | CTLFLAG_LOCKED, &gAgdcK5Caps,    "K5: plane-scaler capability queries answered");
 SYSCTL_INT (_debug, OID_AUTO, nvrmfb_agdc_k5_why,  CTLFLAG_RD | CTLFLAG_LOCKED, &gAgdcK5Why,  0, "K5: why the last K5 query was not answered");
-SYSCTL_STRING(_debug, OID_AUTO, nvrmfb_agdc_fbmap, CTLFLAG_RD | CTLFLAG_LOCKED, gAgdcFBMap, sizeof gAgdcFBMap, "the slot table our 0x980 reports: n, then [i]id per IOFBDependentIndex");
+static int nvdaAgdcMapRead SYSCTL_HANDLER_ARGS
+{
+    char copy[kAgdcFBMapBytes];
+    IOLockLock(gAgdcLock);
+    memcpy(copy, gAgdcFBMap, sizeof copy);
+    IOLockUnlock(gAgdcLock);
+    return sysctl_handle_string(oidp, copy, sizeof copy, req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_agdc_fbmap, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            nvdaAgdcMapRead, "A", "the slot table our 0x980 reports: n, then [i]id per IOFBDependentIndex");
 SYSCTL_INT (_debug, OID_AUTO, nvrmfb_agdc_client_ack, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gAgdcClientAck, 0, "1 = accept WindowServer's 0x2001 client set");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_agdc_client_set, CTLFLAG_RD | CTLFLAG_LOCKED, &gAgdcClientSet, "0x2001 client-set calls accepted");
 #ifdef NMX_XEGFX
@@ -452,6 +403,7 @@ static void nvdaAgdcInstallSysctl(void)
 
 class NVDAGDCLoader : public IOService {
     OSDeclareDefaultStructors(NVDAGDCLoader)
+    bool fOwnsProvider = false;
 public:
     virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -465,7 +417,22 @@ bool NVDAGDCLoader::start(IOService *provider)
     // installed but idle unless this boot asked for XeGfx
     { int on = 0; if (!PE_parse_boot_argn("xegfxboot", &on, sizeof on) || on != 1) return false; }
 #endif
-    if (!IOService::start(provider)) return false;
+    if (!agdcAcceptProvider(provider) || !IOService::start(provider)) return false;
+    // One system-wide set of sysctls. Keep a second loader from redirecting it.
+    IOLockLock(gAgdcLock);
+    fOwnsProvider = !gAgdcProvider && !gAgdcCall;
+    if (fOwnsProvider) { provider->retain(); gAgdcProvider = provider; }
+    IOLockUnlock(gAgdcLock);
+    if (!fOwnsProvider) return false;
+    gAgdcCall = thread_call_allocate_with_options(nvdaAgdcWork, nullptr, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+    if (!gAgdcCall) {
+        IOLockLock(gAgdcLock);
+        gAgdcProvider = nullptr;
+        fOwnsProvider = false;
+        IOLockUnlock(gAgdcLock);
+        provider->release();
+        return false;
+    }
 #ifdef NMX_XEGFX
     { int v = 0; if (PE_parse_boot_argn("xegfxagdc_bgra", &v, sizeof v)) nvk5_bgra = v != 0; }
     { int v = 0; if (PE_parse_boot_argn("xegfxagdc_scaled", &v, sizeof v)) gAgdcScaled = v != 0; }
@@ -475,6 +442,7 @@ bool NVDAGDCLoader::start(IOService *provider)
 }
 void NVDAGDCLoader::stop(IOService *provider)
 {
+    if (!fOwnsProvider) { IOService::stop(provider); return; }
     nvdaAgdcRemoveSysctl();
     if (gAgdcCall) {
         thread_call_cancel(gAgdcCall); int spins = 0;
@@ -483,5 +451,10 @@ void NVDAGDCLoader::stop(IOService *provider)
         else { thread_call_free(gAgdcCall); gAgdcCall = nullptr; }
     }
     if (gAgdc && !gAgdcBusy) { gAgdcWant = 0; nvdaAgdcWorkBody(); }
+    IOLockLock(gAgdcLock);
+    gAgdcProvider = nullptr;
+    fOwnsProvider = false;
+    IOLockUnlock(gAgdcLock);
+    provider->release();
     IOService::stop(provider);
 }

@@ -38,3 +38,15 @@ int main(void) {
 }
 C
 clang -O1 -Wall -fsanitize=address,undefined -I"$R/kexts/XeGfxAGDC" "$T/t.c" -o "$T/t" && "$T/t"
+
+# Exercise the real Intel loader, registry scan and vendor dispatch. Supply
+# only the OS interfaces on the host. The wire structs and driver stay intact.
+sed -E '/^#include (<|"(nvrm_off|AppleGraphicsDeviceControl_re))/d' \
+    "$R/kexts/XeGfxAGDC/nvrm-agdc.cpp" > "$T/agdc.inc"
+for san in address,undefined thread; do
+    clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror -Wno-unused-function \
+        -Wno-unused-parameter -Wno-unused-variable -DNMX_XEGFX -I"$T" \
+        -I"$R/kexts/XeGfxAGDC" -fsanitize="$san" -fno-sanitize-recover=all \
+        "$R/tools/tests/host/agdc/replies.cpp" -o "$T/agdc"
+    "$T/agdc"
+done
