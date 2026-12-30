@@ -3,7 +3,7 @@
 # (a sleep, a night, a day, the energy), and that a wrong answer from a program is not taken for a right one. Runs none of the real tests.
 cd "$(dirname "$0")/../.." || exit 1
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; mkdir "$T/pacote"; echo v1-2-gabcdef1 > "$T/pacote/VERSAO"
-XB=$T exec python3 -I - "$PWD/g15/provas.py" "$T" <<'P'
+XB=$T python3 -IB - "$PWD/g15/provas.py" "$T" <<'P'
 import importlib.util, io, os, sys, time
 sp = importlib.util.spec_from_file_location('provas', sys.argv[1]); P = importlib.util.module_from_spec(sp); sp.loader.exec_module(P); T = sys.argv[2]
 P.RAIZ = T; P.INST = T + '/VERSAO-instalada'; erros = 0; real = P.roda

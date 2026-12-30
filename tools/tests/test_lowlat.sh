@@ -4,7 +4,7 @@
 #   LIB=<libnmxvt.dylib> uses a library that is already built.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-T=$(mktemp -d "${TMPDIR:-/tmp}/lowlat.XXXXXX"); FW="-framework Foundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo"
+T=$(mktemp -d "${TMPDIR:-/tmp}/lowlat.XXXXXX"); trap 'rm -rf "$T"' EXIT; FW="-framework Foundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo"
 S=tools/tests/host/lowlat_test.m; CF="-fobjc-arc -O2 -Wall -Wno-unused-parameter"
 if [ -z "${LIB:-}" ]; then XEVIDEO_OUT=$T bash video/build.sh >/dev/null 2>&1; LIB=$T/libnmxvt.dylib; fi
 clang $CF -o "$T/host" $S $FW &

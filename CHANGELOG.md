@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Added a [test runner](tools/tests/README.md) with required jobs, deadlines,
+  checksums and explicit omissions. Documented the hardware and test contracts
+  in [AGENTS.md](AGENTS.md).
 - Recovered the ACI-R1 visual policy for the Acer 46A3 with CMN15F5 / N156HGA-EA3.
   Opt in with `-xegfx-adlp-visual`. The driver checks the EDID, firmware depth and active RGB stream
   before changing only dithering and rounding fields. It keeps 8/10-bit panels on their original policy.

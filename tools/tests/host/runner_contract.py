@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
+"""Exercise the public runner CLI and the process supervisor with deliberate failures."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+TOOLS = Path(__file__).resolve().parents[2]
+RUNNER = TOOLS / 'test.py'
+
+
+class Contracts(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.out = self.root / 'new output'
+
+    def cli(self, *args, code=0):
+        proc = subprocess.run([sys.executable, '-IB', RUNNER, *args], text=True,
+                              cwd=self.root, capture_output=True, timeout=60)
+        self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+        return proc.stdout
+
+    def test_inventory(self):
+        result = json.loads(self.cli('--list', '--only', 'gpu_*', '--output', self.out))
+        self.assertFalse(self.out.exists())
+        jobs = result['jobs']
+        self.assertEqual(len(jobs), len({job['name'] for job in jobs}))
+        expect = {p.stem[5:] for p in (TOOLS / 'tests').glob('test_*.sh')}
+        self.assertEqual(expect, {j['name'] for j in jobs if j['kind'] == 'shell'})
+        self.assertIn('gc6_guard', result['excluded'])
+        for job in jobs:
+            self.assertEqual(job['selected'], job['name'].startswith('gpu_'))
+            if job['selected']:
+                self.assertIn('gpu', job['missing'])
+        by_name = {j['name']: j for j in jobs}
+        self.assertIn('provider', by_name['gpu_vfe']['missing'])
+        self.assertIn('translator', by_name['gpu_archive']['missing'])
+        self.assertIn('runner_contract', by_name)
+        self.assertIn('xg_pm_gates', by_name)
+
+    def test_required_adds_selection_and_fails_on_missing_inputs(self):
+        self.cli('--only', 'shader_modes', '--require', 'gpu_archive', '--output', self.out, code=1)
+        result = json.loads((self.out / 'results.json').read_text())
+        self.assertEqual(result['summary']['required_skips'], ['gpu_archive'])
+        self.assertEqual(result['jobs']['gpu_archive']['status'], 'skipped')
+        self.assertEqual(result['jobs']['shader_modes']['status'], 'passed')
+        self.assertFalse(result['summary']['fully_executed'])
+
+    def test_optional_is_visible(self):
+        self.cli('--only', 'gpu_archive', '--output', self.out)
+        summary = json.loads((self.out / 'results.json').read_text())['summary']
+        self.assertEqual(summary['passed'], 0)
+        self.assertIn('gpu_archive', summary['skipped'])
+        self.assertFalse(summary['fully_executed'])
+
+    def test_no_stale_output_or_silent_empty_glob(self):
+        for args in (['--only', 'never-existed'], ['--require', 'bad-*'], ['--jobs', '0'],
+                     ['--timeout', '0'], ['--timeout', 'nan'], ['--provider', 'absent']):
+            self.cli('--list', *args, code=2)
+        self.out.mkdir()
+        (self.out / 'results.json').write_text('preserve me')
+        self.cli('--output', self.out, '--only', 'shader_modes', code=2)
+        self.assertEqual((self.out / 'results.json').read_text(), 'preserve me')
+
+    def test_manifest_includes_log_and_summary(self):
+        self.cli('--only', 'shader_modes', '--output', self.out)
+        self.cli('--verify', self.out)
+        log = self.out / 'shader_modes/test.log'
+        saved = log.read_bytes()
+        log.write_bytes(saved + b'changed')
+        self.cli('--verify', self.out, code=1)
+        log.write_bytes(saved)
+        (self.out / 'results.json').unlink()
+        self.cli('--verify', self.out, code=1)
+
+    def test_nested_success_needs_evidence(self):
+        sys.path.insert(0, str(TOOLS))
+        import test as runner
+        for name, kind, message, status in [
+            ('rust_missing', 'rust', 'done', 'failed'),
+            ('rust_bad', 'rust', 'test result: ok. 1 passed; 1 failed; 0 ignored;', 'failed'),
+            ('shim_t_missing', 'shim', 'ok   t_another', 'failed'),
+            ('llvm_alone', 'shell', 'skipped: library absent', 'skipped'),
+            ('lowlat', 'shell', 'SKIP: no encoder', 'skipped'),
+            ('lowlat', 'shell', 'first step only', 'failed'),
+            ('lowlat', 'shell', 'all ok', 'passed'),
+        ]:
+            out = self.root / message.replace('/', '-')
+            out.mkdir()
+            command = [sys.executable, '-IB', '-c', f'print({message!r})']
+            job = runner.Job(name, kind, [('mock', command)])
+            self.assertEqual(runner.run_job(job, out, 10)['status'], status, message)
+
+    def test_failure_and_timeout_kill_the_child_tree(self):
+        sys.path.insert(0, str(TOOLS))
+        import test as runner
+        marker = self.root / 'leaked'
+        write = f'from pathlib import Path; Path({str(marker)!r}).touch()'
+        py = [sys.executable, '-IB', '-c']
+        for reason, cmd, timeout in (
+            ('compile', py + ['raise SystemExit(9)'], 5),
+            ('missing', [self.root / 'absent'], 5),
+            ('timeout', py + [
+                'import subprocess, time; subprocess.Popen(' +
+                repr(py + ['import time; time.sleep(1.0); ' + write]) + '); time.sleep(15)'], .45),
+        ):
+            job = runner.Job(reason, 'cpu', [(reason, cmd), ('stale', py + [write])])
+            r = runner.run_job(job, self.root, timeout)
+            self.assertEqual(r['failed_stage'], reason)
+            self.assertEqual(len(r['stages']), 1)
+            self.assertEqual(r['stages'][0]['timed_out'], reason == 'timeout')
+        time.sleep(1.1)
+        self.assertFalse(marker.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

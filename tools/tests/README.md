@@ -1,0 +1,71 @@
+# XeGfx regression runner
+
+From the repository root on an Intel Mac with Python 3.9+ and the Apple command
+line tools, start with a short selection. Pick a new path for every run.
+
+```sh
+python3 -IB tools/test.py --list
+out="$(mktemp -d)/checks"
+python3 -IB tools/test.py --only panel_depth --require shader_modes \
+    --require runner_contract --output "$out"
+python3 -IB tools/test.py --verify "$out"
+```
+
+`--list` prints JSON without starting tests. `--only` selects shell globs and
+`--require` adds mandatory jobs. Quote patterns. With no `--only` the entire
+inventory is selected. A typo that matches nothing is an error. Jobs run with
+a deadline covering all stages (default 900 seconds). `--jobs` bounds parallel
+host jobs, default 3. Cargo and GPU jobs run individually after host work.
+
+### Inputs and side effects
+
+| Mode | What runs |
+| --- | --- |
+| Default | Host checks, simulation with planted faults, sanitizer tests, shim source extraction and fixture digests. Missing optional inputs appear as skips. |
+| `--fixtures` | Installer, mux and G15 script tests using temporary fixtures. Does not run the live installer. `gc6_guard` remains excluded under the active-display rule in `g15/provas.py`. |
+| `--xnu-ref DIR` | Source tree with `osfmk/kern/kern_types.h` for shim constants. |
+| `--cargo` | Locked offline translator and wrapper tests. Prepare the Cargo cache and put the Khronos `spirv-val` on PATH. Ignored cases have their own count. |
+| `--deps DIR` or `--vk-include DIR` | Vulkan headers from `DIR/Vulkan-Headers/include` or an explicit include directory for video host tests and the GPU probe. |
+| `--kext-sdk DIR`, `--ogkm DIR`, `--plugin-sdk DIR`, `--deps DIR`, `--web-deps DIR` | Build IntelFB, AGDC, Accel, the plugin and WebKit when their inputs are present. Supply a kernel SDK, open GPU kernel module sources, a Metal 4 SDK, plugin dependencies and WebKit dependency root, respectively. Each build writes to its own directory. The core kext and active kernel collection are outside this runner. |
+| `--llvm FILE` | Test an original unmodified LLVM library with its sibling zstd. The tool works on copies. |
+| `--gpu` | Explicitly opt into local XeGfx GPU tests as the logged-in user. The plugin clients require stage 7 and use `--provider FILE` (standalone driver executable) and `--translator FILE` (signed dylib). Both are staged privately. The installed Mesa, runtime helpers and kexts are still in use. |
+| `--gpu --video-bin DIR` | Local VideoToolbox dylib and signed clients built by `video/build.sh`. The media matrix also needs ffmpeg with x265, libvpx and libaom. `--long-hdr` adds the long 4K test with a repeated sequence. |
+
+Run the affected checks as required jobs. For example, after a plugin change
+use the executable from the candidate build explicitly. No build result is
+selected as the GPU provider automatically.
+
+```sh
+python3 -IB tools/test.py --gpu --provider "$driver" --translator "$translator" \
+    --only translator_abi --require gpu_archive --require gpu_vfe
+python3 -IB tools/test.py --cargo --only 'rust_*' --require 'rust_*'
+```
+
+### Reading results
+
+The runner prints a summary and output location. Inspect `results.json`, the
+per-job `test.log` and any nested records before claiming coverage. The summary
+distinguishes failures, skips, unselected jobs, ignored cases and changes to
+the revision or supplied binaries. A failed stage, a required skip or input
+drift returns 1. Bad CLI input returns 2. A successful partial run can have
+`fully_executed=false`. The excluded job prevents full inventory qualification.
+
+`--verify` checks the current file set and SHA-256 digests against the local
+manifest, including logs and the summary. It omits symbolic links to avoid
+traversing runtime helpers. This checks integrity against that manifest only.
+It cannot attest to execution or protect against replacing both files and
+manifest. Keep the directory private. Logs and build files can contain paths
+and machine data.
+
+### Adding a contract
+
+Use `tools/xe_test_jobs.py` to register the input requirements, build and
+execution stages. Classify new `tools/tests/test_*.sh` scripts explicitly.
+`shim/tests/t_*.c` and `.cpp` files use the extraction harness automatically.
+Check omissions, a negative control and the full path to an observable result.
+For a visual fix, compare the independent reference against all pixels and
+verify the loaded images. Document what the test cannot prove.
+
+The interface follows [WhateverXe-Enhanced's runner](https://github.com/rodrigosalesf/WhateverXe-Enhanced/blob/d0065a4eeb30aa97c4c4746b271c9255458bb317/tools/test.py)
+and [contract maintenance rules](https://github.com/rodrigosalesf/WhateverXe-Enhanced/blob/d0065a4eeb30aa97c4c4746b271c9255458bb317/tests/README.md).
+The registry, process supervisor and job checks here are specific to XeGfx.

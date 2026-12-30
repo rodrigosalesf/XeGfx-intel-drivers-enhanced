@@ -2,7 +2,7 @@
 # The arithmetic of g15/medir/medir.py on invented measurements where the right answer is known: it must not find a difference that is not there,
 # must find a small real one, must drop what background programs spoiled, and must say so when the Mac was too busy. No measuring here, ~10 s.
 cd "$(dirname "$0")/../.." || exit 1
-exec python3 -I - "$PWD/g15/medir/medir.py" <<'P'
+exec python3 -IB - "$PWD/g15/medir/medir.py" <<'P'
 import importlib.util, io, math, random, sys, tempfile, os
 sp = importlib.util.spec_from_file_location('medir', sys.argv[1]); M = importlib.util.module_from_spec(sp); sp.loader.exec_module(M)
 erros = 0
