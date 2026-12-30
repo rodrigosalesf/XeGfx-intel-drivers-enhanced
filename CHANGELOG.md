@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Replaced polling of outstanding submissions and runtime references
+  during suspend with separate last-release notifications. A failed drain
+  restores access and refuses the transition within its existing deadline.
 - Committed residency sets now pin distinct buffers, textures and heap
   members for each Metal 3 and 4 submission. Application changes cannot
   release an earlier submission's snapshot. ANV receives complete lists or

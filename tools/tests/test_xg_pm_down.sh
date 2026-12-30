@@ -69,7 +69,8 @@ static void intel_uc_suspend(struct uc *u) { }
 static int intel_gt_reset_all_engines(struct intel_gt *g) { return 0; }
 static void intel_irq_suspend(struct drm_i915_private *i) { downs_hw++; }
 static void intel_uncore_suspend(void *u) { }
-static int xg_ggtt_save(struct ggtt *g) { return 0; }
+static int save_err;
+static int xg_ggtt_save(struct ggtt *g) { return save_err; }
 static void pci_dev_put(struct pci_dev *p) { }
 static struct drm_i915_private *xg_pm_i915(struct pci_dev **p) { *p = &P; return &I; }
 static void intel_gt_set_wedged(struct intel_gt *g) { wedged = 1; }
@@ -89,16 +90,42 @@ static void xg_gates_open(void) { xg_pm_owner = NULL; if (atomic_read(&xg_rpm_us
 void xg_revive_kick(void);
 #define printf(...) (quiet ? 0 : fprintf(stdout, __VA_ARGS__))
 static int quiet = 1;
+static int drop_exec, drop_rpm, drain_sleeps;
+#define time_after_eq(a,b) ((long)((a) - (b)) >= 0)
+#define wait_event_timeout(q, cond, ticks) ({ \
+    long budget = (ticks); \
+    if (!(cond)) { \
+        drain_sleeps++; \
+        if (drop_exec && atomic_read(&xg_exec_in)) { tick(4000); atomic_set(&xg_exec_in,0); } \
+        else if (drop_rpm && atomic_read(&xg_rpm_users)) { tick(4000); atomic_set(&xg_rpm_users,0); } \
+        else tick((unsigned)budget * 1000); \
+    } \
+    (cond) ? 1L : 0L; })
 #include "down.inc"
 #if HAVE
 #include "revive.inc"
 #endif
 #undef printf
 static int bad; static void ve(const char *n, bool ok) { printf("%s %s\n", ok ? "ok" : "FAIL", n); bad |= !ok; }
-static void fresh(void) { now_us = 0; work_ms = leaked = wedged = reset_works = resets = 0; xg_pm_is_down = false; xg_gates_open(); ready = 1; }
+static void fresh(void) { now_us = 0; wakes = 0; drain_sleeps = drop_exec = drop_rpm = save_err = 0;
+    atomic_set(&xg_rpm_users,0); atomic_set(&xg_exec_in,0); work_ms = leaked = wedged = reset_works = resets = 0; xg_pm_is_down = false; xg_gates_open(); ready = 1; }
 int main(int c, char **v) {
     fresh(); work_ms = 300; ve("ordinary work ends, then the GPU goes down", xg_i915_pm_suspend(0) == 0 && xg_pm_is_down && !held);
     if (c > 1) { fresh(); leaked = 1; const int e = xg_i915_pm_suspend(0); ve("a reference that never goes: refused in under 20 s, and the gates open again", e == -ETIME && now_us < 20000000 && !xg_pm_is_down && !xg_exec_closed && ready && !held); return bad; }
+    fresh(); atomic_set(&xg_exec_in,1);
+    ve("stalled submission times out in one bounded wait", xg_i915_pm_suspend(0) == -EBUSY &&
+       now_us == 5000000 && wakes == 1 && drain_sleeps == 1 && !xg_exec_closed && ready && !held);
+    fresh(); atomic_set(&xg_rpm_users,1);
+    ve("runtime reference times out and rolls back the parked bind context", xg_i915_pm_suspend(0) == -EBUSY &&
+       now_us == 1000000 && wakes == 1 && drain_sleeps == 1 && !xg_exec_closed && ready && !held &&
+       atomic_read(&xg_rpm_users) == 1 && xg_pm_owner == NULL);
+    fresh(); atomic_set(&xg_exec_in,1); atomic_set(&xg_rpm_users,1); drop_exec = drop_rpm = 1;
+    ve("last leave wakes both drains", xg_i915_pm_suspend(0) == 0 && now_us == 8000 &&
+       drain_sleeps == 2 && xg_pm_is_down && xg_exec_closed && !held);
+    fresh(); save_err = -ENOMEM; int hw = downs_hw;
+    ve("failed GGTT snapshot reopens both gates before firmware or IRQ suspension",
+       xg_i915_pm_suspend(0) == -ENOMEM && !xg_pm_is_down && !xg_exec_closed && ready && !held &&
+       xg_pm_owner == NULL && !atomic_read(&xg_rpm_users) && downs_hw == hw);
     fresh(); work_ms = 60000; ve("work that does not end: refused", xg_i915_pm_suspend(0) == -ETIME && !xg_pm_is_down && !xg_exec_closed);
     fresh(); wedged = 1; ve("a GPU that was given up goes down, for the way up to start it", xg_i915_pm_suspend(0) == 0 && xg_pm_is_down);
 #if HAVE

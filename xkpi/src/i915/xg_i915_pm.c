@@ -42,6 +42,8 @@
 #define XG_IDLE_WAIT	(5 * HZ)
 
 static DECLARE_WAIT_QUEUE_HEAD(xg_pm_wq);
+static DECLARE_WAIT_QUEUE_HEAD(xg_exec_drain);
+static DECLARE_WAIT_QUEUE_HEAD(xg_rpm_drain);
 static DEFINE_MUTEX(xg_pm_lock);	/* one way down or up at a time */
 static atomic_t xg_rpm_users = ATOMIC_INIT(0);
 static atomic_t xg_exec_in = ATOMIC_INIT(0);
@@ -96,7 +98,15 @@ xg_rpm_get_held(void)
 void
 xg_rpm_put(void)
 {
-	atomic_dec(&xg_rpm_users);
+	if (atomic_dec_and_test(&xg_rpm_users) && unlikely(READ_ONCE(xg_exec_closed)))
+		wake_up_all(&xg_rpm_drain);
+}
+
+void
+xg_exec_leave(void)
+{
+	if (atomic_dec_and_test(&xg_exec_in) && unlikely(READ_ONCE(xg_exec_closed)))
+		wake_up_all(&xg_exec_drain);
 }
 
 int
@@ -109,17 +119,11 @@ xg_exec_enter(void)
 		smp_mb__after_atomic();
 		if (likely(!READ_ONCE(xg_exec_closed)))
 			return (0);
-		atomic_dec(&xg_exec_in);
+		xg_exec_leave();	/* the rejected entrant can be the last one */
 		err = wait_event_killable(xg_pm_wq, !READ_ONCE(xg_exec_closed));
 		if (err)
 			return (err);
 	}
-}
-
-void
-xg_exec_leave(void)
-{
-	atomic_dec(&xg_exec_in);
 }
 
 static void
@@ -242,17 +246,16 @@ xg_pm_i915(struct pci_dev **pdevp)
 static int
 xg_pm_quiet(struct drm_i915_private *i915)
 {
-	unsigned long end = jiffies + XG_IDLE_WAIT;
 	struct intel_gt *gt;
 	unsigned int id;
 
 	WRITE_ONCE(xg_exec_closed, 1);
 	smp_mb();
-	while (atomic_read(&xg_exec_in) != 0) {
-		if (time_after(jiffies, end))
-			return (-EBUSY);
-		usleep_range(500, 1000);
-	}
+	/* Sleep on the last release, separately from callers waiting for
+	 * resume. wait_event_timeout rechecks after registering the waiter. */
+	if (atomic_read(&xg_exec_in) &&
+	    wait_event_timeout(xg_exec_drain, !atomic_read(&xg_exec_in), XG_IDLE_WAIT) <= 0)
+		return (-EBUSY);
 	/* i915_gem_suspend() gives up on the GPU after half a second and cancels everybody's work: wait longer here, and
 	 * leave the GPU running, as it was before this file existed, if something still will not finish */
 	for_each_gt(gt, i915, id)
@@ -298,7 +301,8 @@ xg_i915_pm_suspend(int reset)
 	struct drm_i915_private *i915;
 	struct pci_dev *pdev;
 	struct intel_gt *gt;
-	unsigned int id, i;
+	unsigned int id;
+	unsigned long end;
 	ktime_t t0 = ktime_get();
 	int err;
 
@@ -328,12 +332,20 @@ xg_i915_pm_suspend(int reset)
 
 	/* the last references go with the park of the engines, from a worker */
 	err = -EBUSY;
-	for (i = 0; i < 500; i++) {
+	end = jiffies + HZ;
+	for (;;) {
+		unsigned long now;
+
+		/* The predicate can run more than once. Claim the gate only
+		 * here, and keep the original deadline if another user wins. */
 		if (atomic_cmpxchg(&xg_rpm_users, 0, XG_RPM_DOWN) == 0) {
 			err = 0;
 			break;
 		}
-		usleep_range(1000, 2000);
+		now = jiffies;
+		if (time_after_eq(now, end) ||
+		    wait_event_timeout(xg_rpm_drain, !atomic_read(&xg_rpm_users), end - now) <= 0)
+			break;
 	}
 	if (err) {
 		printf("xegfx: sleep: %d runtime references left\n", atomic_read(&xg_rpm_users));
