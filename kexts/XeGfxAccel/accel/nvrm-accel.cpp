@@ -594,7 +594,10 @@ public:
         // publishes the explicit legacy index 4.
         OSObject *property = newService->copyProperty("IOFBDependentIndex");
         OSNumber *num = OSDynamicCast(OSNumber, property);
-        const bool primary = !property || (num && (num->unsigned64BitValue() == 0 ||
+        const char *name = newService->getName();
+        const bool implicitPanel = !property && (newService->metaCast("XeGfxIntelFramebuffer") ||
+            newService->metaCast("NMIntelFB") || (name && !strcmp(name, ".Display_boot")));
+        const bool primary = implicitPanel || (num && (num->unsigned64BitValue() == 0 ||
             (num->unsigned64BitValue() == 4 && newService->metaCast("NMIntelFB"))));
         if (property) property->release();
         if (!primary || !me->fPCI || me->fPCI->isInactive() || newService->isInactive() ||

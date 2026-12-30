@@ -156,7 +156,7 @@ struct IOService : IORegistryEntry {
     bool isInactive() const { return inactive.load(); }
     bool metaCast(const char *name) const override { return pci && !strcmp(name, "IOPCIDevice"); }
     unsigned long long getRegistryEntryID() const { return rid; }
-    const char *getName() const { return pci ? "GFX0" : "display"; }
+    virtual const char *getName() const { return pci ? "GFX0" : "display"; }
     IOService *getProvider() const { return dynamic_cast<IOService *>(parent); }
     static OSDictionary *serviceMatching(const char *) { assert(!held); return new OSDictionary; }
     static OSIterator *getMatchingServices(OSDictionary *) { return noIterator ? nullptr : new OSIterator; }

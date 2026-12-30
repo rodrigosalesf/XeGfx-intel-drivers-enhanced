@@ -19,6 +19,14 @@ struct Panel : IOService {
     using IOService::IOService;
     bool metaCast(const char *name) const override { return !strcmp(name,"NMIntelFB"); }
 };
+struct Internal : IOService {
+    using IOService::IOService;
+    bool metaCast(const char *name) const override { return !strcmp(name,"XeGfxIntelFramebuffer"); }
+};
+struct Boot : IOService {
+    using IOService::IOService;
+    const char *getName() const override { return ".Display_boot"; }
+};
 struct NVAccel {
     IOService *fPCI=nullptr;
     DM *fDM=nullptr;
@@ -37,7 +45,9 @@ static void expect(bool ok,const char *name) {
     if (!ok) { ++failed; std::printf("FAIL %s\n",name); }
 }
 int main() {
-    IOService gpu, foreign, panel(1,&gpu), external(2,&gpu), wrong(3,&foreign);
+    IOService gpu, foreign, external(2,&gpu), anonymous(5,&gpu);
+    Internal panel(1,&gpu), wrong(3,&foreign);
+    Boot boot(6,&gpu);
     auto idx="IOFBDependentIndex";
     external.set(idx,new OSNumber(1));
     {
@@ -61,6 +71,10 @@ int main() {
         NVAccel acc; acc.fPCI=pci; acc.publish(s); return !acc.fFB && !acc.fFBs[4];
     };
     expect(refuses(wrong,&gpu),"foreign GPU");
+    expect(refuses(anonymous,&gpu),"missing index alone cannot claim the primary slot");
+    expect(!refuses(boot,&gpu),"Apple boot framebuffer can omit the primary index");
+    boot.set(idx,new OSNumber(1));
+    expect(refuses(boot,&gpu),"an explicit secondary index overrides the boot name");
     expect(refuses(panel,nullptr),"unbound loader");
     for (uint64_t i : {2ull,4ull,0x100000000ull}) {
         external.set(idx,new OSNumber(i));
