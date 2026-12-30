@@ -28,6 +28,7 @@ HDMI_CASES = {
     'extensions': 'HDMI review:',
     'hotplug': 'HDMI hotplug:',
     'audio': 'HDMI audio:',
+    'route': 'HDMI route:',
 }
 HOST = {
     'panel_depth': 'tools/tests/host/panel_depth.cpp',
