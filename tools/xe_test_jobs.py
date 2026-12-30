@@ -9,7 +9,7 @@ EXCLUDED = {'gc6_guard': 'excluded by g15/provas.py on active display systems'}
 SHELL = """
 app_args aviso_boots enc_inside gc6_guard instalar instalar_mux k5_scaled llvm_alone
 lower_passes lowlat medir_conta provas reader_late reflect_once report_gc6 xe_flippause
-xe_live_default xe_residency xe_use_list xegfx_mux xg_aging xg_apptile xg_chunk xg_d3 xg_dmar xg_ebtime xg_env
+xe_live_default xe_residency xe_surface xe_use_list xegfx_mux xg_aging xg_apptile xg_chunk xg_d3 xg_dmar xg_ebtime xg_env
 xg_ggtt xg_gtclock xg_kept xg_kpages xg_loose xg_pm_down xg_pm_gates xg_pool_desk xg_pressure xg_stretch
 xg_subgroup xg_vmtrace xgthreads xifb_auxbl xifb_hidpi13 xifb_lost xifb_mux xifb_sim
 xifb_ten xifb_tiles

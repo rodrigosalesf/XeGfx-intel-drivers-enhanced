@@ -127,7 +127,7 @@ BOOL nvmtl_ws_kernel_waits(void) {
     return atomic_load(&nvmtl_ws_marks_on) == 1;
 }
 static const void *const nvmtl_ws_marks_key = &nvmtl_ws_marks_key;
-static void nvmtl_ws_mark(uint32_t sid, BOOL pending) { (void)nvmtl_vk_surface_gpu_mark(sid, pending); }
+static BOOL nvmtl_ws_mark(uint32_t sid, BOOL pending) { return nvmtl_vk_surface_gpu_mark(sid, pending) == 0; }
 // Marking WindowServer's surfaces newest in VRAM at commit is only safe when NVAccel's page-off waits for a pending
 // surface (NVAccelSurfaceWait). Without that wait a CPU lock or a copied present pages the surface off while the GPU
 // is still drawing it: blank window panes, a torn band, a Dock without its icons. Such an accelerator (a package that
@@ -160,6 +160,7 @@ static BOOL nvmtl_ws_surface_wait(void) {
 // The lock is its own, never the command-buffer class lock, and nothing that can wait for the accelerator runs under it:
 // a page-off waiting for a mark holds the accelerator lock, and the release it waits for must always get through.
 static NSCountedSet *nvmtl_ws_pending_holds;
+static NSMutableSet<NSNumber *> *nvmtl_ws_kernel_marks; // protected by nvmtl_ws_lock
 static NSMutableDictionary<NSNumber *, NSMutableArray<NVMTLDeferredPublication *> *> *nvmtl_ws_deferred;
 static NSObject *nvmtl_ws_lock(void) {
     static NSObject *lock; static dispatch_once_t once;
@@ -187,7 +188,10 @@ static void nvmtl_ws_release(NVMTLSurfaceHolds *holds, uint32_t sid, NSMutableAr
         [holds->ids removeObject:n];
         [nvmtl_ws_pending_holds removeObject:n];
         if ([nvmtl_ws_pending_holds countForObject:n]) return;
-        nvmtl_ws_mark(sid, NO);
+        if ([nvmtl_ws_kernel_marks containsObject:n]) {
+            if (!nvmtl_ws_mark(sid, NO)) nvlog("WindowServer surface %u: release refused", sid);
+            [nvmtl_ws_kernel_marks removeObject:n];
+        }
         NSArray *waiting = nvmtl_ws_deferred[n];
         if (waiting) { [settled addObjectsFromArray:waiting]; [nvmtl_ws_deferred removeObjectForKey:n]; }
     }
@@ -230,7 +234,10 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
             [ids addObject:@(IOSurfaceGetID(t->_surf))];
         }
     }
-    if (!ids) return;
+    if (!ids) {
+        __atomic_store_n(&cb->_wsHandoff, 1u, __ATOMIC_RELEASE);
+        return;
+    }
     NVMTLSurfaceHolds *holds = [NVMTLSurfaceHolds new];
     holds->ids = ids; holds->early = nvmtl_ws_surface_wait();
     if (holds->early) {
@@ -252,11 +259,30 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
         }
         holds->dirtied = dirtied;
     }
+    BOOL admitted = YES;
     @synchronized (nvmtl_ws_lock()) {
         if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
-        for (NSNumber *n in ids) { [nvmtl_ws_pending_holds addObject:n]; nvmtl_ws_mark(n.unsignedIntValue, YES); }
+        if (!nvmtl_ws_kernel_marks) nvmtl_ws_kernel_marks = [NSMutableSet new];
+        for (NSNumber *n in ids) {
+            [nvmtl_ws_pending_holds addObject:n];
+            if (n.unsignedIntValue && nvmtl_ws_mark(n.unsignedIntValue, YES))
+                [nvmtl_ws_kernel_marks addObject:n];
+            else
+                admitted = NO;
+        }
     }
     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __atomic_store_n(&cb->_wsHandoff, admitted ? 1u : 2u, __ATOMIC_RELEASE);
+}
+// Wait for actual execution, without waiting for application callbacks.
+// An event from a later commit can still be outstanding at the deadline.
+static BOOL nvmtl_ws_execution_ready(NVMTLCommandBuffer *cb, NSTimeInterval timeout) {
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:timeout];
+    [cb->_completionCondition lock];
+    while (!cb->_completionReady && [cb->_completionCondition waitUntilDate:until]) {}
+    BOOL ready = cb->_completionReady;
+    [cb->_completionCondition unlock];
+    return ready;
 }
 // The GPU has finished part index of cb. Without the early ordering, returns every texture of the part for nvmtlSurfaceOut
 // and keeps the marks until the end of the command buffer (nvmtl_ws_mark_ready), as before. With it, returns nothing:

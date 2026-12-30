@@ -66,6 +66,32 @@ allocations under ASan/UBSan and TSan. `xe_use_list` tests both allocation
 failures at each of four growth points, including the room reserved for
 coverage and the 192 optional binding checks.
 
+### WindowServer surface ordering
+
+`--only xe_surface --require xe_surface` tests producer admission, repeated
+timeouts, client teardown and overlapping publications. It extracts the kernel
+wait loop and plugin paths with simulated locks, clock, connection, surfaces
+and completion. A separate transport test injects truncated replies and checks
+that selector 8 never falls back to selector 1 after a refused mark.
+
+The opt-in boot argument `xegfxsurfsync=1` enables selector 8 on the Intel
+accelerator. Both ends must support it. The default accelerator retains the
+older interface. On a strict accelerator, the legacy probe refuses the handoff
+so older plugins keep their own wait. An accepted mark belongs to one user
+client until its last producer publishes. Changing the global switch stops
+new admissions without discarding owned marks. A timeout skips that frame.
+On disconnect the kernel clears that client's entries and cancels sleepers.
+The counters `debug.xeaccel_surface_gpu_{strict,refused,canceled,timeouts}`
+distinguish the mode, refusals, disconnects and missed deadlines.
+
+If a command cannot delegate all its writes, the plugin checks actual
+execution on the local condition variable. The synchronous presentation
+entry point returns failure if its one-second deadline expires. A regular
+asynchronous commit retains its bounded readback wait. These paths use
+existing GPU completion notifications. No native fence descriptor crosses
+the process boundary. Offscreen pixel tests cannot qualify a live system
+compositor or a mixed driver installation.
+
 ### Power and memory pressure
 
 Run `--only xg_ggtt --require xg_ggtt --require 'xg_pm_*' --require xg_pressure --require xg_loose` to exercise

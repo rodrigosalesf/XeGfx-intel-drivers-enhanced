@@ -233,7 +233,9 @@ OSDefineMetaClassAndStructors(IOAccelNVRMCarrier, IOService)
 #ifdef NMX_XEGFX
 // WindowServer's sandbox lets it open /dev/dri read-only but never ioctl(2) a device node; it may open IOAccel*
 // user clients. libdrm sends its ioctls here with the minor of its read-only fd, XeGfx checks the caller opened it.
-static unsigned nvXeSurfMark(unsigned int id, bool pending);
+static unsigned nvXeSurfMark(unsigned int id, bool pending, bool *owner);
+static void nvXeSurfClose(bool *owner);
+static bool nvXeSurfStrict();
 static unsigned nvXePanelWait(unsigned int id);
 static unsigned nvXeTileCtl(unsigned id, unsigned op);
 extern "C" void *_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(void *root, unsigned int id, task_t task);
@@ -396,14 +398,16 @@ class IOAccelXeGfxDRMClient : public IOUserClient {
         IOLockUnlock(gXeMapLock);
         return r;
     }
+    bool fSurfClosed = false; // guarded by the mark lock, also identifies this connection
 public:
     void free() APPLE_KEXT_OVERRIDE {
+        nvXeSurfClose(&fSurfClosed);
         nodeCloseAll();
         if (fOpenLock) { IOLockFree(fOpenLock); fOpenLock = nullptr; }
         if (fMaps) { OSAddAtomic64(-(SInt64)fMaps->getCount(), &gCntXeAliasLive); fMaps->release(); fMaps = nullptr; }
         IOUserClient::free();
     }
-    IOReturn clientClose() APPLE_KEXT_OVERRIDE { nodeCloseAll(); terminate(); return kIOReturnSuccess; }
+    IOReturn clientClose() APPLE_KEXT_OVERRIDE { nvXeSurfClose(&fSurfClosed); nodeCloseAll(); terminate(); return kIOReturnSuccess; }
     int fWs = -1;   // <wtl> the caller is WindowServer (1), another process (0), not asked yet (-1) </wtl>
     // <wtl> every call counted per kind (xeaccel_drm_calls), the work itself in externalMethodCounted
     IOReturn externalMethod(uint32_t sel, IOExternalMethodArguments *a, IOExternalMethodDispatch *d,
@@ -424,9 +428,15 @@ public:
         static IOService *res;
         // selector 1: WindowServer's surface pending/ready mark (surface id, pending). NVIDIA sends it on NVK's surface
         // escape, which ANV does not have; without it WindowServer waits for the GPU after every composite
-        if (sel == 1) {
-            if (a->scalarInputCount != 2 || a->scalarOutputCount != 1) return kIOReturnBadArgument;
-            a->scalarOutput[0] = nvXeSurfMark((unsigned int)a->scalarInput[0], a->scalarInput[1] != 0);
+        // Selector 8 adds connection ownership and a refusal contract.
+        // With strict marks active, an older plugin probes 1, gets a refusal
+        // and waits for its own composites. Never mix protocols on one table.
+        if (sel == 1 || sel == 8) {
+            if (a->scalarInputCount != 2 || a->scalarOutputCount != 1 ||
+                a->scalarInput[0] > 0xffffffffu || a->scalarInput[1] > 1) return kIOReturnBadArgument;
+            if (sel == 8 && !nvXeSurfStrict()) return kIOReturnUnsupported;
+            a->scalarOutput[0] = nvXeSurfMark((unsigned int)a->scalarInput[0],
+                a->scalarInput[1] != 0, sel == 8 ? &fSurfClosed : nullptr);
             return kIOReturnSuccess;
         }
         // selector 4: WindowServer, about to draw into a panel surface again: returns once that surface is out of the
@@ -2720,7 +2730,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 #ifdef NMX_XEGFX
             if (head == 4) { if (!nvXeSwapWaitGpu(s)) return kIOReturnSuccess; } else
 #endif
-            nvSurfWaitReady(s->getSurfaceID());
+            if (!nvSurfWaitReady(s->getSurfaceID())) return kIOReturnSuccess;
             if (!nvAccelSurfCopyReady(s, head)) return kIOReturnSuccess;
         }
         const unsigned fmt = s->getPixelFormat();
@@ -2932,9 +2942,12 @@ static int    gIopAsync = 1;
  * 0 while this is on; the plugin keeps WindowServer's own wait when it answers anything else.
  */
 static int gSurfGpuOn = 1;
+static int gSurfStrict;  // boot-time only, opt in with xegfxsurfsync=1
+static unsigned gSurfAbandoned;
+static SInt64 gCntSurfRefused, gCntSurfCanceled;
 static SInt64 gCntSurfMarks, gCntSurfWaits, gCntSurfTimeouts;
 static int gSurfWaitMaxUs;
-struct NVSurfPending { unsigned int id; unsigned int seq; };
+struct NVSurfPending { unsigned int id; unsigned int seq; bool *owner; };
 static NVSurfPending gSurfPend[32];
 static unsigned int gSurfPendSeq;
 static IOLock *gSurfPendLock;
@@ -2943,37 +2956,66 @@ static IOLock *nvSurfLock()
     if (!gSurfPendLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gSurfPendLock)) IOLockFree(l); }
     return gSurfPendLock;
 }
-static void nvSurfMark(unsigned int id, bool pending)
+static bool nvSurfMark(unsigned int id, bool pending, bool *owner = nullptr)
 {
     IOLock *l = nvSurfLock();
-    if (!l || !id) return;
+    if (!l) return false;
     IOLockLock(l);
-    unsigned slot = 32, oldest = 0;
-    for (unsigned i = 0; i < 32; i++) {
+    bool ok = (!owner || !*owner) && (!pending || gSurfGpuOn);
+    if (!id) {
+        IOLockUnlock(l);
+        return ok && gSurfGpuOn; // capability probe
+    }
+    const unsigned count = sizeof(gSurfPend) / sizeof(gSurfPend[0]);
+    unsigned slot = count, oldest = 0;
+    for (unsigned i = 0; i < count; ++i) {
         if (gSurfPend[i].id == id) { slot = i; break; }
-        if (slot == 32 && !gSurfPend[i].id) slot = i;
+        if (slot == count && !gSurfPend[i].id) slot = i;
         if (gSurfPend[i].seq < gSurfPend[oldest].seq) oldest = i;
     }
-    if (pending) {
-        if (slot == 32) slot = oldest;   // 32 surfaces in flight at once is not a compositor; the oldest mark goes
-        gSurfPend[slot].id = id; gSurfPend[slot].seq = ++gSurfPendSeq;
-    } else if (slot < 32 && gSurfPend[slot].id == id) {
-        gSurfPend[slot].id = 0;
+    if (ok && slot < count && gSurfPend[slot].id && gSurfPend[slot].owner != owner) ok = false;
+    if (ok && pending) {
+        if (slot == count && !owner) slot = oldest; // legacy protocol only
+        if (slot == count) ok = false;
+        else gSurfPend[slot] = {id, ++gSurfPendSeq, owner};
+    } else if (ok && slot < count && gSurfPend[slot].id == id) {
+        gSurfPend[slot] = {};
         IOLockWakeup(l, gSurfPend, false);
     }
     IOLockUnlock(l);
-    OSAddAtomic64(1, &gCntSurfMarks);
+    OSAddAtomic64(1, ok ? &gCntSurfMarks : &gCntSurfRefused);
+    return ok;
 }
 #ifdef NMX_XEGFX
-// 0 = taken. Only WindowServer's own marks, so no other process can hold a swap (same rule as nvSurfGpuEscape)
-static unsigned nvXeSurfMark(unsigned int id, bool pending)
+static bool nvXeSurfStrict() { return gSurfStrict != 0; }
+// The address is only used as a key in live slots. Close serializes with
+// admission, rejects future marks and cancels sleepers before the key dies.
+static void nvXeSurfClose(bool *owner)
 {
-    if (!gSurfGpuOn) return 1;
+    if (!nvXeSurfStrict()) return;
+    IOLock *l = nvSurfLock();
+    if (!l) return;
+    IOLockLock(l);
+    *owner = true;
+    bool abandoned = false;
+    for (auto &slot : gSurfPend) {
+        if (slot.owner != owner) continue;
+        slot = {};
+        abandoned = true;
+    }
+    if (abandoned) {
+        ++gSurfAbandoned;
+        IOLockWakeup(l, gSurfPend, false);
+    }
+    IOLockUnlock(l);
+}
+static unsigned nvXeSurfMark(unsigned int id, bool pending, bool *owner)
+{
+    if (nvXeSurfStrict() != (owner != nullptr)) return 1;
     char nm[32] = { 0 };
     proc_selfname(nm, sizeof nm);
     if (strcmp(nm, "WindowServer")) return 1;
-    if (id) nvSurfMark(id, pending);
-    return 0;
+    return nvSurfMark(id, pending, owner) ? 0u : 1u;
 }
 #endif
 #ifdef NMX_XEGFX
@@ -3048,16 +3090,25 @@ NVACCEL_CNT(xeaccel_boost_steady, gCntXeBoostSteady, "late composites of a load 
 static bool nvSurfWaitReady(unsigned int id, unsigned waitMs)
 {
     IOLock *l = gSurfPendLock;
-    if (!l || !id || !gSurfGpuOn) return true;   // switched off: marks left from before never hold a swap
+    if (!l || !id || (!gSurfGpuOn && !gSurfStrict)) return true;
     uint64_t start = mach_absolute_time(), deadline = 0;
     clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
-    bool waited = false, ready = true;
+    bool waited = false, ready = true, canceled = false;
     IOLockLock(l);
+    const unsigned epoch = gSurfAbandoned;
     for (;;) {
+        // A disconnected producer did not prove completion. Conservatively
+        // skip the frame if the table was canceled while the lock was out.
+        if (epoch != gSurfAbandoned) { ready = false; canceled = true; break; }
         unsigned i = 0;
-        while (i < 32 && gSurfPend[i].id != id) i++;
-        if (i == 32) break;
-        if (mach_absolute_time() >= deadline) { gSurfPend[i].id = 0; ready = false; break; }
+        const unsigned count = sizeof(gSurfPend) / sizeof(gSurfPend[0]);
+        while (i < count && gSurfPend[i].id != id) ++i;
+        if (i == count) break;
+        if (mach_absolute_time() >= deadline) {
+            if (!gSurfPend[i].owner) gSurfPend[i] = {}; // legacy recovery
+            ready = false;
+            break;
+        }
         waited = true;
         IOLockSleepDeadline(l, gSurfPend, deadline, THREAD_UNINT);
     }
@@ -3065,15 +3116,18 @@ static bool nvSurfWaitReady(unsigned int id, unsigned waitMs)
     if (waited) {
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
         if ((int)(ns / 1000) > gSurfWaitMaxUs) gSurfWaitMaxUs = (int)(ns / 1000);
-        OSAddAtomic64(1, ready ? &gCntSurfWaits : &gCntSurfTimeouts);
+        OSAddAtomic64(1, canceled ? &gCntSurfCanceled : ready ? &gCntSurfWaits : &gCntSurfTimeouts);
 #ifdef NMX_XEGFX
-        nvXeBoostNote(ns / 1000);
+        if (ready) nvXeBoostNote(ns / 1000);
 #endif
     }
     return ready;
 }
 SYSCTL_INT(_debug, OID_AUTO, xeaccel_surface_gpu, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfGpuOn, 0, "1 = WindowServer swaps wait for GPU completion here (same value as xeaccel_surface_gpu_on)");
 SYSCTL_INT(_debug, OID_AUTO, xeaccel_surface_gpu_on, CTLFLAG_RW | CTLFLAG_LOCKED, &gSurfGpuOn, 0, "0 = WindowServer waits for its own composites again (the plugin re-asks every second)");
+SYSCTL_INT(_debug, OID_AUTO, xeaccel_surface_gpu_strict, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfStrict, 0, "connection-owned pending marks");
+NVACCEL_CNT(xeaccel_surface_gpu_refused, gCntSurfRefused, "pending or ready mark refused");
+NVACCEL_CNT(xeaccel_surface_gpu_canceled, gCntSurfCanceled, "wait canceled by client teardown");
 NVACCEL_CNT(xeaccel_surface_gpu_marks,    gCntSurfMarks,    "pending/ready marks from WindowServer");
 NVACCEL_CNT(xeaccel_surface_gpu_waits,    gCntSurfWaits,    "swaps that waited here for their composite to finish");
 NVACCEL_CNT(xeaccel_surface_gpu_timeouts, gCntSurfTimeouts, "swaps whose composite did not finish within the wait (100 ms; Intel panel worker 1 s)");
@@ -3145,6 +3199,10 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_xeaccel_surface_gpu_marks); sysctl_register_oid(&sysctl__debug_xeaccel_surface_gpu_waits);
 #ifdef NMX_XEGFX
     sysctl_register_oid(&sysctl__debug_xeaccel_boost); sysctl_register_oid(&sysctl__debug_xeaccel_boost_us); sysctl_register_oid(&sysctl__debug_xeaccel_boost_hold_ms);
+    { int b = 0; if (PE_parse_boot_argn("xegfxsurfsync", &b, sizeof b) && b == 1) gSurfStrict = 1; }
+    sysctl_register_oid(&sysctl__debug_xeaccel_surface_gpu_strict);
+    sysctl_register_oid(&sysctl__debug_xeaccel_surface_gpu_refused);
+    sysctl_register_oid(&sysctl__debug_xeaccel_surface_gpu_canceled);
     { int b = 0; if (PE_parse_boot_argn("xegfxboost", &b, sizeof b)) { gXeBoostOn = b > 0; if (b > 1) gXeBoostMaxMs = b; } }
     sysctl_register_oid(&sysctl__debug_xeaccel_boost_max_ms); sysctl_register_oid(&sysctl__debug_xeaccel_boost_steady);
     sysctl_register_oid(&sysctl__debug_xeaccel_boost_mhz); sysctl_register_oid(&sysctl__debug_xeaccel_boost_now); sysctl_register_oid(&sysctl__debug_xeaccel_boosts); sysctl_register_oid(&sysctl__debug_xeaccel_boost_late);
@@ -3364,11 +3422,11 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
 // WindowServer sandbox denies sysctl writes. Only WindowServer's own marks are taken, so no other process can hold a swap.
 static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p)
 {
-    if (!gSurfGpuOn) return NVRM_SS_OFF;
+    if (!gSurfGpuOn || gSurfStrict) return NVRM_SS_OFF;
     char nm[32] = { 0 };
     proc_selfname(nm, sizeof nm);
     if (strcmp(nm, "WindowServer")) return NVRM_SS_OFF;
-    if (p->surfaceID) nvSurfMark(p->surfaceID, (p->plane & 1u) != 0);
+    if (p->surfaceID && !nvSurfMark(p->surfaceID, (p->plane & 1u) != 0)) return NVRM_SS_OFF;
     return 0;
 }
 static IOReturn nvAccelSurfVram(struct NVRMSurfShareEsc *p, task_t task, unsigned cmd)
@@ -3491,7 +3549,11 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
     }
     // a CPU lock that arrives while WindowServer's GPU is still writing this surface waits for that write first, as a
     // normal IOSurfaceLock does on Apple's drivers (the commit marked it pending; see nvmtl_ws_mark_pending)
-    nvSurfWaitReady(_ZNK9IOSurface12getSurfaceIDEv(surf));
+    if (!nvSurfWaitReady(_ZNK9IOSurface12getSurfaceIDEv(surf))) {
+        gNVSVPageoffFail++;
+        if (out) *out = false;
+        return;
+    }
     IOMemoryDescriptor *md = (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf);
     if (!md || md->prepare(kIODirectionNone) != kIOReturnSuccess) {
         gNVSVPageoffFail++;
@@ -3662,11 +3724,11 @@ static void nvAccelIopAsyncRun(void *p0, void *)
     const unsigned head = (unsigned)(e - gIopAs);
     IOSurface *s = e->s; e->s = nullptr;
   again:
-    nvSurfWaitReady(s->getSurfaceID());   // WindowServer did not wait for this composite; the flip does, off its thread
-    const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
+    const bool ready = nvSurfWaitReady(s->getSurfaceID());
+    const OSSymbol *sym = ready ? OSSymbol::withCStringNoCopy("nvFlipToSurfacePure") : nullptr;
     IOReturn rr = sym ? e->fb->callPlatformFunction(sym, false, &e->f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
     if (sym) sym->release();
-    const int outcome = nvAccelFlipOutcome(rr);
+    const int outcome = ready ? nvAccelFlipOutcome(rr) : kNvFlipKept;
     if (outcome == kNvFlipShown) {
         gIopAsyncRefuseRun = 0;
         if (gIopFlipPrev[head]) ((OSObject *)gIopFlipPrev[head])->release();
@@ -3788,7 +3850,7 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
     struct NVRMFlipRequest f; nvSVZero(&f, sizeof f);
     f.version = NVRM_FLIP_ABI_VERSION; f.kapiMemory = kmem; f.allocationCookie = vm->fAllocationCookie; f.width = (unsigned)W; f.height = (unsigned)H; f.pitch = (unsigned)P;
     if (gIopAsync && pipe) return nvAccelIopAsyncStart(pipe, fb, head, s, &f);
-    nvSurfWaitReady(s->getSurfaceID());
+    if (!nvSurfWaitReady(s->getSurfaceID())) { OSAddAtomic64(1, &gCntIopLate); return true; }
     const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
     IOReturn rr = sym ? fb->callPlatformFunction(sym, false, &f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
     if (sym) sym->release();

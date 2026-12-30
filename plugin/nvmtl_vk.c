@@ -3169,6 +3169,19 @@ void nvmtl_vk_surface_unalias(void *alias)
     uint64_t a = (uint64_t)(uintptr_t)alias;
     IOConnectCallScalarMethod(g_xe_mark_conn, 3, &a, 1, NULL, NULL);
 }
+// Selector 8 is a separate protocol. A process uses one version for
+// its entire connection. In particular, an individual refused mark must
+// never be retried through a legacy selector that evicts another producer.
+static pthread_once_t g_xe_mark_protocol_once = PTHREAD_ONCE_INIT;
+static uint32_t g_xe_mark_selector = 1;
+static void nvmtl_xe_mark_protocol(void)
+{
+    uint64_t in[2] = {0, 0}, out = 1;
+    uint32_t n = 1;
+    if (g_xe_mark_conn &&
+        IOConnectCallScalarMethod(g_xe_mark_conn, 8, in, 2, &out, &n) == KERN_SUCCESS && n == 1)
+        g_xe_mark_selector = 8;
+}
 // WindowServer completion mark (NVAccel nvSurfGpuEscape), on NVK's surface escape: 0 = the kernel took it
 uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending)
 {
@@ -3176,7 +3189,9 @@ uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending)
         pthread_once(&g_xe_mark_once, nvmtl_xe_mark_open);
         uint64_t in[2] = { surfaceID, pending ? 1u : 0u }, out = 1;
         uint32_t n = 1;
-        if (!g_xe_mark_conn || IOConnectCallScalarMethod(g_xe_mark_conn, 1, in, 2, &out, &n) != KERN_SUCCESS) return 0x80000002u;
+        pthread_once(&g_xe_mark_protocol_once, nvmtl_xe_mark_protocol);
+        if (!g_xe_mark_conn || IOConnectCallScalarMethod(g_xe_mark_conn, g_xe_mark_selector, in, 2, &out, &n) != KERN_SUCCESS ||
+            n != 1 || out > UINT32_MAX) return 0x80000002u;
         return (uint32_t)out;
     }
     if (!pnvk_surface_dirty || !g_dev) return 0x80000002u;

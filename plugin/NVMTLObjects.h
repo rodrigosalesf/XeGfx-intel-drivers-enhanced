@@ -150,6 +150,7 @@ static int nvmtl_tile_born(IOSurfaceRef surf, uint32_t w, uint32_t h, uint32_t b
   NSError *_cbError;
   NSMutableDictionary *_userDictionary;
   @public nvk_cmdbuf _c; NVMTLCommandQueue *_queue; BOOL _committed, _commitMarking, _partsRetiring; BOOL _capacityHeld; MTLCommandBufferStatus _cbstatus;
+  @public unsigned _wsHandoff; // 0 local wait, 1 admitted by accelerator, 2 refused at least one surface
   NVMTLTexture *_present;
   NSMutableArray *_presentations;
   NSMutableArray *_handlers;

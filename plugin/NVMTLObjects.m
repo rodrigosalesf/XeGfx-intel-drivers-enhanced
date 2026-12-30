@@ -8384,8 +8384,13 @@ static void nvmtl_late_present(void) {
     static int ws = -1;
     if (ws < 0) ws = (getprogname() && !strcmp(getprogname(), "WindowServer")) ? 1 : 0;
     [self commit];
-    // nvmtl_ws_kernel_waits: the swap waits for this composite in NVAccel instead (nvmtl_ws_mark_pending at commit)
-    if (ws && !nvmtl_ws_kernel_waits()) [self waitUntilCompleted]; else [self waitUntilScheduled];
+    // Use this commit's actual admissions. The capability probe may have
+    // succeeded while a subsequent surface was refused or disabled.
+    const unsigned handoff = __atomic_load_n(&_wsHandoff, __ATOMIC_ACQUIRE);
+    if (ws && handoff == 2) {
+        if (!nvmtl_ws_execution_ready(self, 1.0)) return NO;
+    } else if (ws && !handoff) [self waitUntilCompleted];
+    else [self waitUntilScheduled];
     return self.status != MTLCommandBufferStatusError;
 }
 // <wtl> /Library/GPUBundles/nvmtl-xe/xe-live, re-read while a process runs. Without it, or with no number in it, everything that makes the
@@ -8556,14 +8561,8 @@ static void nvmtl_ca_periodic_count(uint64_t ns) {
     if (nvmtl_xe_app_wait()) atomic_fetch_add(&gCommits, 1);   // <wtl/>
     nvmtl_rw_wait(self); const BOOL left = nvmtl_rw_leave(self);   // <wtl> WindowServer may wait for this app's window instead (xg_readerwait.h) </wtl>
     [self nvmtlSubmitWithEvents];
-    if (readBack) {
-        // bounded like the kernel's own wait: a command buffer that waits for an event of a later commit must not hold
-        // WindowServer
-        NSDate *until = [NSDate dateWithTimeIntervalSinceNow:.1];
-        [_completionCondition lock];
-        while (!_completionReady && [_completionCondition waitUntilDate:until]) {}
-        [_completionCondition unlock];
-    }
+    if (readBack || __atomic_load_n(&_wsHandoff, __ATOMIC_ACQUIRE) == 2)
+        (void)nvmtl_ws_execution_ready(self, .1);
     if (nvmtl_xe_app_wait() && !left && (surf || (_xeKinds & 4)))
           { if (!bare) [self nvmtlWaitExecuted];   // <wtl>
             else if (nvmtl_bare_nowait()) nvmtl_bare_count(0);
