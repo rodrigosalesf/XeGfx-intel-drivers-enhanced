@@ -106,6 +106,9 @@ def jobs(a, out):
     require = ('gpu', 'provider', 'translator')
     yield Job('gpu_archive', 'gpu', [('roundtrip', python + ['tools/tests/gpu/archive.py',
               '--provider', a.provider, '--translator', a.translator, '--output', out / 'gpu_archive/run'])], require)
+    yield Job('gpu_events', 'gpu', [('queues', python + ['tools/tests/gpu/metal.py',
+              '--suite', 'events', '--provider', a.provider, '--translator', a.translator,
+              '--output', out / 'gpu_events/run'])], require)
     vfe = python + ['aci/tests/vfe/run.py']
     folder = out / 'gpu_vfe/run'
     yield Job('gpu_vfe', 'gpu', [('readback', vfe + [a.provider, folder, '--translator', a.translator, '--glass']),

@@ -143,7 +143,11 @@ static int nvmtl_tile_born(IOSurfaceRef surf, uint32_t w, uint32_t h, uint32_t b
   // set is what keeps them alive; without this nobody did, and an app that handed its only reference
   // to the queue had every resource in the set freed under work the queue had not finished.
   @public nvk_queue _q; id _dev; id _completionQueue; dispatch_queue_t _callbackOrderQueue; NSMutableArray *_reservations; dispatch_semaphore_t _capacity; NSUInteger _capacityCount; NSMutableArray *_resSets;
-} @end
+  BOOL _recordingOnly;
+}
++ (id<MTLCommandBuffer>)nvmtlRecordingForDevice:(id<MTLDevice>)device;
+- (BOOL)nvmtlBindRecording:(id<MTLCommandBuffer>)buffer;
+@end
 @interface NVMTLCommandBuffer : NSObject <MTLCommandBuffer> {
   NSError *_cbError;
   NSMutableDictionary *_userDictionary;

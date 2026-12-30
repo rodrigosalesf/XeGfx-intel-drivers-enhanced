@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Fixed a Metal 4 queue deadlock when a consumer waited before a producer
+  on another queue. Recordings now reserve capacity only on their chosen
+  queue at submission. Added offscreen signal, ordering and data checks.
 - Added a [test runner](tools/tests/README.md) with required jobs, deadlines,
   checksums and explicit omissions. Documented the hardware and test contracts
   in [AGENTS.md](AGENTS.md).

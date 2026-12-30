@@ -8741,12 +8741,16 @@ static int nvmtl_free_quiet(void) {
     for (NSUInteger i = 0; i < n; i++) [self removeResidencySet:r[i]];
 }
 - (void)dealloc { nvmtl_vk_queue_destroy(&_q); }
-- (id<MTLCommandBuffer>)commandBuffer {
+- (dispatch_semaphore_t)nvmtlAcquireCapacity {
     dispatch_semaphore_t cap = nil;
     if (nvmtl_async_commit_on()) {
         @synchronized ([NVMTLCommandQueue class]) { if (!_capacity) _capacity = dispatch_semaphore_create(_capacityCount ? _capacityCount : 64); cap = _capacity; }
         dispatch_semaphore_wait(cap, DISPATCH_TIME_FOREVER);
     }
+    return cap;
+}
+- (id<MTLCommandBuffer>)commandBuffer {
+    dispatch_semaphore_t cap = _recordingOnly ? nil : [self nvmtlAcquireCapacity];
     NVMTLCommandBuffer *cb = [NVMTLCommandBuffer new];
     if (!cb) { if (cap) dispatch_semaphore_signal(cap); return nil; }
     cb->_queue = self; cb->_capacityHeld = cap != nil;
@@ -8765,6 +8769,28 @@ static int nvmtl_free_quiet(void) {
         return nil;
     }
     return cb;
+}
+// Metal 4 does not select a queue until commit. nvmtl_vk_cmd_begin owns a
+// pool per recording. This temporary owner supplies the device to encoders
+// without reserving any queue slot or consuming another queue's capacity.
++ (id<MTLCommandBuffer>)nvmtlRecordingForDevice:(id<MTLDevice>)device {
+    NVMTLCommandQueue *owner = [NVMTLCommandQueue new];
+    if (!owner) return nil;
+    owner->_dev = device;
+    owner->_recordingOnly = YES;
+    return [owner commandBuffer];
+}
+- (BOOL)nvmtlBindRecording:(id<MTLCommandBuffer>)buffer {
+    if (_recordingOnly || ![buffer isKindOfClass:[NVMTLCommandBuffer class]]) return NO;
+    NVMTLCommandBuffer *cb = (NVMTLCommandBuffer *)buffer;
+    if (!cb->_queue || !cb->_queue->_recordingOnly || cb->_queue->_dev != _dev ||
+        cb->_reservation || cb->_committed || cb->_capacityHeld) return NO;
+    // The recording is still private. Never hold a scheduler lock while
+    // waiting for a slot. Completion returns this slot on the selected queue.
+    dispatch_semaphore_t cap = [self nvmtlAcquireCapacity];
+    cb->_queue = self;
+    cb->_capacityHeld = cap != nil;
+    return YES;
 }
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences { return [self commandBuffer]; }
 - (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)d { return [self commandBuffer]; }

@@ -37,9 +37,19 @@ selected as the GPU provider automatically.
 
 ```sh
 python3 -IB tools/test.py --gpu --provider "$driver" --translator "$translator" \
-    --only translator_abi --require gpu_archive --require gpu_vfe
+    --only translator_abi --require gpu_archive --require gpu_vfe --require gpu_events
 python3 -IB tools/test.py --cargo --only 'rust_*' --require 'rust_*'
 ```
+
+The `gpu_events` client checks a Metal 3 GPU → CPU → GPU exchange and a Metal 4
+consumer submitted before its producer on another queue. It repeats with
+submit-ahead and event folding disabled. It compares data, checks the event
+listener and issues a CPU rescue signal only after a failed bounded wait.
+It also holds 72 unsubmitted recordings across a queue change. This exercises
+in-process Metal scheduling on a single Vulkan queue. Neither cross-process
+handles nor direct kernel syncobj export is covered. See Apple's
+[shared events](https://developer.apple.com/documentation/metal/synchronizing-events-between-a-gpu-and-the-cpu)
+and [Metal 4 command model](https://developer.apple.com/documentation/metal/understanding-the-metal-4-core-api).
 
 ### Reading results
 

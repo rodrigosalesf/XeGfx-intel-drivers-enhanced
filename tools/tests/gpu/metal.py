@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
+"""Run an offscreen Metal contract using two explicitly selected, signed images."""
+import argparse
+from hashlib import sha256
+from pathlib import Path
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from archive import command, prepare
+from xe_images import check_translator, stage_translator
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('--provider', type=Path, required=True)
+    cli.add_argument('--translator', type=Path, required=True)
+    cli.add_argument('--output', type=Path, required=True)
+    cli.add_argument('--suite', choices=['events'], required=True)
+    args = cli.parse_args()
+    out = args.output.resolve()
+    out.mkdir(mode=0o700)
+    provider, digest = prepare(args.provider, out)
+    identity = stage_translator(args.translator, provider, out)
+    app = out / 'client'
+    command('/usr/bin/xcrun', 'clang', '-arch', 'x86_64', '-std=gnu11', '-O1',
+            '-Wall', '-Wextra', '-Werror', '-mmacosx-version-min=26.0',
+            '-fobjc-arc', '-fblocks', '-framework', 'Foundation', '-framework', 'Metal',
+            '-framework', 'IOKit', HERE / (args.suite + '.m'), '-o', app)
+
+    def run(name, **options):
+        home = out / name
+        home.mkdir(mode=0o700)
+        for directory in ('tmp', 'air', 'mesa'):
+            (home / directory).mkdir(mode=0o700)
+        log = home / 'driver.log'
+        env = dict(PATH='/usr/bin:/usr/sbin:/bin:/sbin', HOME=str(home), LC_ALL='C',
+                   TMPDIR=str(home / 'tmp') + '/', NVMTL_PROCESS_ENV='1',
+                   NVMTL_AIRCACHE=str(home / 'air'), NVMTL_LOG_PATH=str(log),
+                   NVMTL_NO_FAILED_AIR='1', MESA_SHADER_CACHE_DIR=str(home / 'mesa'),
+                   CLANG_MODULE_CACHE_PATH=str(home / 'clang'), **options)
+        print('RUN', name, flush=True)
+        process = subprocess.run([app, provider], cwd=home, env=env, timeout=60)
+        check_translator(identity, out, log)
+        if sha256(provider.read_bytes()).hexdigest() != digest:
+            raise ValueError('provider changed during the test')
+        if process.returncode:
+            raise SystemExit(f'{args.suite}/{name} failed with status {process.returncode}')
+
+    run('default')
+    if args.suite == 'events':
+        run('unfolded', NVMTL_G79_OFF='ev,sub', NVMTL_EVFOLD='0')
+
+
+if __name__ == '__main__':
+    main()

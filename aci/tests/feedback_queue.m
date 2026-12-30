@@ -42,6 +42,10 @@
 @implementation NVMTL4CommandBuffer
 @dynamic device, label;
 - (void)endCommandBuffer { _ended = YES; }
+// The real late binding and reservation order run in tools/tests/gpu/events.m.
+- (id<MTLCommandBuffer>)nvmtlBindToQueue:(id<MTLCommandQueue>)queue {
+    return _ended && !_committed ? _u : nil;
+}
 @end
 
 #include "commit.inc"

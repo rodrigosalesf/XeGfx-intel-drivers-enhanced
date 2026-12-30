@@ -3,7 +3,7 @@
 // Metal 4 changes how work is recorded (command allocators, command buffers committed to a queue, argument tables that
 // carry GPU addresses and resource IDs, a separate compiler object), not what the GPU does. Every Metal 4 object here is
 // therefore a thin adapter over the Metal 3 object that already runs the work:
-//   - a Metal 4 command buffer owns one Metal 3 command buffer (made from a private queue, so MetalFX/DLSS encodes recorded
+//   - a Metal 4 command buffer owns one Metal 3 command buffer (recorded before queue selection, so MetalFX/DLSS encodes recorded
 //     into a Metal 4 command buffer land in the same Vulkan command buffer as everything else);
 //   - a Metal 4 compute encoder opens a Metal 3 compute, blit or acceleration encoder as the call needs and ends it when the
 //     kind changes (Metal 4 has one encoder for all three);
@@ -11,7 +11,8 @@
 //     calls that take GPU addresses resolve the address to its buffer first;
 //   - an argument table is a plain record of addresses/resource IDs, pushed onto the Metal 3 encoder when it changes;
 //   - the compiler converts the Metal 4 descriptors to Metal 3 ones and uses the device's existing pipeline path.
-// Commits go to one private serial Metal 3 queue, so every Metal 4 queue is ordered by commit order.
+// Each Metal 4 queue has its own Metal 3 reservation list. A wait on one
+// queue must leave a later signal from another queue eligible to run.
 // NVMTL_METAL4=0 turns the whole layer off (supportsFamily:Metal4 answers NO and no Metal 4 object is made).
 
 #import <Metal/MTL4CommandQueue.h>
@@ -265,14 +266,6 @@ static void nvmtl_m4_push_table(NVMTL4ArgumentTable *t, id enc, NVMTL4Stage st)
 }
 
 // ---- command buffer -----------------------------------------------------------------------------------------------------
-// One private serial queue per device carries every Metal 4 command buffer.
-static id<MTLCommandQueue> nvmtl_m4_hidden_queue(id<MTLDevice> dev)
-{
-    static id<MTLCommandQueue> q; static dispatch_once_t once;
-    dispatch_once(&once, ^{ q = [dev newCommandQueue]; if (q) q.label = @"Metal 4 commit queue"; });
-    return q;
-}
-
 @class NVMTL4CommandBuffer;
 API_AVAILABLE(macos(26.0))
 @interface NVMTL4CommandBuffer : NSObject <MTL4CommandBuffer> {
@@ -491,8 +484,12 @@ API_AVAILABLE(macos(26.0))
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)l { _label = [l copy]; _u.label = l; }
 - (id<MTLCommandBuffer>)nvmtlUnderlying {
-    if (!_u) { _u = [nvmtl_m4_hidden_queue(_dev) commandBuffer]; if (_label) _u.label = _label; }
+    if (!_u) { _u = [NVMTLCommandQueue nvmtlRecordingForDevice:_dev]; if (_label) _u.label = _label; }
     return _u;
+}
+- (id<MTLCommandBuffer>)nvmtlBindToQueue:(id<MTLCommandQueue>)queue {
+    if (![queue isKindOfClass:[NVMTLCommandQueue class]] || !_ended || _committed) return nil;
+    return [(NVMTLCommandQueue *)queue nvmtlBindRecording:_u] ? _u : nil;
 }
 // Contract with the MetalFX side: the Metal 3 recording object between begin and end, nil outside that window.
 - (NVMTLCommandBuffer *)nvmtl_recordingCommandBuffer { return (_begun && !_ended && [_u isKindOfClass:[NVMTLCommandBuffer class]]) ? (NVMTLCommandBuffer *)_u : nil; }
@@ -557,7 +554,7 @@ API_AVAILABLE(macos(26.0))
 
 // ---- queue --------------------------------------------------------------------------------------------------------------
 API_AVAILABLE(macos(26.0))
-@interface NVMTL4Queue : NSObject <MTL4CommandQueue> { @public id<MTLDevice> _dev; NSString *_label; dispatch_queue_t _fb; NSMutableArray *_sets; } @end
+@interface NVMTL4Queue : NSObject <MTL4CommandQueue> { @public id<MTLDevice> _dev; NSString *_label; dispatch_queue_t _fb; NSMutableArray *_sets; id<MTLCommandQueue> _submit; } @end
 @implementation NVMTL4Queue
 - (id<MTLDevice>)device { return _dev; }
 - (NSString *)label { return _label; }
@@ -579,9 +576,9 @@ API_AVAILABLE(macos(26.0))
             nvlog("Metal 4: commit: a command buffer that was not ended (endCommandBuffer) - ended for the app");
             [c endCommandBuffer];
         }
-        id<MTLCommandBuffer> u=valid?c->_u:nil;
+        id<MTLCommandBuffer> u=valid?[c nvmtlBindToQueue:_submit]:nil;
         if (!u) {
-            nvlog("Metal 4: commit: empty or foreign command buffer - skipped");
+            nvlog("Metal 4: commit: empty, foreign or already submitted command buffer - skipped");
             if (batch) [batch xeStart:0 end:0 error:[NSError errorWithDomain:MTL4CommandQueueErrorDomain code:MTL4CommandQueueErrorInternal userInfo:nil]];
             continue;
         }
@@ -608,15 +605,15 @@ API_AVAILABLE(macos(26.0))
 }
 // Queue-level waits and signals ride a command buffer of their own on the private queue, so they order against commits.
 - (void)signalEvent:(id<MTLEvent>)e value:(uint64_t)v {
-    id<MTLCommandBuffer> c = [nvmtl_m4_hidden_queue(_dev) commandBuffer]; [c encodeSignalEvent:e value:v]; [c commit];
+    id<MTLCommandBuffer> c = [_submit commandBuffer]; [c encodeSignalEvent:e value:v]; [c commit];
 }
 - (void)waitForEvent:(id<MTLEvent>)e value:(uint64_t)v {
-    id<MTLCommandBuffer> c = [nvmtl_m4_hidden_queue(_dev) commandBuffer]; [c encodeWaitForEvent:e value:v]; [c commit];
+    id<MTLCommandBuffer> c = [_submit commandBuffer]; [c encodeWaitForEvent:e value:v]; [c commit];
 }
 // The app presents the drawable itself after signalDrawable:. The drawable's contents are flushed by a command buffer that
 // presents nothing, so the later -present finds the frame complete.
 - (void)signalDrawable:(id<MTLDrawable>)d {
-    id<MTLCommandBuffer> c = [nvmtl_m4_hidden_queue(_dev) commandBuffer];
+    id<MTLCommandBuffer> c = [_submit commandBuffer];
     if ([c isKindOfClass:[NVMTLCommandBuffer class]]) [(NVMTLCommandBuffer *)c nvmtlRecordDrawable:d presentation:^{}];
     [c commit];
 }
@@ -811,8 +808,10 @@ static void nvmtl_m4_convert_attachments(MTL4RenderPipelineColorAttachmentDescri
 @implementation NVMTLDevice (NVMTLMetal4)
 - (id)newMTL4CommandQueue {
     if (@available(macOS 26.0, *)) {
-        if (!nvmtl_m4_enabled() || !nvmtl_m4_hidden_queue(self)) return nil;
-        NVMTL4Queue *q = [NVMTL4Queue new]; q->_dev = self; nvlog("Metal 4: newMTL4CommandQueue -> %p", (__bridge void *)q); return q;
+        if (!nvmtl_m4_enabled()) return nil;
+        NVMTL4Queue *q = [NVMTL4Queue new];
+        if (!q || !(q->_submit = [self newCommandQueue])) return nil;
+        q->_dev = self; nvlog("Metal 4: newMTL4CommandQueue -> %p", (__bridge void *)q); return q;
     }
     return nil;
 }
