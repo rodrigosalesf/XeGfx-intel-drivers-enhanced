@@ -189,6 +189,17 @@ static void modes() {
         if (const IOReturn e = fb->setDisplayMode(id, 0)) { fault(str("the mode is refused: %x", e)); continue; }
         wsaa(kIOWSAA_Accelerated); picture(pi.activeWidth, pi.activeHeight, hz); use(); picture(pi.activeWidth, pi.activeHeight, hz);
         if (opt["check13"]) {
+            // Compare the two AGDC properties with the advertised source and
+            // fixture timing, including the final return to the native mode.
+            OSData *size = OSDynamicCast(OSData, fb->getProperty("XeFBSource"));
+            uint32_t wh[2] = { M->w, M->h };
+            if (size && size->getLength() == sizeof wh) memcpy(wh, size->getBytesNoCopy(), sizeof wh);
+            if (wh[0] != in.nominalWidth || wh[1] != in.nominalHeight) fault("wrong AGDC source size");
+            OSData *timing = OSDynamicCast(OSData, fb->getProperty("NVRMTiming"));
+            uint32_t t[NVK5_TIMING_WORDS] = {};
+            if (timing && timing->getLength() == sizeof t) memcpy(t, timing->getBytesNoCopy(), sizeof t);
+            if (nvk5_timing_bad(t, sizeof t) || t[NVK5_T_HVIS] != M->w || t[NVK5_T_VVIS] != M->h ||
+                t[NVK5_T_PCLK] != M->pclk) fault("scaled mode changed the AGDC panel timing");
             if (clock != G(0x46000) || pll != G(0x46070)) fault("fixed clock changed");
             if (in.nominalWidth == 2880 || in.nominalWidth == 2560) {
                 // 38 us with 2250 clocks per line needs 6 or 5 full lines.
