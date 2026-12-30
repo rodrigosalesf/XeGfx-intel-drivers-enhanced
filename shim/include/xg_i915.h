@@ -71,6 +71,7 @@ int xg_i915_stress(struct xg_i915_stress *st, int seconds);
 /* the GPU down before a system sleep and up after it, as Linux does it (xkpi/src/i915/xg_i915_pm.c). suspend: 0, or a
  * negative errno with the GPU left running (still busy after 5 s); reset 1 also resets the whole GPU, for a test while
  * awake. resume does nothing when the GPU is not down. Thread context, both sleep */
+int xg_i915_reclaim(unsigned long pages, unsigned long *scanned, unsigned long *freed);
 int xg_i915_pm_suspend(int reset);
 int xg_i915_pm_resume(void);
 int xg_i915_pm_down(void);

@@ -578,7 +578,7 @@ xg_vm_run_wire_user(vm_paddr_t pa, bool *dying, int *other)
 static bool xg_vm_pool_put(struct xg_vm_run *r);
 #include "xg_vmtrace.h"
 
-static void
+static u_long
 xg_vm_run_destroy_now(struct xg_vm_run *r)
 {
 	struct xg_vm_pmap *kept = NULL;
@@ -598,16 +598,18 @@ xg_vm_run_destroy_now(struct xg_vm_run *r)
 	if (r->kind == XG_RUN_USER) {
 		xg_vm_hold_put(r->hold);
 		free(r, M_XGVM);
-		return;
+		return (0);
 	}
 	if (r->kind != XG_RUN_FICT)
 		atomic_subtract_long(&xg_vm_npages, r->npages);
 	if (xg_tr_put(r))
-		return;
+		return (0);
 	unsigned long long xt = xg_pgstat_now();
+	u_long released = r->xm ? r->npages : 0;
 	xg_vm_x_release(r->xm);
 	xg_pgstat_add(XG_PG_RUN_FREE, xt, r->npages);
 	free(r, M_XGVM);
+	return (released);
 }
 
 /* a run whose last page is gone: kept by the zeroed chunk pool, or released */
@@ -1085,10 +1087,32 @@ static struct taskqueue *xg_pool_tq;
 static struct task xg_pool_task;
 static volatile u_int xg_pool_state;	/* 0 off, 1 starting, 2 up */
 
+static volatile u_int xg_pool_pressure;
+static volatile u_long xg_pool_released;
+
+void
+xg_vm_pool_pressure(unsigned int level)
+{
+	if (level > 3)
+		return;
+	atomic_store_rel_int(&xg_pool_pressure, level);
+	if (atomic_load_acq_int(&xg_pool_state) == 2)
+		taskqueue_enqueue(xg_pool_tq, &xg_pool_task);
+}
+
+unsigned long
+xg_vm_pool_reclaimed(void)
+{
+	return (atomic_load_long(&xg_pool_released));
+}
+
 static u_long
 xg_pool_cap_runs(void)
 {
-	return (xg_pool_c < 2 ? 0 : ((u_long)xg_pool_mb << 20) / ptoa(xg_pool_c));
+	u_long cap = xg_pool_c < 2 ? 0 : ((u_long)xg_pool_mb << 20) / ptoa(xg_pool_c);
+	u_int pressure = atomic_load_acq_int(&xg_pool_pressure);
+
+	return (pressure >= 2 ? 0 : pressure == 1 ? cap / 4 : cap);
 }
 
 static bool
@@ -1186,7 +1210,7 @@ xg_vm_pool_work(void *arg __unused, int pending __unused)
 {
 	for (;;) {
 		const bool loose = atomic_load_int(&xg_vm_loose) != 0;
-		bool other;
+		bool other, pressure_drop = false;
 		struct xg_vm_run *r = NULL, *drop = NULL;
 		int c = atomic_load_int(&xg_vm_chunk), make = 0;
 		unsigned long long xt;
@@ -1194,7 +1218,8 @@ xg_vm_pool_work(void *arg __unused, int pending __unused)
 		mtx_lock(&xg_pool_mtx);
 		other = c != xg_pool_c || loose != xg_pool_loose;
 		if (other || c < 2 || xg_pool_nclean + xg_pool_ndirty > xg_pool_cap_runs()) {
-			/* other chunk size or kind, chunks off or over the cap: drop runs until it fits */
+			/* Only cached, unowned chunks can be returned here. */
+			pressure_drop = !other && c >= 2 && atomic_load_acq_int(&xg_pool_pressure) != 0;
 			if ((drop = xg_pool_clean) != NULL) {
 				xg_pool_clean = drop->pnext;
 				xg_pool_nclean--;
@@ -1209,12 +1234,14 @@ xg_vm_pool_work(void *arg __unused, int pending __unused)
 		} else if ((r = xg_pool_dirty) != NULL) {
 			xg_pool_dirty = r->pnext;
 			xg_pool_ndirty--;
-		} else if (xg_pool_mb > 0 && xg_pool_nclean <
+		} else if (atomic_load_acq_int(&xg_pool_pressure) == 0 && xg_pool_mb > 0 && xg_pool_nclean <
 		    xg_vm_pool_low(xg_pool_cap_runs(), atomic_load_int(&xg_vm_guard)))
 			make = c;
 		mtx_unlock(&xg_pool_mtx);
 		if (drop != NULL) {
-			xg_vm_run_destroy_now(drop);
+			u_long released = xg_vm_run_destroy_now(drop);
+			if (pressure_drop && released)
+				atomic_add_long(&xg_pool_released, released);
 			continue;
 		}
 		if (make < 0)

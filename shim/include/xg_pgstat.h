@@ -127,6 +127,9 @@ xg_vm_pool_desk_mb(unsigned long long w, unsigned long long h, unsigned long lon
 }
 /* zeroed chunk pool (debug.xegfx_vm_pool, MB; 0 = off): set the cap, read the state */
 int xg_vm_pool_set(int mb);
+/* Transient XNU pressure cap, independent of boot and desktop overrides. */
+void xg_vm_pool_pressure(unsigned int level);
+unsigned long xg_vm_pool_reclaimed(void);
 /* the size by hand, which then stays; -1 = follow the desktop again (the default, off with -xegfxfixedpool) */
 int xg_vm_pool_hand(int mb);
 /* the desktop's size now: the pool grows for a large one and goes back to the boot size after it */

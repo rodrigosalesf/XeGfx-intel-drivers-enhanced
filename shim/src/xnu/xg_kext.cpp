@@ -755,6 +755,50 @@ xg_run_stage(int s)
 	return rc;
 }
 
+/* Public com.apple.kpi.mach export. Some kernel SDKs omit its prototype.
+ * Signature from XNU osfmk/vm/vm_pageout.h (ac9718f). */
+extern "C" kern_return_t mach_vm_pressure_level_monitor(boolean_t, unsigned int *);
+#include "xg_pressure.h"
+
+static xg_pressure_stats gPressure;
+static bool gPressureStarted;
+static void
+xg_pressure_publish(const xg_pressure_stats &stats)
+{
+	IOLockLock(gStageLock);
+	gPressure = stats;
+	IOLockUnlock(gStageLock);
+}
+
+static void
+xg_pressure_thread(void *arg, wait_result_t)
+{
+	{
+		/* Establish the FreeBSD shadow once, outside the reclaim path. */
+		xg_td_in in(XG_TD_MUST);
+		xg_pressure_run((unsigned int)(uintptr_t)arg);
+	}
+	thread_terminate(current_thread());
+}
+
+/* Called under gStageLock only after stage 7. _stop refuses unload once
+ * stages are live. A permanent monitor must never start on the idle kext. */
+static void
+xg_pressure_start(void)
+{
+	if (gPressureStarted)
+		return;
+	gPressureStarted = true;
+	int mode = 0;
+	if (!PE_parse_boot_argn("xegfxreclaim", &mode, sizeof(mode)) || (mode != 1 && mode != 2))
+		return;
+	gPressure.mode = (unsigned int)mode;
+	thread_t t;
+	gPressure.monitor = kernel_thread_start(xg_pressure_thread, (void *)(uintptr_t)mode, &t);
+	if (gPressure.monitor == KERN_SUCCESS)
+		thread_deallocate(t);
+}
+
 static int
 xg_run_to(int v)
 {
@@ -770,6 +814,8 @@ xg_run_to(int v)
 		gStage = s;
 	}
 	int done = gStage;
+	if (done == 7)
+		xg_pressure_start();
 	IOLockUnlock(gStageLock);
 	return done;
 }
@@ -1364,6 +1410,21 @@ xegfx_pm_test_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 	return rc ? EIO : 0;
 }
 static int
+xegfx_pressure_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	char b[320];
+	IOLockLock(gStageLock);
+	xg_pressure_stats s = gPressure;
+	IOLockUnlock(gStageLock);
+	snprintf(b, sizeof(b), "mode %u level %u monitor %d samples %u interrupted %u batches %u skips %u last %d "
+	    "scanned_pages %llu gem_pages %llu pool_release_bytes %llu", s.mode, s.level, s.monitor,
+	    s.samples, s.interrupted, s.batches, s.skips, s.last, s.scanned, s.gem_pages,
+	    (unsigned long long)xg_vm_pool_reclaimed() << PAGE_SHIFT);
+	return SYSCTL_OUT(req, b, strlen(b) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_pressure, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_pressure_sysctl, "A", "XNU pressure, GEM shrink results and cached pages returned to IOKit");
+static int
 xegfx_pm_info_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
 	char b[384];
@@ -1541,7 +1602,7 @@ static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_spin,
 	&sysctl__debug_xegfx_eb,
 	&sysctl__debug_xegfx_pages, &sysctl__debug_xegfx_threads, &sysctl__debug_xegfx_vm_chunk, &sysctl__debug_xegfx_vm_pool, &sysctl__debug_xegfx_vm_loose, &sysctl__debug_xegfx_vm_trace, &sysctl__debug_xegfx_vm_trace_bad, &sysctl__debug_xegfx_vm_trace_seen, &sysctl__debug_xegfx_vm_guard, &sysctl__debug_xegfx_aging, &sysctl__debug_xegfx_aging_raised, &sysctl__debug_xegfx_aging_spared, &sysctl__debug_xegfx_vm_kpages, &sysctl__debug_xegfx_hold_block, &sysctl__debug_xegfx_vm_stretch,
-	&sysctl__debug_xegfx_pm, &sysctl__debug_xegfx_pm_test, &sysctl__debug_xegfx_pm_info, &sysctl__debug_xegfx_revive,
+	&sysctl__debug_xegfx_pressure, &sysctl__debug_xegfx_pm, &sysctl__debug_xegfx_pm_test, &sysctl__debug_xegfx_pm_info, &sysctl__debug_xegfx_revive,
 	&sysctl__debug_xegfx_busy, &sysctl__debug_xegfx_freq, &sysctl__debug_xegfx_freq_min, &sysctl__debug_xegfx_freq_max, &sysctl__debug_xegfx_freq_boost,
 };
 

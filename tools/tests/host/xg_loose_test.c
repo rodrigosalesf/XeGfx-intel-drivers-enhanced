@@ -157,6 +157,20 @@ int main(void) { unsigned s = 9; va = mmap(NULL, ptoa(NV), PROT_READ | PROT_WRIT
 	vm_page_t m = ask(), first = m; is("zeroed", 0, m && zeroed(m, 16)); lookups(m, 16); memset(xg_vm_phys_to_kva(m[0].phys_addr), 0x5a, ptoa(16)); giveback(m, 16, &s); is("kept to be zeroed", (long long)xg_pool_ndirty, xg_pool_ndirty == 1);
 	xg_vm_pool_work(NULL, 0); m = ask(); is("the same one again, zeroed", 0, m == first && zeroed(m, 16)); lookups(m, 16);
 	for (int k = 0; k < 40; k++) { vm_page_t q = ask(); is("empty store: still a whole chunk", k, q != NULL && zeroed(q, 16)); lookups(q, 16); giveback(q, 16, &s); if (k == 20) { xg_pool_nclean = 0; for (struct xg_vm_run *r = xg_pool_clean, *n; r; r = n) { n = r->pnext; xg_vm_run_destroy_now(r); } xg_pool_clean = NULL; } }
+	/* Pressure may drain only unused chunks. m is still held by a client. */
+	xg_vm_pool_work(NULL, 0);
+	u_long kept = xg_pool_nclean + xg_pool_ndirty, hold = xg_vm_npages;
+	u_long returned = xg_vm_pool_reclaimed();
+	xg_vm_pool_pressure(1); xg_vm_pool_work(NULL, 0);
+	is("warning reduces cap without changing requested MB", xg_pool_nclean, xg_pool_mb == 1 && xg_pool_nclean <= 4);
+	xg_vm_pool_pressure(3); xg_vm_pool_work(NULL, 0);
+	is("critical drains unused chunks only", xg_vm_npages, kept > 0 && !xg_pool_nclean && !xg_pool_ndirty &&
+	    xg_vm_npages == hold - kept * 16 && xg_vm_pool_reclaimed() - returned == kept * 16);
+	lookups(m, 16);
+	xg_vm_pool_work(NULL, 0);
+	is("no refill during pressure", xg_pool_nclean, !xg_pool_nclean && !xg_pool_ndirty);
+	xg_vm_pool_pressure(0); xg_vm_pool_work(NULL, 0);
+	is("normal restores requested pool", xg_pool_nclean, xg_pool_nclean && xg_pool_mb == 1);
 	/* the switch: none of the other kind is handed out, and what comes back late goes to macOS */
 	(void)xg_vm_loose_set(0); is("not a loose one any more", 0, xg_vm_pool_take(16, VM_MEMATTR_DEFAULT) == NULL); xg_vm_pool_work(NULL, 0); is("contiguous again", contig, contig > 0 && !xg_pool_loose); long n0 = buffers; giveback(m, 16, &s); is("the late one is not kept", buffers, buffers == n0 - 1);
 	m = xg_vm_pool_take(16, VM_MEMATTR_DEFAULT); is("side by side", 0, m && m[15].phys_addr == m[0].phys_addr + ptoa(15)); lookups(m, 16); long c0 = contig; (void)xg_vm_loose_set(1); xg_vm_pool_work(NULL, 0); giveback(m, 16, &s); is("no contiguous one asked for", contig, contig == c0); is("a wrong value", 0, xg_vm_loose_set(2) == EINVAL);

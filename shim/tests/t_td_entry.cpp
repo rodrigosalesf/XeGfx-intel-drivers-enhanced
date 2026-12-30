@@ -107,6 +107,12 @@ struct sysctl_req { int newptr, value; };
 static int sysctl_handle_int(void *, int *v, int, struct sysctl_req *r) { *v = r->value; return 0; }
 static int gStage, gResult[8];
 static int xg_run_stage(int) { return driver(1); }
+static int pressure_starts;
+static void xg_pressure_start()
+{
+	CHECK(gStage == 7 && stage_lock.held == 1 && inside == 1);
+	pressure_starts++;
+}
 struct dict { void setProperty(const char *, unsigned long long, int) {} };
 static dict *gResident;
 
@@ -164,8 +170,13 @@ main()
 		CHECK(minor == (no ? -1 : XG_FD_INST_MINOR(5, 3)));
 		went("remote close", xg_fd_remote_close(XG_FD_INST_MINOR(5, NODE)), 0, 0, true);
 		gStage = 0;
+		pressure_starts = 0;
 		went("stage", xegfx_stage_sysctl(nullptr, nullptr, 0, &req), 0, 0, true);
-		CHECK(gStage == 1 && sel_lock.held == 0 && stage_lock.held == 0);
+		CHECK(gStage == 1 && sel_lock.held == 0 && stage_lock.held == 0 && !pressure_starts);
+		gStage = 6;
+		req.value = 7;
+		went("pressure stage", xegfx_stage_sysctl(nullptr, nullptr, 0, &req), 0, 0, true);
+		CHECK(pressure_starts == 1 && stage_lock.held == 0 && inside == 0);
 	}
 
 	/* the ways out before the driver is reached leave too */

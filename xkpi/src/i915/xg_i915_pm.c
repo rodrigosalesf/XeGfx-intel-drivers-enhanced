@@ -19,6 +19,7 @@
 #include <linux/wait.h>
 
 #include "gem/i915_gem_pm.h"
+#include "gem/i915_gem_shrinker.h"
 #include "gt/intel_ggtt_fencing.h"
 #include "gt/intel_gt.h"
 #include "gt/intel_gt_pm.h"
@@ -109,17 +110,25 @@ xg_exec_leave(void)
 		wake_up_all(&xg_exec_drain);
 }
 
+static bool
+xg_exec_try_enter(void)
+{
+	atomic_inc(&xg_exec_in);
+	smp_mb__after_atomic();
+	if (likely(!READ_ONCE(xg_exec_closed)))
+		return (true);
+	xg_exec_leave();	/* the rejected entrant can be the last one */
+	return (false);
+}
+
 int
 xg_exec_enter(void)
 {
 	int err;
 
 	for (;;) {
-		atomic_inc(&xg_exec_in);
-		smp_mb__after_atomic();
-		if (likely(!READ_ONCE(xg_exec_closed)))
+		if (likely(xg_exec_try_enter()))
 			return (0);
-		xg_exec_leave();	/* the rejected entrant can be the last one */
 		err = wait_event_killable(xg_pm_wq, !READ_ONCE(xg_exec_closed));
 		if (err)
 			return (err);
@@ -241,6 +250,40 @@ xg_pm_i915(struct pci_dev **pdevp)
 			return (pdev_to_i915(pdev));
 		}
 	return (NULL);
+}
+
+/* One pass from the pressure thread. A closed PM gate takes priority.
+ * Without swap (xg_vm.c), drm-kmod only discards DONTNEED objects.
+ * UNBOUND alone keeps the GT asleep and excludes active waits, framebuffer
+ * eviction, unbinding and writeback. The target can end inside an object. */
+int
+xg_i915_reclaim(unsigned long pages, unsigned long *scanned, unsigned long *freed)
+{
+	struct drm_i915_private *i915;
+	struct pci_dev *pdev;
+	unsigned long available;
+	int err = 0;
+
+	*scanned = *freed = 0;
+	if (!xg_exec_try_enter())
+		return (-EBUSY);
+	if (READ_ONCE(xg_pm_gone) || READ_ONCE(xg_pm_is_down)) {
+		err = -EIO;
+		goto out;
+	}
+	if ((i915 = xg_pm_i915(&pdev)) == NULL) {
+		err = -ENODEV;
+		goto out;
+	}
+	available = READ_ONCE(i915->mm.shrink_memory) >> PAGE_SHIFT;
+	if (pages > available)
+		pages = available;
+	if (pages)
+		*freed = i915_gem_shrink(NULL, i915, pages, scanned, I915_SHRINK_UNBOUND);
+	pci_dev_put(pdev);
+out:
+	xg_exec_leave();
+	return (err);
 }
 
 static int

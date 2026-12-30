@@ -66,6 +66,14 @@ allocations under ASan/UBSan and TSan. `xe_use_list` tests both allocation
 failures at each of four growth points, including the room reserved for
 coverage and the 192 optional binding checks.
 
+### Power and memory pressure
+
+Run `--require 'xg_pm_*' --require xg_pressure --require xg_loose` to exercise
+the two suspend gates, refusal and rollback, monitor transitions, reclaim
+admission and cached page release. The [pressure guide](../../docs/xg_pressure.md)
+details the host substitutions and the limits of those tests. These jobs
+leave the laptop awake and do not induce memory pressure.
+
 ### Reading results
 
 The runner prints a summary and output location. Inspect `results.json`, the

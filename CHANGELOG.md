@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Added an [opt-in pressure monitor](docs/xg_pressure.md) for XNU. It can
+  reduce the idle chunk pool and ask i915 to release discardable unbound
+  pages. Observation and reclaim are both off by default.
 - Replaced polling of outstanding submissions and runtime references
   during suspend with separate last-release notifications. A failed drain
   restores access and refuses the transition within its existing deadline.
