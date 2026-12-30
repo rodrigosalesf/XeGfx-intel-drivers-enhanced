@@ -1,12 +1,12 @@
 # XeGfx Enhanced · roteiro de retomada
 
-**Sessão 04 encerrada em 30/12/2026. Retomar pela sessão 05, energia em repouso.** Começar pela conferência do estado da bancada e pelas medições de referência. A saída HDMI física continua pendente.
+**Próxima sessão · 04B — HDMI nativo no Alder Lake.** A sessão 04 terminou em 30/12/2026. Começar pela issue #11 e pelo PR #12 do projeto original. A sessão 05 de energia vem em seguida. O novo planejamento mantém a estimativa de 50%.
 
 | Referência | Estado |
 | --- | --- |
 | Branch de trabalho | [engineering/46a3-display-sync-pm](https://github.com/rodrigosalesf/XeGfx-intel-drivers-enhanced/tree/engineering/46a3-display-sync-pm) |
 | Base de comparação | `7007e77e1b77525f27dc9ed2ff7504258c29f6a0` na `main` |
-| Última alteração de código da sessão 04 | `f00346c81163363b75e09e3581614903bd8458cf`. O commit seguinte contém este roteiro e o relatório. |
+| Última alteração de código da sessão 04 | `f00346c81163363b75e09e3581614903bd8458cf`. A atualização do roteiro 04B é documental. Os testes continuam vinculados a essa revisão. |
 | Estimativa de escopo | **50%** do pedido completo e **43%** dos sete pilares. [Relatório e critérios](docs/relatorio-sessao-04.md) |
 | Bancada | Acer Aspire 5 A515-57, Intel ADL-H `8086:46A3`, macOS Tahoe 26.7.3 `25G342`, painel eDP CMN15F5 de 6 bpc, 1920 × 1080 |
 | Sistema em uso na pausa | ACI-R1 anterior, estágio 7, suspensão bloqueada e HDMI desconectado. Nenhum candidato desta rodada foi instalado. |
@@ -37,23 +37,41 @@ python3 -IB tools/test.py --list
 
 **04 · HDMI 4K60 e áudio.** O [relatório da sessão 04](docs/relatorio-sessao-04.md) separa o código integrado dos contratos em simulação. O Accel protege a posição do painel. O IntelFB dispõe de leitura opcional da rota VBT, desligada por padrão. Dez programas HDMI cobrem EDID, E-DDC, SCDC, troca de monitor, conversor HDA, LPCM, ELD e DIP. A regressão fechou com 83 tarefas aprovadas e 13 omitidas. [Guia de reprodução](harness/hdmi/README.md). O notebook mostrou apenas o painel interno, sem saída de áudio HDMI. O encerramento antecipado deixou a rodada isolada de GPU e a cadência sem repetição nesta sessão.
 
-## Sessão 05 · Energia em repouso — próxima
+## Sessão 04B · HDMI nativo no Alder Lake — próxima
+
+### O que o mantenedor confirmou na issue #14
+
+- [24/12/2026 · primeiro relato do 46A3](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/14#issuecomment-8034103677). O Acer de Rodrigo foi a primeira máquina com esse identificador reportada ao mantenedor. Ele usava Display 12 e pediu ajuda para validar o Display 13.
+- [Correção visual creditada a Rodrigo](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/14#issuecomment-8043287527). O driver preenchia 33 das 129 entradas da tabela de linearização do Display 13. O mantenedor confirmou a correção para toda a geração, ativa por padrão [desde 0.3.0 e em 0.3.1](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/14#issuecomment-8123607428). Preservar essa correção e distinguir os ajustes adicionais do fork.
+- [PIPE_MISC ficou opcional](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/14#issuecomment-8055774675). Para uma futura comparação autorizada, fotografar o mesmo gradiente com brilho e câmera fixos, sem `xegfxagdc_fbcapex=0`, primeiro com o driver original e depois variando apenas `debug.xefb_pipe_misc=1`. A alternativa de boot é `xeintelfbpipemisc=1`. As opções `xeaccel_boost` e `xegfx_vm_pool` já existiam no projeto original. Medir seus efeitos separadamente na sessão 05.
+- O encerramento da [issue #14](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/14) tratou da correção visual. Na conversa de dezembro, o foco do HDMI era Tiger Lake e a DDI B do Acer era candidata a testes posteriores. O reinício da GPU após repouso ainda aguardava testes segundo o mantenedor. Rever [#6](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/6) e [#15](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/15) na sessão 07.
+
+### Plano de execução
+
+1. **Verificar a base atual.** Ler a [issue #11](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/11), o [PR #12](https://github.com/rodgod-rr/XeGfx-intel-drivers/pull/12) e a `main` original. Registrar revisões, estado de integração e diferenças para o fork. Separar o que serve para Tiger Lake do que exige implementação própria em Alder Lake-H. Conferir i915 e o acervo WhateverXe-Enhanced antes de duplicar código.
+2. **Identificar o conector.** Conferir VBT, DDI B, HPD, pino DDC e EDID completo. Cruzar a leitura passiva com o firmware. Não deduzir o roteamento HDA pelo identificador PCI. Preservar o painel eDP e recusar rotas ambíguas.
+3. **Priorizar vídeo 1080p60.** Implementar primeiro a saída independente com relógio, temporização e reversão em erro. Em seguida tratar 4K30 e 4K60, verificando limite TMDS, SCDC e retorno a modo anunciado. Separar reprodução de vídeo 4K de sinal físico 3840 × 2160 a 60 Hz.
+4. **Integrar áudio e reconexão.** Conferir controlador, pino, conversor, ELD, DIP e PCM estéreo 48 kHz/16 bits. Invalidar estado antigo após remoção e retomada. Na qualificação física, verificar imagem e som antes de reconectar o cabo e novamente depois.
+5. **Fechar a 04B.** Entregar a comparação por revisão, o primeiro trecho integrado e os testes de aprovação e recusa. Repetir `xifb_hdmi`, `xifb_hdmi_probe`, `xifb_sim`, `k5_scaled` e os builds afetados. Registrar separadamente simulação, compilação e hardware. Transportar pendências para a sessão 12 e reservar instalação, hotplug físico e repouso real para a sessão 13 com autorização específica.
+
+## Sessão 05 · Energia em repouso — após 04B
 
 1. Reler o pedido original e os relatórios 03 e 04. Validar os hashes e a branch. Manter o ACI-R1, a tela e as configurações atuais. O comando `python3 -IB tools/hdmi_probe.py` coleta o inventário filtrado, sem tocar na saída.
 2. Conferir no código o que cada contador de FBC, PSR1/2, DMC, DC5/DC6, RC6 e GuC SLPC realmente mede. Separar capacidade, habilitação e residência observada. Consultar apenas fontes de leitura acessíveis e registrar as ausências.
 3. Antes de compilar, medir pelo menos três janelas comparáveis em repouso. Registrar brilho, alimentação, frequência, temperatura e carga dos aplicativos. Distinguir potência do pacote, descarga da bateria e consumo na tomada. Evitar conclusões sobre a meta de 3 W sem domínio e duração conhecidos.
 4. Reproduzir uma divergência de energia em teste de host, manter controles de recusa e revalidar `xg_pm_gates`, `xg_pm_down`, `xifb_*` e builds afetados. Repetir a medição apenas com condições compatíveis. Encerrar com relatório, hashes, patch e branch conferida.
 
-**Pendência de integração para a sessão 12.** Implementar os adaptadores físicos de DDC/SCDC, controle de uma segunda saída e associação ao HDA antes da qualificação. Repetir a GPU isolada e a cadência antes de comparar versões. DP e USB-C precisam de seus próprios caminhos. Na sessão 13, verificar 4K60 real, PCM, remoção e retorno após repouso antes e depois de reconectar o cabo. O modelo não substitui essa verificação.
+**Pendência de integração para a sessão 12.** Concluir e revisar o que faltar da 04B nos adaptadores físicos de DDC/SCDC, controle de uma segunda saída e associação ao HDA antes da qualificação. Repetir a GPU isolada e a cadência antes de comparar versões. DP e USB-C precisam de seus próprios caminhos. Na sessão 13, verificar 4K60 real, PCM, remoção e retorno após repouso antes e depois de reconectar o cabo. O modelo não substitui essa verificação.
 
 **Pendência já isolada para a sessão 07.** No modelo Acer, forçar `+modesleep=3` sem a máscara de recuperação resulta nas mesmas 198 falhas na base e no código da sessão 03. Com a configuração do [guia do simulador](tools/tests/README.md#output-identity-and-vblank), foram 1.004 quadros, oito treinamentos e zero falhas. Conferir as precondições de energia antes de interpretar os resultados. Manter a suspensão real bloqueada nesta bancada.
 
-## Roadmap das sessões 05 a 13
+## Roadmap das sessões 04B a 13
 
 A sequência abaixo organiza o trabalho por dependência. Se uma etapa ultrapassar uma sessão, registrar a primeira pendência reproduzível e retomar a mesma etapa antes de avançar.
 
 | Sessão | Trabalho e ponto de entrada | Critério para fechar a etapa |
 | --- | --- | --- |
+| **04B · HDMI nativo Alder Lake** | Comparar #11 e PR #12 com o fork. Priorizar DDI B e 1080p60, depois 4K30/60, áudio e reconexão. | Identificar o código reutilizável, testar a integração e listar as provas físicas pendentes. |
 | **05 · Energia em repouso** | Conferir FBC, PSR1/2, DMC, DC5/DC6, RC6 e GuC SLPC. Isolar os efeitos de brilho, frequência de atualização, alimentação e apps. | Medir janelas comparáveis sem compilações e identificar o domínio da potência. Relatar residência e consumo com dispersão. A meta de cerca de 3 W exige medição. |
 | **06 · IOSurface e sincronização** | Auditar `XeGfxAccel`, `plugin/`, `userland/` e `xkpi/`. Negociar Linear, Tile-Y, Tile-4 e CCS com ANV. Conferir resolve antes da leitura, cache Mach/LLC, DMA-BUF, `dma_fence`, `drm_syncobj` e timelines. | Cobrir atraso, cancelamento, reuso, produtor encerrado, duas filas e leitura por CPU. Comparar pixels em controles positivos e negativos. Contabilizar cada cópia até o consumidor. |
 | **07 · Suspensão e pressão de memória** | Em `shim/` e `xkpi/`, comparar os caminhos com FreeBSD drm-kmod. Auditar `ww_mutex`, RCU, workqueues, fences, shrinker e memória wired. Revisar `xegfxpm`, GuC/HuC, PPGTT, GGTT, rails e DarkWake. | Injetar falhas de prazo, retomada parcial e concorrência no modelo. Exigir contadores equilibrados, reversão e ausência de referências perdidas. Programar pressão física e ciclos reais para a etapa controlada. |
