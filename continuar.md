@@ -1,98 +1,76 @@
-# Continuar o trabalho no XeGfx Enhanced
+# XeGfx Enhanced · roteiro de retomada
 
-**Ponto de parada em 29 de dezembro de 2026.** A branch [engineering/46a3-display-sync-pm](https://github.com/rodrigosalesf/XeGfx-intel-drivers-enhanced/tree/engineering/46a3-display-sync-pm) parte de `7007e77e1b77525f27dc9ed2ff7504258c29f6a0`. É uma versão de desenvolvimento, sem instalação de kexts, atualização de EFI ou validação de boot. Para conferir a revisão exata, use `git log -1 --format=%H` no checkout da branch.
+**Pausa em 30/12/2026, após a sessão 02. Começar pela sessão 03, cor por saída e VBlank.** A próxima entrega é um teste com dois framebuffers e a correção de seleção no AGDC. Reservar os testes físicos com o novo kernel para a sessão 13.
 
-## Como retomar
-
-1. Consultar `CONTRIBUTING.md`, `CHANGELOG.md` e `git status -sb`. Preservar alterações locais. Comparar o histórico com a base usando `git log --oneline 7007e77..HEAD`.
-2. Conferir o dispositivo físico, a versão do macOS e `sysctl debug.xegfx_stage`. Os programas de GPU abaixo usam o kernel e o Mesa presentes na máquina. Os testes VFE exigem a 46A3 e o estágio 7. Executar como usuário comum.
-3. Repetir primeiro os testes que envolvem a área escolhida. Manter os logs privados e usar diretórios novos por rodada. O primeiro objetivo sugerido é reunir os testes existentes no executor do pilar 7. Em seguida, tratar uma mudança de sincronização do pilar 1 por vez.
-4. Reservar qualquer instalação, alteração de EFI ou ciclo real de suspensão para uma etapa separada com autorização, cópia verificada e recuperação definida. O histórico de uma versão instalada não qualifica uma kext recém-compilada.
-
-## O que já está na branch
-
-| Área | Código e comportamento |
+| Referência | Estado |
 | --- | --- |
-| Painel | `kexts/XeGfxIntelFB/{aci_visual.h,xifb_visual.h,xifb_vbt.h,intelfb.cpp}` recupera a política ACI-R1 para 46A3 e CMN15F5 de 6 bpc. O recurso exige ativação explícita por `-xegfx-adlp-visual` ou `xegfxaci=1`. A política verifica EDID, informações disponíveis da VBT e o link. Preserva os demais bits e evita aplicar o perfil a painéis de 8 ou 10 bpc. |
-| IOSurface | `plugin/NVMTLObjects.m` e `plugin/nvmtl_vk.c` renovam as ligações de vistas graváveis no compute e tratam cópias destacadas. O recorte usa a identidade PCI de `aci/aci_target.h`. `XEGFX_ACI_VFE=0` é um controle de teste por processo. |
-| Metal 4 | `plugin/NVMTLMetal4.m` e `plugin/fluid_feedback.h` tratam o despacho de feedback do Tahoe. Um lote publica uma conclusão depois de todos os membros, inclusive no caso de erro. |
-| Arquivos de pipeline | `plugin/NVMTLBinaryArchive.m` e `plugin/xe_pipeline_cache.h` gravam e validam módulos SPIR-V de compute, vértice e fragmento e os dados de `VkPipelineCache`. O consumidor verifica os estágios já traduzidos. Ainda há tradução de AIR. |
-| Tradutor | `translator/translator/src/reflect/heap.rs`, `translator/wrapper/src/lib.rs` e `plugin/NVMTLLibraryLoad.m` negociam o conjunto de descritores 2, refletem vistas tipadas e separam as chaves do cache. A resolução de símbolos precede a alocação de descritores para evitar entrada recursiva em `dispatch_once`. `build/check_xlate.sh` confere assinatura e ABI. |
-| Vídeo | `video/vt/` e `video/src/xehost.c` validam planos, strides, vida útil e tamanho da importação. `XEVIDEO_DIRECT=1` solicita que a GPU copie para uma IOSurface importada. Havendo incompatibilidade, o caminho intermediário continua disponível. O teste confere a biblioteca da instância de VideoToolbox, além do registro. |
+| Branch de trabalho | [engineering/46a3-display-sync-pm](https://github.com/rodrigosalesf/XeGfx-intel-drivers-enhanced/tree/engineering/46a3-display-sync-pm) |
+| Base de comparação | `7007e77e1b77525f27dc9ed2ff7504258c29f6a0` na `main` |
+| Última alteração de código da sessão 02 | `62b2f798e604dc3cb33102a9e0329f0fc1ff40af`. O commit seguinte contém este roteiro e o relatório. |
+| Estimativa de escopo | **47%** do pedido completo e **43%** dos sete pilares. [Relatório e critérios](docs/relatorio-sessao-02.md) |
+| Bancada | Acer Aspire 5 A515-57, Intel ADL-H `8086:46A3`, macOS Tahoe 26.7.3 `25G342`, painel eDP CMN15F5 de 6 bpc, 1920 × 1080 |
+| Sistema em uso na pausa | ACI-R1 anterior, estágio 7, suspensão bloqueada e HDMI desconectado. Nenhum candidato desta rodada foi instalado. |
 
-## Repetir a validação
+## Antes de alterar o código
 
-São necessários os headers Vulkan, SDKs instalados para as respectivas compilações, Rust e as ferramentas SPIR-V completas. Os testes de vídeo usam FFmpeg com libaom, libvpx e x265. Configure `XEGFX_DEPS`, `XEGFX_PLUGIN_SDK` e `SDKROOT` conforme os scripts de cada componente. Mantenha as saídas em uma pasta de laboratório externa à árvore Git. Os comandos abaixo usam Bash.
+1. Ler [AGENTS.md](AGENTS.md), [CONTRIBUTING.md](CONTRIBUTING.md), [guia do executor](tools/tests/README.md) e o relatório. Preservar alterações locais. Confirmar a branch e conferir a diferença em relação ao último código.
+2. Revalidar o dispositivo, o painel, o build do sistema e os binários carregados. A GPU isolada usa o Mesa e o kernel instalados. Conferir o UUID do plugin e o hash do tradutor em cada execução.
+3. Criar uma pasta nova por execução. Registrar o defeito antes da mudança, incluir um controle válido e um caso de recusa, repetir os testes afetados com `--require` e validar o diretório com `--verify`. Evitar commits enquanto o executor coleta evidências.
+4. Manter logs brutos, dumps, binários locais, chaves e cópias de recuperação fora do Git. Continuar somente na branch de desenvolvimento. Evitar acesso às coleções ativas do kernel nesta máquina (I-116). Preservar EFI, NVRAM, instalação e sessão gráfica.
 
 ```bash
-set -euo pipefail
-LAB=$(mktemp -d)
-export XEGFX_OUT="$LAB/build"
-export XEVIDEO_VK_INC="$XEGFX_DEPS/Vulkan-Headers/include"
-export XEVIDEO_OUT="$LAB/video"
-bash tools/tests/test_xifb_sim.sh
-for t in tools/test_xifb_visual.cpp aci/tests/visual.cpp tools/tests/host/panel_depth.cpp; do
-  xcrun clang++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined \
-    -fno-sanitize-recover=all "$t" -o "$LAB/visual"
-  "$LAB/visual"
-done
-python3 -IB aci/tests/colour_writer.py
-python3 -IB aci/tests/feedback_queue.py --san address,undefined
-python3 -IB aci/tests/feedback_queue.py --san thread
-bash tools/tests/host/video/run.sh
-xcrun clang -std=gnu11 -Wall -Wextra -Werror -I. tools/tests/host/shader_modes.c -o "$LAB/modes"
-"$LAB/modes"
-(cd translator/translator/validation/fixtures/public && shasum -a 256 -c UPSTREAM.sha256)
-export CARGO_TARGET_DIR="$LAB/cargo" CARGO_BUILD_JOBS=3 CARGO_PROFILE_TEST_DEBUG=0 RUST_TEST_THREADS=3
-cargo test --locked --manifest-path translator/translator/Cargo.toml --no-fail-fast
-cargo test --locked --manifest-path translator/wrapper/Cargo.toml --no-fail-fast
+git status -sb
+git log -3 --oneline
+git diff --stat 62b2f798e604dc3cb33102a9e0329f0fc1ff40af..HEAD
+sw_vers
+sysctl debug.xegfx_stage debug.xefb_sleep_info
+python3 -IB tools/test.py --list
 ```
 
-Para testar imagens locais sem instalar nada, usar a mesma sessão de shell. Cada execução cria uma pasta nova. A comparação com uma biblioteca de referência em `build/build_xlate.sh` é opcional via `NVGFX_REF_PKGROOT`.
+## Sessões concluídas
+
+**01 · Recuperação e linha de base.** O [registro anterior](https://github.com/rodrigosalesf/XeGfx-intel-drivers-enhanced/blob/d71f92beed2465bf96ff10d081ac3c8d51c27b7b/continuar.md) preserva os comandos originais. Foram recuperadas a política visual ACI-R1 e as correções de vistas IOSurface. Entraram o feedback Metal 4, arquivos SPIR-V com cache Vulkan, reflexão de vistas tipadas e a importação de planos de vídeo. Manter os controles por painel e por PCI.
+
+**02 · Sincronização e estabilidade.** Entraram o executor de regressão, filas Metal 4 independentes, retenção de recursos até a conclusão, drenagem de submissões, recuperação opcional de memória, comparação de GGTT, marcas de superfície por conexão e HiDPI no Display 13 em simulação. Os testes de GPU, host e modelo têm alcances distintos. O [relatório](docs/relatorio-sessao-02.md) registra as versões e omissões.
+
+## Sessão 03 · AGDC, HiDPI e cor por saída — próxima
+
+**Primeira reprodução.** Em `kexts/XeGfxAGDC/nvrm-agdc.cpp`, `xegfxColourStages()` consulta o primeiro serviço encontrado e `xegfxFbcapexAnswer()` limita o índice. A nova varredura libera entradas de `gAgdcFB` antes de reconstruir a lista. Verificar o contrato do índice e a vida útil das referências. O risco é associar as capacidades de cor de uma saída a outra.
+
+1. Rodar a linha de base abaixo com os SDKs e dependências configurados. Adicionar ao teste `k5_scaled` dois framebuffers com capacidades diferentes, ordem invertida, remoção durante a leitura, índice inválido e uma GPU desconhecida.
+2. Resolver a saída pelo identificador correto de GPU e framebuffer. Manter referências válidas durante a leitura e trocar a lista sob proteção adequada. Preservar o comportamento padrão quando a identidade for incerta.
+3. Revisar `xegfxagdc_scaled`, gamma, Night Shift, dithering e `kIOFBVBLInterruptType` em `kexts/XeGfxIntelFB/intelfb.cpp`. Verificar retorno ao modo nativo, restauração de WM0/SAGV, cursor, DDB e relógio fixo. Registrar separadamente o que exigir medição física.
 
 ```bash
-RELEASE=1 bash build/build_plugin.sh
-bash build/build_xlate.sh
-P="$XEGFX_OUT/plugin/NVMTLDriver"
-T="$XEGFX_OUT/xlate/libnvmtl_translate.dylib"
-python3 -IB tools/tests/gpu/archive.py --provider "$P" --translator "$T" --output "$LAB/archive"
-/usr/bin/python3 -IB aci/tests/vfe/run.py "$P" "$LAB/vfe" --translator "$T" --glass
-/usr/bin/python3 -IB aci/tests/vfe/run.py audit "$LAB/vfe"
-xcrun clang -std=gnu11 -I"$XEVIDEO_VK_INC" tools/tests/gpu/vk_features.c -o "$LAB/vk_features"
-"$LAB/vk_features"
-bash video/build.sh
-for f in libnmxvt.dylib xevtencdylib xevtmovdylib xevtvp9dylib; do
-  codesign -fs - "$XEVIDEO_OUT/$f"
-done
-python3 -IB tools/tests/gpu/video.py --bin "$XEVIDEO_OUT" --output "$LAB/media" --long-hdr
+out="$(mktemp -d)/display03"
+python3 -IB tools/test.py --output "$out" --only 'xifb_*' --require 'xifb_*' \
+  --require k5_scaled --require panel_depth --require visual_roundtrip \
+  --require colour_coefficients --require build_intelfb --require build_agdc \
+  --kext-sdk "$SDKK" --ogkm "$OGKM" --deps "$XEGFX_DEPS"
+python3 -IB tools/test.py --verify "$out"
 ```
 
-O teste de vídeo usa material sintético. `--long-hdr` repete 90 quadros 100 vezes e requer cerca de 1 GB temporário. Os ensaios verificam separadamente igualdade de pixels e transporte sem leitura de pixels pelo cliente. O teste de arquivo usa processos independentes, rejeita arquivos inválidos e consulta o feedback Vulkan. O teste VFE compara 17 cenários contra referências, inclusive composições com CARenderer. Um resultado limpo não atesta o WindowServer em execução.
+**Concluir quando** os testes demonstrarem isolamento entre saídas, sem referência vencida ou EDID reaproveitado após remoção, com os controles de HiDPI e as compilações de IntelFB e AGDC aprovados. Preservar pelo menos os 114 cenários e as 19 falhas intencionais atuais. Documentar o que falta medir no painel.
 
-## Pendências por pilar
+## Sessões seguintes
 
-| Pilar | Próximo passo verificável |
-| --- | --- |
-| 1. Memória e sincronização | Rastrear em `XeGfxAccel`, `userland/` e `xkpi/` o layout efetivo da IOSurface, o modificador e o domínio de cache. Exigir evidência do resolve CCS onde for necessário. Correlacionar `dma_fence`, `drm_syncobj` e `MTLSharedEvent` com conclusão por evento. Testar leituras antes e depois, incluindo timeout e perda do dispositivo. |
-| 2. Display | Integrar a política por conector em `XeGfxAGDC`. Medir VBlank, HiDPI, Night Shift e reconexão. Verificar EDID CTA completo, HDMI VSDB, LPCM e ELD antes de habilitar áudio. Confirmar 4K60 e áudio com monitor conectado. Validar PSR e FBC separadamente. |
-| 3. Energia | Medir RC6, SLPC, HuC, DMC e DC5/DC6 em repouso. Em `xkpi/src/i915/xg_i915_pm.c`, verificar entrada concorrente durante a drenagem, timeouts, recuperação de PPGTT e retorno do firmware. Medir potência e validar ciclos reais de sono, DarkWake e wake. A meta de 3 W continua aberta. |
-| 4. Metal | Cobrir atomics, operações SIMD, argument buffers, tesselação e constantes em shaders reais. Verificar primeiro as capacidades do ANV. Avaliar ICB por compute e as limitações de mesh e object. Medir a recompilação na reabertura. Qualificar `MTLHeap`, `MTLResidencySet`, sparse, linha do tempo e a disponibilidade efetiva de VM_BIND. Executar Safari, Chromium, Electron, editores e jogos com prova da imagem carregada. |
-| 5. XNU | Em `shim/src/fbsd/xg_vm.c` e `xkpi/` conferir a ponte entre pressão de memória e o shrinker do i915. Verificar bytes wired recuperados, ordem de locks, `dma_fence`, `ww_mutex`, RCU e filas. Começar com cargas limitadas e regressões de host. |
-| 6. Mídia | Comparar os comandos de VDBOX e VDEnc com o iHD da geração correspondente. Validar alteração de resolução, streams variados com reordenação, pressão de memória e entrega a players e compositor. Uma cópia GPU para IOSurface não atesta ausência de todas as cópias até o scan-out. |
-| 7. Portabilidade | Portar `tools/test.py` e `AGENTS.md` do projeto irmão. Registrar resultados, omissões justificadas, tempo limite e hashes. Separar os ajustes de placa restantes e montar a matriz 46A8, 46A6, A78B, A7A0, A7A1 e 9A49, além da 46A3. |
+A sequência abaixo organiza o trabalho por dependência. Se uma etapa ultrapassar uma sessão, registrar a primeira pendência reproduzível e retomar a mesma etapa antes de avançar.
 
-## Critérios para a próxima rodada
+| Sessão | Trabalho e ponto de entrada | Critério para fechar a etapa |
+| --- | --- | --- |
+| **04 · HDMI, DP e áudio** | Integrar `harness/hdmi/run.sh` ao executor. Revisar `xefb_hdmi_*.h`, VBT/DDI, EDID, SCDC, TMDS e HPD. Comparar os contratos de ELD, áudio PCM e pacotes DIP do WhateverXe. Incluir DP e USB-C. | Testar troca de monitor, checksum inválido, 4K60 aceito ou recusado com modo seguro e reconexões. Reservar áudio após wake e monitor real para a matriz física. |
+| **05 · Energia em repouso** | Conferir FBC, PSR1/2, DMC, DC5/DC6, RC6 e GuC SLPC. Isolar os efeitos de brilho, frequência de atualização, alimentação e apps. | Medir janelas comparáveis sem compilações e identificar o domínio da potência. Relatar residência e consumo com dispersão. A meta de cerca de 3 W exige medição. |
+| **06 · IOSurface e sincronização** | Auditar `XeGfxAccel`, `plugin/`, `userland/` e `xkpi/`. Negociar Linear, Tile-Y, Tile-4 e CCS com ANV. Conferir resolve antes da leitura, cache Mach/LLC, DMA-BUF, `dma_fence`, `drm_syncobj` e timelines. | Cobrir atraso, cancelamento, reuso, produtor encerrado, duas filas e leitura por CPU. Comparar pixels em controles positivos e negativos. Contabilizar cada cópia até o consumidor. |
+| **07 · Suspensão e pressão de memória** | Em `shim/` e `xkpi/`, comparar os caminhos com FreeBSD drm-kmod. Auditar `ww_mutex`, RCU, workqueues, fences, shrinker e memória wired. Revisar `xegfxpm`, GuC/HuC, PPGTT, GGTT, rails e DarkWake. | Injetar falhas de prazo, retomada parcial e concorrência no modelo. Exigir contadores equilibrados, reversão e ausência de referências perdidas. Programar pressão física e ciclos reais para a etapa controlada. |
+| **08 · AIR e SPIR-V** | Em `translator/` e `plugin/`, criar casos para atomics de imagem/buffer, simdgroup e quad, descritores bindless, function constants, tessellation, mesh e object. Comparar saída com `brw` e recursos do ANV. | Validar SPIR-V, compilar e ler resultados na GPU quando suportado. Cobrir recusas e alternativas para recursos ausentes. Registrar cada instrução ainda sem tradução. |
+| **09 · Metal 3/4 e memória** | Investigar ICB de render e compute, comandos gerados pelo dispositivo quando disponíveis, alternativas com compute, `MTLBinaryArchive`, `MTLHeap`, `MTLResidencySet`, sparse binding, VM_BIND e timelines. | Validar execução e leitura de volta, invalidação por dispositivo/versão, processo frio e quente, retenção e liberação. Separar comandos regravados de ICB nativo. |
+| **10 · Mídia 4K/HDR** | Comparar `video/` com Intel iHD para HuC, VDBOX e VDENC. Repetir H.264, HEVC Main/Main10, VP9 e AV1 de 8/10 bits quando aplicável. Incluir 420v e x420, seek e descarte. | Repetir HDR longo com a máquina ociosa, verificar conteúdo, memória após descarte, timestamps, codificação e percurso até o player e WindowServer. |
+| **11 · Aplicativos reais** | Medir WebKit/Safari, XeGfxWebKit, Chromium, Chrome, Electron, VS Code, Discord, WindowServer, Liquid Glass, CoreImage, MetalFX, editores e jogos. | Matriz por app e versão com cenas repetíveis, pixels, travamentos, latência e percentis de quadro. Identificar qual binário cada processo efetivamente carregou. |
+| **12 · Portabilidade e integração** | Separar ajustes de `g15/` e políticas de painel do núcleo comum. Consolidar CI, `tools/test.py`, `AGENTS.md` e os casos omitidos. Testar outras gerações e versões do Tahoe, incluindo `25G450` ou posterior quando disponível. | Builds limpos, regressões visuais automatizadas, recusa segura em dispositivo desconhecido e lista explícita de hardware ausente. |
+| **13 · Qualificação física** | Com autorização específica de implantação, confirmar backup, hashes e restauração antes de instalar. Trabalhar com uma mudança por vez e comparar com a versão anterior. | Registrar boot, versão carregada, tela, cor, VBlank, HiDPI, HDMI 4K60, áudio, hotplug, pressão, bateria, sleep completo, DarkWake e recuperação. Interromper e restaurar diante de regressão. |
 
-- Recusar uma regressão se a matriz de IOSurface apresentar qualquer pixel diferente ou se um dos processos carregar a biblioteca errada.
-- Confirmar que o consumidor de `MTLBinaryArchive` usou os três módulos, importou o cache e recebeu feedback de acerto do Vulkan para render e compute. Um arquivo com tamanho não nulo é insuficiente.
-- Conferir nas duas modalidades os quadros de referência da mídia. Os contadores de cópia direta devem corresponder ao número de quadros no modo direto e permanecer zerados no caminho intermediário.
-- Medir separadamente latência de primeira abertura, regime estável e memória após invalidar a sessão. Repetir em repouso para isolar o efeito de outras compilações.
-- Separar resultados de simulação, execução em processo local e validação da kext em boot. Registrar explicitamente todo teste omitido.
+## Fechamento de cada sessão
 
-## Referências para a retomada
-
-- [WhateverXe-Enhanced na revisão estudada](https://github.com/rodrigosalesf/WhateverXe-Enhanced/tree/d0065a4eeb30aa97c4c4746b271c9255458bb317) e [ramo Acer com E6 e HDMI](https://github.com/rodrigosalesf/WhateverXe-Enhanced/tree/b63fc37f4eb38b862ca1247ed6f5e43a93af9ee8). A ABI privada do driver doador não pode ser transferida diretamente para o framebuffer XeGfx.
-- [Display i915](https://github.com/torvalds/linux/tree/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/drivers/gpu/drm/i915/display), [DMA-BUF](https://docs.kernel.org/driver-api/dma-buf.html) e [drm-kmod](https://github.com/freebsd/drm-kmod/tree/c16de0f9fa84f70b9551f69fde837a7f3a73c0e9).
-- [ANV no Mesa](https://gitlab.freedesktop.org/mesa/mesa/-/tree/bffd91947efc1932da99aca69fc540d6d4201b0c/src/intel/vulkan) e [compilador Intel](https://gitlab.freedesktop.org/mesa/mesa/-/tree/bffd91947efc1932da99aca69fc540d6d4201b0c/src/intel/compiler).
-- [MTLBinaryArchive](https://developer.apple.com/documentation/metal/mtlbinaryarchive), [cache Vulkan](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetPipelineCacheData.html), [importação de memória](https://docs.vulkan.org/refpages/latest/refpages/source/VkImportMemoryHostPointerInfoEXT.html) e [Intel Media Driver](https://github.com/intel/media-driver/tree/8d86c52ce485cf134c6a6da919743273d1e34cdb).
-- [Origem e licença dos casos públicos do tradutor](translator/FORK.md). O teste ignorado `native_generic_callback_table_cursor_keeps_its_store` documenta um caso de armazenamento indireto ainda recusado.
+- Registrar revisão inicial e final, código alterado, comandos, versão dos artefatos, resultados, omissões e riscos. Separar compilação, simulação, GPU isolada e driver carregado.
+- Atualizar o relatório e a estimativa apenas com evidência nova. Manter o histórico do roteiro e marcar a primeira tarefa da próxima sessão.
+- Conferir `git diff --check`, publicar apenas a branch aprovada e comparar o hash remoto com o local. Renovar patch, evidências e hashes da entrega local.
