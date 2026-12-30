@@ -16,44 +16,53 @@ static inline bool eq(const uint8_t *p,const char *s,unsigned n) {
 }
 // Unique native DDI B HDMI record, no USB-C/LSPCON/shared DDC.
 // Fail closed rather than guessing a port for malformed firmware.
-static inline unsigned vbtPin(const uint8_t *v,size_t n) {
-    if(!v || n<48 || !eq(v,"$VBT",4)) return 0;
+struct Route { unsigned pin = 0, limitKHz = 0; };
+static inline Route firmwareRoute(const uint8_t *v,size_t n) {
+    if(!v || n<48 || !eq(v,"$VBT",4)) return {};
     const size_t h=le(v+22,2),sz=le(v+24,2),off=le(v+28,4);
-    if(h<48 || sz<h || sz>n || off<h || off>sz || sz-off<22) return 0;
+    if(h<48 || sz<h || sz>n || off<h || off>sz || sz-off<22) return {};
     const uint8_t *b=v+off;
-    if(!eq(b,"BIOS_DATA_BLOCK ",16)) return 0;
+    if(!eq(b,"BIOS_DATA_BLOCK ",16)) return {};
     unsigned ver=le(b+16,2); size_t bh=le(b+18,2),bs=le(b+20,2);
-    if(ver<216 || ver>256 || bh<22 || bs<bh || bs>sz-off) return 0;
+    if(ver<216 || ver>256 || bh<22 || bs<bh || bs>sz-off) return {};
     for(size_t i=bh;i+3<=bs;) {
-        size_t m=le(b+i+1,2); if(m>bs-i-3) return 0;
+        size_t m=le(b+i+1,2); if(m>bs-i-3) return {};
         if(b[i]==2) {
             const uint8_t *p=b+i+3;
-            if(m<5 || p[4]<38 || p[4]>64 || (m-5)%p[4]) return 0;
+            if(m<5 || p[4]<38 || p[4]>64 || (m-5)%p[4]) return {};
             unsigned pin=0; const uint8_t *chosen=nullptr;
             for(size_t j=5;j<m;j+=p[4]) {
                 const auto *c=p+j; unsigned t=le(c+2,2);
                 if(!(t&2) || (c[16]!=1 && c[16]!=7)) continue; // HDMI-B or DP-B code
                 // Require fixed TMDS only, as in the proven WEX parser.
                 if((t&0x12)!=0x12 || (t&(4|0x1000|0x400|0x20|1)) ||
-                   (c[23]&0x17) || (c[33]&3) || c[19]<1 || c[19]>3) return 0;
+                   (c[23]&0x17) || (c[33]&3) || c[19]<1 || c[19]>3) return {};
                 if(chosen) {
-                    for(unsigned k=0;k<p[4];++k) if(chosen[k]!=c[k]) return 0;
+                    for(unsigned k=0;k<p[4];++k) if(chosen[k]!=c[k]) return {};
                 } else { chosen=c; pin=c[19]; }
             }
-            if(!pin) return 0;
+            if(!pin) return {};
             // Reject another digital child claiming the same DDC wire.
             for(size_t j=5;j<m;j+=p[4]) {
                 const auto *c=p+j; unsigned t=le(c+2,2);
-                if((t&2) && c[19]==pin && c[16]!=1 && c[16]!=7) return 0;
+                if((t&2) && c[19]==pin && c[16]!=1 && c[16]!=7) return {};
             }
-            return pin;
+            // Child byte 7 bits 7:5. The high-rate encodings were
+            // introduced with BDB 249. Zero delegates to the platform.
+            const unsigned code = chosen[7] >> 5;
+            constexpr unsigned limit[] = {0, 297000, 165000, 594000, 340000, 300000};
+            if (code >= 6 || (code >= 3 && ver < 249)) return {};
+            return {pin, limit[code]};
         }
         // MIPI v3+ BDB block size is not the 16-bit size. Refuse unexpected
         // block before general definitions rather than walking past it.
-        if(b[i]==53) return 0;
+        if(b[i]==53) return {};
         i+=3+m;
     }
-    return 0;
+    return {};
+}
+static inline unsigned vbtPin(const uint8_t *v, size_t n) {
+    return firmwareRoute(v, n).pin;
 }
 enum Result : unsigned { OK, NoHPD, Busy, BadPin, Nak, Timeout, InvalidEDID, Removed };
 constexpr uint32_t HPD=0xc4000, HPDB=1u<<17;

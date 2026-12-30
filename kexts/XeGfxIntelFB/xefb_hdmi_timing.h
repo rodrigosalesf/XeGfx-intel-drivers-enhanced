@@ -56,9 +56,8 @@ constexpr uint32_t line(const Mode &m){return (m.ht*8000u+m.khz-1)/m.khz;}
 constexpr unsigned timerUS(unsigned id){return (1000000000u+get(id).millihz/2)/get(id).millihz;}
 constexpr uint32_t link(const Mode &m,bool hdmi){return (hdmi?0x90000000u:0x91000000u)|(m.polarity<<16);}
 // TGL combo-PLL calculation (Linux icl_calc_wrpll and multipliers).
-inline bool pll(unsigned id,uint32_t &c0,uint32_t &c1){
- if(!valid(id))return false;
- const unsigned khz=get(id).khz;
+inline bool pllForClock(unsigned khz,uint32_t &c0,uint32_t &c1){
+ if (!khz || khz > 600000) return false;
  constexpr unsigned ds[]={2,4,6,8,10,12,14,16,18,20,24,28,30,32,36,40,42,44,48,50,52,54,56,60,64,66,68,70,72,76,78,80,84,88,90,92,96,98,100,102,3,5,7,9,15,21};
  unsigned div=0,best=0,diff=~0u;
  for(auto d:ds){unsigned f=khz*5*d;if(f<7998000||f>10000000)continue;unsigned delta=f>8999000?f-8999000:8999000-f;if(delta<diff){diff=delta;div=d;best=f;}}
@@ -79,5 +78,8 @@ inline bool pll(unsigned id,uint32_t &c0,uint32_t &c1){
  c0=uint32_t(fixed>>15)|uint32_t(((fixed&0x7fff)+1)/2)<<10;
  c1=(q<<10)|((q!=1)?(1u<<9):0)|(ke<<6)|(pe<<2);
  return true;
+}
+inline bool pll(unsigned id,uint32_t &c0,uint32_t &c1){
+ return valid(id) && pllForClock(get(id).khz,c0,c1);
 }
 }

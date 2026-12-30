@@ -64,6 +64,22 @@ int main() {
     assert(vbtPin(a.data(),60)==0); a[48+30+19]=0;assert(vbtPin(a.data(),a.size())==0);
     a=vbt();a[48+30+33]=1;assert(vbtPin(a.data(),a.size())==0);
     a=vbt();a[48+30+2]|=4;assert(vbtPin(a.data(),a.size())==0);
+    // Byte 7 combines a level-shifter preset and a versioned TMDS cap.
+    auto v=vbt(); auto *child=v.data()+78;
+    assert(vbtPin(v.data(),v.size())==2);
+    child[7]=3u<<5; // defined only from BDB 249
+    assert(!vbtPin(v.data(),v.size()));
+    v[64]=249;
+    for(unsigned encoding=0;encoding<8;++encoding) {
+        child[7]=uint8_t((encoding<<5)|0x1f);
+        const uint32_t expected[]={0,297000,165000,594000,340000,300000,0,0};
+        const auto route=firmwareRoute(v.data(),v.size());
+        assert(route.pin==(encoding<6?2u:0u) && route.limitKHz==expected[encoding]);
+    }
+    for (uint8_t flag : {1,2,3}) {
+        v=vbt(); v[78+33]=flag;
+        assert(!firmwareRoute(v.data(),v.size()).pin);
+    }
     uint8_t buf[256]={};unsigned n=0;
     Mock ok;assert(edid(ok,2,buf,n)==OK&&n==256&&ok.reads==64&&ok.select==0);
     assert(ok.writes.size()==10 && !ok.held);
