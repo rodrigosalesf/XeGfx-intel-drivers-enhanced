@@ -16,6 +16,7 @@ struct Source {
     Route route;
     unsigned maxKHz, bpc;
     bool scdc, hpd, owned;
+    unsigned refKHz; // verified combo-PLL reference
 };
 struct LinkPlan {
     XeTiming::Mode mode {};
@@ -101,9 +102,12 @@ inline bool allowsUhdUnchecked(const uint8_t *p, unsigned n, const XeTiming::Mod
         return false;
     });
 }
+inline bool supportsSource(const Source &s) {
+    return s.owned && s.hpd && s.transport==Transport::HDMI && s.ddi==1 &&
+           s.route.pin>=1 && s.route.pin<=3 && s.maxKHz && s.bpc==8 && s.refKHz==38400;
+}
 inline LinkPlan plan(const Source &s, const uint8_t *edid, unsigned n) {
-    if (!s.owned || !s.hpd || s.transport != Transport::HDMI || s.ddi != 1 ||
-        !s.route.pin || s.route.pin > 3 || !s.maxKHz || s.bpc != 8) return {};
+    if (!supportsSource(s)) return {};
     const auto sink = sinkLimits(edid,n);
     if (!sink.maxKHz) return {};
     LinkPlan p;

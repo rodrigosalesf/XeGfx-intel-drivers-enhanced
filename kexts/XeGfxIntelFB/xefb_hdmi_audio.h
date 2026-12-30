@@ -70,7 +70,7 @@ inline const Witness *admit(const Endpoint &target, const Witness *rows, unsigne
 inline Payload prepare(const Session &s, const Endpoint &id, const Witness *rows, unsigned count) {
     const auto *p=s.active(id.key);
     const auto *e=s.eld(id.key);
-    if (!p || !e) return {};
+    if (!p || !e || !s.serves(id.key,id.transcoder)) return {};
     const auto *w=admit(id,rows,count);
     if (!w) return {};
     Payload a;

@@ -113,6 +113,7 @@ static void videoTests() {
     src=source(); src.owned=false; check(!choice(),"require current ownership");
     src=source(); src.route.pin=0; check(!choice(),"missing firmware pin");
     src=source(); src.ddi=0; check(!choice(),"never borrow a panel route");
+    src=source(); src.refKHz=19200; check(!choice(),"wrong reference for the combo PLL calculation");
     src=source(); src.bpc=10; check(!choice(),"10 bpc is not RGB 8 bpc");
     src=source();
     for (auto t : {Transport::DP,Transport::USB_C,Transport::EDP,Transport::Unknown}) {
@@ -142,23 +143,23 @@ static void lifecycleTests() {
     check(!hdmi.eld(first) && !hdmi.active(first),"planning alone never publishes audio");
     check(hdmi.configure(first,bus)==ChangeResult::Changed && bus.value==0xa3 && bus.writes==1,"enable and verify scrambling, preserve other bits");
     check(!hdmi.eld(first) && !hdmi.active(first),"wait for link proof after SCDC");
-    check(hdmi.confirm(first,{1,594000,97,true,true,true}) && hdmi.eld(first) &&
+    check(success(hdmi.confirm(first,bus,signalFor(97))) && hdmi.eld(first) &&
           hdmi.eld(first)->bytes[16]==0x11,"active 4K60 publishes A's ELD");
     check(other.configure(second,legacy)==ChangeResult::Unchanged && !legacy.calls &&
-          other.confirm(second,{1,74250,4,true,false,false}) && !other.eld(second),"720p without audio or SCDC");
+          success(other.confirm(second,legacy,signalFor(4))) && !other.eld(second),"720p without audio or SCDC");
     auto mode=hdmi.change(Event::Mode);
     check(!hdmi.eld(first) && !hdmi.active(first) && !hdmi.accept(first,source(),a.b,256),"mode change invalidates old results");
     Source reduced=source(); reduced.maxKHz=300000;
     bus.key=mode;
     check(hdmi.accept(mode,reduced,a.b,256) && hdmi.configure(mode,bus)==ChangeResult::Changed &&
-          bus.value==0xa0 && hdmi.confirm(mode,{1,297000,95,true,false,false}),"clear high-rate state on 4K30");
+          bus.value==0xa0 && success(hdmi.confirm(mode,bus,signalFor(95))),"clear high-rate state on 4K30");
     hdmi.change(Event::Unplug);
     check(!hdmi.eld(mode) && !hdmi.active(mode) && !hdmi.accept(mode,source(),a.b,256),"unplug revokes the old sink");
     check(other.active(second) && other.active(second)->mode.vic==4,"unplug leaves another output alone");
     auto reconnect=hdmi.change(Event::Plug);
     bus.key=reconnect;
     check(hdmi.accept(reconnect,source(),b.b,256) && hdmi.configure(reconnect,bus)==ChangeResult::Unchanged &&
-          hdmi.confirm(reconnect,{1,74250,4,true,false,false}) && !hdmi.eld(reconnect),"A to B revokes audio");
+          success(hdmi.confirm(reconnect,bus,signalFor(4))) && !hdmi.eld(reconnect),"A to B revokes audio");
     hdmi.change(Event::Suspend);
     check(!hdmi.change(Event::Plug).valid() && !hdmi.active(reconnect),"no hotplug publication during suspend");
     auto wake=hdmi.change(Event::Resume);
@@ -172,7 +173,7 @@ static void lifecycleTests() {
         check(hdmi.accept(t,source(),a.b,256),"accepted preflight");
         auto r=hdmi.configure(t,broken);
         check((r==(step==1?ChangeResult::Rejected:ChangeResult::Restored)) && broken.value==0xa0 &&
-              !hdmi.confirm(t,{1,594000,97,true,true,true}) && !hdmi.eld(t),"transfer error prevents commit");
+              !success(hdmi.confirm(t,broken,signalFor(97))) && !hdmi.eld(t),"transfer error prevents commit");
         t=hdmi.change(Event::Plug);
         Bus gone{t}; gone.loseAt=step;
         check(hdmi.accept(t,source(),a.b,256) && hdmi.configure(t,gone)==ChangeResult::Lost &&
@@ -183,25 +184,76 @@ static void lifecycleTests() {
     check(hdmi.accept(t,source(),a.b,256) && hdmi.configure(t,broken)==ChangeResult::RestoreFailed &&
           !hdmi.eld(t),"failed rollback is distinct");
     t=hdmi.change(Event::Plug);
+    auto incorrect=signalFor(97); incorrect.scrambling=false;
     Bus unchanged{t}; unchanged.value=3;
     check(hdmi.accept(t,source(),a.b,256) && hdmi.configure(t,unchanged)==ChangeResult::Unchanged &&
-          !unchanged.writes && !hdmi.confirm(t,{1,594000,97,true,false,true}) &&
+          !unchanged.writes && !success(hdmi.confirm(t,unchanged,incorrect)) &&
           !hdmi.active(t),"readback mismatch prevents activation");
     t=hdmi.change(Event::Plug);
     Source low=source(); low.scdc=false;
+    auto stale=signalFor(95); stale.scrambling=stale.ratio40=true;
     Bus blocked{t};
     check(hdmi.accept(t,low,a.b,256) && hdmi.pending(t)->mode.vic==95 &&
           success(hdmi.configure(t,blocked)) && blocked.calls==0 &&
-          !hdmi.confirm(t,{1,297000,95,true,true,true}),"no SCDC access on a source without it, stale high state refused");
+          !success(hdmi.confirm(t,blocked,stale)),"no SCDC access on a source without it, stale high state refused");
     for (unsigned i=0;i<1000;++i) {
         auto now=hdmi.change(Event::Plug);
         Bus port{now};
         const Sink &s = (i&1) ? a : b;
         check(hdmi.accept(now,source(),s.b,256) && success(hdmi.configure(now,port)) &&
-              hdmi.confirm(now,(i&1)?Observed{1,594000,97,true,true,true}:Observed{1,74250,4,true,false,false}) &&
+              success(hdmi.confirm(now,port,signalFor((i&1)?97:4))) &&
               bool(hdmi.eld(now))==bool(i&1) && !hdmi.eld(t),"repeated A/B plug and removal");
         t=now;
         hdmi.change(Event::Unplug);
+    }
+}
+
+static void signalTests() {
+    using namespace XeHDMI;
+    Sink a;
+    uhd(a);
+    Session s(44);
+    for (unsigned fault=0;fault<17;++fault) {
+        auto t=s.change(Event::Plug);
+        Bus bus{t};
+        check(s.accept(t,source(),a.b,256) && s.configure(t,bus)==ChangeResult::Changed,"prepare 4K60 readback");
+        auto reply=signalFor(97);
+        auto expected=ChangeResult::Restored;
+        // An unrelated bit changed after preparation. Preserve its new value.
+        bus.value=0xb3;
+        switch (fault) {
+        case 0: ++reply.h; break;
+        case 1: ++reply.v; break;
+        case 2: ++reply.ht; break;
+        case 3: ++reply.vt; break;
+        case 4: reply.bpc=10; break;
+        case 5: reply.rgb=XePacket::RgbRange::Full; break;
+        case 6: ++reply.clockKHz; break;
+        case 7: reply.vic=95; break;
+        case 8: reply.ratio40=false; break;
+        case 9: reply.scrambling=false; break;
+        case 10: reply.transcoder=3; break;
+        case 11: reply.ddi=0; break;
+        case 12: reply.hpd=false; expected=ChangeResult::Lost; break;
+        case 13: bus.stale=true; expected=ChangeResult::Lost; break;
+        case 14: bus.value=0xb1; ++reply.ht; expected=ChangeResult::RestoreFailed; break;
+        case 15: bus.faultyRollback=true; ++reply.ht; expected=ChangeResult::RestoreFailed; break;
+        default: bus.loseAt=bus.calls+1; ++reply.ht; expected=ChangeResult::Lost; break;
+        }
+        check(s.confirm(t,bus,reply)==expected && !s.eld(t) && !s.active(t) && !s.pending(t),
+              "a mismatched source cannot publish audio or stale video");
+        if (expected==ChangeResult::Restored)
+            check(bus.writes==2 && bus.value==0xb0,"restore original low bits and preserve concurrent unrelated change");
+        else if (!bus.faultyRollback)
+            check(bus.writes==1,"no restore on another generation or conflicting owned bits");
+        if (!fault) {
+            const auto retry=s.change(Event::Mode);
+            auto lower=source(); lower.maxKHz=340000;
+            bus.key=retry;
+            check(s.accept(retry,lower,a.b,256) && success(s.configure(retry,bus)) &&
+                  success(s.confirm(retry,bus,signalFor(95))) && s.eld(retry) && !s.eld(t),
+                  "fresh lower-bandwidth probe after failed 4K60 readback");
+        }
     }
 }
 
@@ -209,6 +261,7 @@ int main() {
     identityTests();
     videoTests();
     lifecycleTests();
+    signalTests();
     std::printf("HDMI hotplug: %u checks, %u failures\n",checks,failures);
     return failures ? 1 : 0;
 }

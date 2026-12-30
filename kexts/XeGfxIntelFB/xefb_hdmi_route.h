@@ -30,7 +30,7 @@ struct Nodes {
 // the physical pin from the DDI. Reject partial evidence, including a change
 // to the converter selection during the query.
 template<class Reader> Witness discover(const Session &s, Pin p, Reader &io) {
-    auto owns=[&] { return s.eld(p.key) && io.owns(p); };
+    auto owns=[&] { return s.serves(p.key,p.transcoder) && s.eld(p.key) && io.owns(p); };
     if (!p.controller || p.address>=15 || p.ddi!=1 || p.transcoder>=3 ||
         (p.codec>>8)!=0x808628 || !uint8_t(p.codec) || !p.pin || p.pin>127 ||
         !owns()) return {};

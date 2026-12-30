@@ -18,38 +18,47 @@ enum class Event { Plug, Unplug, Mode, Suspend, Resume };
 enum class ChangeResult { Rejected, Lost, Changed, Unchanged, Restored, RestoreFailed };
 inline bool success(ChangeResult r) { return r == ChangeResult::Changed || r == ChangeResult::Unchanged; }
 struct Observed {
-    unsigned ddi, clockKHz, vic;
+    unsigned ddi, transcoder, clockKHz, vic, h, ht, v, vt, bpc;
+    XePacket::RgbRange rgb;
     bool hpd, scrambling, ratio40;
 };
 
-// SCDC TMDS_CONFIG, not the source PLL. Keep the other bits untouched.
-// If the cable changes, even a compensating write would target a new sink.
-template<class Bus> ChangeResult configureSink(Bus &bus, Ticket key, uint8_t bits) {
-    if (!key.valid() || (bits != 3 && bits != 0)) return ChangeResult::Rejected;
-    constexpr unsigned address = 0x54, reg = 0x20;
-    auto read = [&](uint8_t &v) {
-        return bus.owns(key) && bus.read(key,address,reg,v) && bus.owns(key);
-    };
-    auto write = [&](uint8_t v) {
-        return bus.owns(key) && bus.write(key,address,reg,v) && bus.owns(key);
-    };
-    uint8_t before = 0, actual = 0;
-    if (!read(before)) return bus.owns(key) ? ChangeResult::Rejected : ChangeResult::Lost;
-    const uint8_t desired = uint8_t((before & ~3u) | bits);
-    if (before == desired) return ChangeResult::Unchanged;
-    if (write(desired) && read(actual) && actual == desired) return ChangeResult::Changed;
+// SCDC TMDS_CONFIG. The adapter validates ownership inside each operation.
+// A failed transfer may already have changed the sink. Restore only our
+// two bits if they still contain our value, preserving independent changes.
+struct SinkChange {
+    uint8_t original=0, requested=0;
+    bool written=false;
 
-    // The write may have reached the sink even on a transport error.
-    // Re-read first to avoid clobbering a change to unrelated bits.
-    if (read(actual)) {
-        if ((actual & 3) == (before & 3)) return ChangeResult::Restored;
-        if ((actual & 3) == bits) {
-            const uint8_t restore = uint8_t((actual & ~3u) | (before & 3));
-            if (write(restore) && read(actual) && actual == restore) return ChangeResult::Restored;
-        }
+    template<class Bus> static bool read(Bus &bus, Ticket t, uint8_t &v) {
+        return bus.owns(t) && bus.read(t,0x54,0x20,v) && bus.owns(t);
     }
-    return bus.owns(key) ? ChangeResult::RestoreFailed : ChangeResult::Lost;
-}
+    template<class Bus> static bool apply(Bus &bus, Ticket t, uint8_t v) {
+        uint8_t actual=0;
+        return bus.owns(t) && bus.write(t,0x54,0x20,v) && read(bus,t,actual) && actual==v;
+    }
+    template<class Bus> ChangeResult restore(Bus &bus, Ticket t) const {
+        if (!written) return ChangeResult::Rejected;
+        uint8_t actual=0;
+        if (read(bus,t,actual)) {
+            if ((actual&3)==original) return ChangeResult::Restored;
+            if ((actual&3)==requested && apply(bus,t,uint8_t((actual&~3u)|original)))
+                return ChangeResult::Restored;
+        }
+        return bus.owns(t) ? ChangeResult::RestoreFailed : ChangeResult::Lost;
+    }
+    template<class Bus> ChangeResult configure(Bus &bus, Ticket t, uint8_t bits) {
+        if (!t.valid() || (bits!=3 && bits!=0) || written) return ChangeResult::Rejected;
+        uint8_t before=0;
+        if (!read(bus,t,before)) return bus.owns(t) ? ChangeResult::Rejected : ChangeResult::Lost;
+        original=before&3;
+        requested=bits;
+        if (original==bits) return ChangeResult::Unchanged;
+        written=true;
+        if (apply(bus,t,uint8_t((before&~3u)|bits))) return ChangeResult::Changed;
+        return restore(bus,t);
+    }
+};
 
 class Session {
     enum class State { Absent, Probe, Prepared, AwaitSignal, Active, Sleeping, Failed, Exhausted };
@@ -57,11 +66,15 @@ class Session {
     State state_ = State::Absent;
     LinkPlan plan_;
     XeEld::Data eld_;
+    SinkChange sink_;
+    unsigned transcoder_=0;
 
     void clear(State next) {
         state_ = next;
         plan_ = {};
         eld_ = {};
+        sink_ = {};
+        transcoder_ = 0;
     }
     bool in(Ticket t, State state) const {
         return t.valid() && t == current_ && state_ == state;
@@ -117,7 +130,7 @@ public:
     template<class Bus> ChangeResult configure(Ticket t, Bus &bus) {
         if (!in(t,State::Prepared)) return ChangeResult::Rejected;
         ChangeResult r = ChangeResult::Lost;
-        if (bus.owns(t)) r = plan_.useScdc ? configureSink(bus,t,plan_.scdc) : ChangeResult::Unchanged;
+        if (bus.owns(t)) r = plan_.useScdc ? sink_.configure(bus,t,plan_.scdc) : ChangeResult::Unchanged;
         if (!in(t,State::Prepared)) return ChangeResult::Lost;
         if (success(r)) state_ = State::AwaitSignal;
         else clear(State::Failed);
@@ -125,15 +138,28 @@ public:
     }
     // Only the display owner may supply independent source and sink
     // readback. A committed SCDC register is not a live link.
-    bool confirm(Ticket t, const Observed &o) {
-        if (!in(t,State::AwaitSignal)) return false;
-        if (!o.hpd || o.ddi != 1 || o.clockKHz != plan_.mode.khz || o.vic != plan_.mode.vic ||
-            o.scrambling != bool(plan_.scdc & 1) || o.ratio40 != bool(plan_.scdc & 2)) {
+    template<class Bus> ChangeResult confirm(Ticket t, Bus &bus, const Observed &o) {
+        if (!in(t,State::AwaitSignal)) return ChangeResult::Rejected;
+        if (!o.hpd || !bus.owns(t)) {
             clear(State::Failed);
-            return false;
+            return ChangeResult::Lost;
         }
-        state_ = State::Active;
-        return true;
+        const auto &m=plan_.mode;
+        if (o.ddi!=1 || o.transcoder>=3 || o.clockKHz!=m.khz || o.vic!=m.vic ||
+            o.h!=m.h || o.ht!=m.ht || o.v!=m.v || o.vt!=m.vt ||
+            o.bpc!=8 || o.rgb!=plan_.rgb || o.scrambling!=bool(plan_.scdc&1) ||
+            o.ratio40!=bool(plan_.scdc&2)) {
+            const auto r=sink_.restore(bus,t);
+            if (!in(t,State::AwaitSignal)) return ChangeResult::Lost;
+            clear(State::Failed);
+            return r;
+        }
+        transcoder_=o.transcoder;
+        state_=State::Active;
+        return ChangeResult::Changed;
+    }
+    bool serves(Ticket t, unsigned transcoder) const {
+        return in(t,State::Active) && transcoder_==transcoder;
     }
     const LinkPlan *active(Ticket t) const { return in(t,State::Active) ? &plan_ : nullptr; }
     const XeEld::Data *eld(Ticket t) const { return active(t) && eld_.len ? &eld_ : nullptr; }

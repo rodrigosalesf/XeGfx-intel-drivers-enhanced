@@ -9,9 +9,8 @@ static Ticket connect(Session &s, const Sink &a, unsigned clock=594000, unsigned
     Source x=source();
     x.maxKHz=clock;
     Bus b{t};
-    const bool high=clock>340000;
     check(s.accept(t,x,a.b,256) && success(s.configure(t,b)) &&
-          s.confirm(t,{1,clock,vic,true,high,high}),"confirm link before audio");
+          success(s.confirm(t,b,signalFor(vic))),"confirm link before audio");
     return t;
 }
 static Endpoint endpoint(Ticket t) {
@@ -57,6 +56,7 @@ static void admissions() {
     r.id.codec=id.codec=0x10ec0256; reject("analog codec");
     r.id.address=id.address=15; reject("broadcast codec address");
     r.id.ddi=id.ddi=0; reject("internal panel");
+    r.id.transcoder=id.transcoder=0; reject("different pipe on the same wire");
     r.id.pin=id.pin=0; reject("unidentified pin");
     r.id.converter=id.converter=6; reject("pin is not a converter");
     r.selected=3; reject("wrong connection select");

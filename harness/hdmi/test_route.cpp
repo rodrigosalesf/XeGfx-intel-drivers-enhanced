@@ -49,7 +49,7 @@ int main() {
     auto scan=[&]{ return discover(session,pin,r); };
     check(!scan().live && !r.calls,"no HDA access until link and audio evidence");
     check(session.accept(key,source(),a.b,256) && success(session.configure(key,link)) &&
-          session.confirm(key,{1,594000,97,true,true,true}),"selected display");
+          success(session.confirm(key,link,signalFor(97))),"selected display");
     auto w=scan();
     const auto total=r.calls;
     check(w.live && w.id.converter==4 && w.selected==4 && r.pcmOwner==1 &&
@@ -103,6 +103,9 @@ int main() {
     r.pcm=0x20020; reject("48 kHz unavailable");
     r.pcm=0x40040; reject("16 bits unavailable");
     auto other=pin;
+    other.transcoder=2;
+    check(!discover(session,other,r).live && !r.calls,"no codec traffic on another display pipe");
+    other=pin;
     other.address=15;
     check(!discover(session,other,r).live && !r.calls,"never scan a broadcast address");
     session.change(Event::Suspend);

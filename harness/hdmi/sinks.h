@@ -33,7 +33,18 @@ struct Sink {
     }
 };
 static XeHDMI::Source source() {
-    return {XeHDMI::Transport::HDMI, 1, {2, 594000}, 600000, 8, true, true, true};
+    return {XeHDMI::Transport::HDMI, 1, {2, 594000}, 600000, 8, true, true, true, 38400};
+}
+// Values from an independently observed source, never from LinkPlan.
+static XeHDMI::Observed signalFor(unsigned vic) {
+    using XePacket::RgbRange;
+    switch (vic) {
+    case 97: return {1,1,594000,97,3840,4400,2160,2250,8,RgbRange::Limited,true,true,true};
+    case 95: return {1,1,297000,95,3840,4400,2160,2250,8,RgbRange::Limited,true,false,false};
+    case 16: return {1,1,148500,16,1920,2200,1080,1125,8,RgbRange::Limited,true,false,false};
+    case 4: return {1,1,74250,4,1280,1650,720,750,8,RgbRange::Limited,true,false,false};
+    default: return {};
+    }
 }
 static void uhd(Sink &sink) {
     auto *c = sink.cta();
