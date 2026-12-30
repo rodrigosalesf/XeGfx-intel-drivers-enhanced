@@ -139,3 +139,12 @@ verify the loaded images. Document what the test cannot prove.
 The interface follows [WhateverXe-Enhanced's runner](https://github.com/rodrigosalesf/WhateverXe-Enhanced/blob/d0065a4eeb30aa97c4c4746b271c9255458bb317/tools/test.py)
 and [contract maintenance rules](https://github.com/rodrigosalesf/WhateverXe-Enhanced/blob/d0065a4eeb30aa97c4c4746b271c9255458bb317/tests/README.md).
 The registry, process supervisor and job checks here are specific to XeGfx.
+
+### Display 13 scaling
+
+Run `xifb_sim` and the `xifb_*` host contracts together with `k5_scaled`.
+The 46A3 fixture uses a 1920 × 1080 panel with totals of 2250 × 1132.
+The 2560 × 1440 and 2880 × 1620 modes describe desktop buffers.
+The panel timing stays fixed. The tests also reject oversized modes and
+detect missing SAGV updates, clock drift and missing cursor restoration.
+These checks exercise a model. Physical scaling still needs a separate boot.

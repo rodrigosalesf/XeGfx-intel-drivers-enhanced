@@ -7,6 +7,43 @@
 #include "xifb_wm.h"
 
 namespace XifbHiDPI13 {
+// ADL-P/H/N and RPL-P/H/U, from the i915 display 13 device lists.
+// Explicitly leave ADL-S/RPL-S and unrecognized IDs on the old path.
+static inline bool knownDevice(uint16_t id)
+{
+    switch (id) {
+        case 0x4626: case 0x4628: case 0x462a: case 0x46a0: case 0x46a1: case 0x46a2:
+        case 0x46a3: case 0x46a6: case 0x46a8: case 0x46aa:
+        case 0x46b0: case 0x46b1: case 0x46b2: case 0x46b3:
+        case 0x46c0: case 0x46c1: case 0x46c2: case 0x46c3:
+        case 0x46d0: case 0x46d1: case 0x46d2: case 0x46d3: case 0x46d4:
+        case 0xa720: case 0xa721: case 0xa7a0: case 0xa7a1: case 0xa7a8:
+        case 0xa7a9: case 0xa7aa: case 0xa7ab: case 0xa7ac: case 0xa7ad:
+            return true;
+        default: return false;
+    }
+}
+
+// Read-only subset of adlp_cdclk_table. The low step divides the VCO
+// by three, not two. Independently check the clock reported in CDCLK_CTL.
+static inline uint32_t fixedClock(uint32_t dssm, uint32_t pll, uint32_t ctl)
+{
+    if ((pll >> 30) != 3) return 0;
+    const uint32_t ref = xifbCdclkRef(dssm), ratio = pll & 0xffu;
+    const uint32_t div = (ctl >> 22) & 3u;
+    static const uint8_t ratios[3][5] = {
+        {22, 16, 26, 46, 54}, {27, 20, 32, 58, 68}, {14, 10, 16, 29, 34}
+    };
+    if (!ref || div > 1) return 0;
+    const unsigned row = ref == 24000 ? 0 : ref == 19200 ? 1 : 2;
+    for (unsigned i = 0; i < 5; ++i) {
+        if (ratio != ratios[row][i] || div != (i == 0 ? 1u : 0u)) continue;
+        const uint32_t khz = ref * ratio / (div ? 3 : 2);
+        return (ctl & 0x7ffu) == xifbCdclkDecimal(khz) ? khz : 0;
+    }
+    return 0;
+}
+
 struct Panel {
     uint32_t width, height, htotal, pixelKHz, cdclkKHz;
     uint32_t planeBlocks, cursorBlocks;  // disjoint shares, in 512-byte blocks

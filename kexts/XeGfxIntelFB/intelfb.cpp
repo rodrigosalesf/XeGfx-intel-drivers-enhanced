@@ -180,6 +180,7 @@ static bool xifbReadEdid(uint8_t *edid, int *len)
 }
 #include "xifb_vbt.h"
 #include "xifb_wm.h"
+#include "xifb_hidpi13.h"
 #include "xifb_auxbl.h"
 #include "xifb_mux.h"
 #include "xifb_mux_acpi.h"
@@ -483,6 +484,7 @@ static uint32_t xifbPhase(uint32_t src, uint32_t dst)
 #define XIFB_CLKREQ      0x101038                    // CLKREQ_POLICY, bit 1: MEM_UP_OVRD
 #define XIFB_DCPR2       0x46434                     // CHICKEN_DCPR_2, bits 27:24
 #define XIFB_P1_WM0      0x70240
+#define XIFB_P1_SAGV     0x70258
 #define XIFB_PIPE_STATUS 0x70058                     // bit 31: the pipe ran out of data (sticky, written back to clear)
 #define XIFB_PCODE_CTL   0x138124
 #define XIFB_PCODE_DATA  0x138128
@@ -1972,6 +1974,8 @@ private:
     IOReturn modeSet(uint32_t m) {
         const uint32_t old = fMode;
         if (m == old) return kIOReturnSuccess;
+        if (fBig && fFixed13 && fSize[m >> 4].w > fSize[0].w &&
+            (!fPlan13[m >> 4].count || !fixedLayout13())) return kIOReturnNotReady;
         if (fBig && !bigShow()) return kIOReturnNotReady;
         scanoutHold(true, "a mode change");
         // the clock goes up before the larger picture and down after it, with the panel off
@@ -2016,7 +2020,30 @@ private:
     // XeGfx can map it in the GGTT (or, where XeGfx does not run, once WindowServer is up: the GGTT is then nobody's).
     IOBufferMemoryDescriptor *fBig = nullptr; IODeviceMemory *fBigDev = nullptr; uint32_t fBigPitch = 0, fBigOff = 0; bool fBigUp = false, fBigOwn = false;
     uint32_t fCdKhz = 0, fCdBase = 0, fCdRef = 0; int fCdErr = 0;
+    bool fFixed13 = false;
+    XifbHiDPI13::Plan fPlan13[XIFB_MAX_SIZES] = {};
+    XifbHiDPI13::Pair fSagvWas = {};
+    bool fixedLayout13() {
+        // A single uncompressed, unrotated, linear XRGB8888 primary.
+        // Do not repurpose a transition watermark owned by firmware.
+        const uint32_t plane = rd(XIFB_P1_CTL);
+        if ((plane & (0x8f800000u | (1u << 15) | (7u << 10) | (1u << 8) | (1u << 4) | 3u)) != 0x84000000u ||
+            (rd(XIFB_P1_CTL + 0x100) >> 31) || fWmLevels != 6 || !fSagvUs || !fCdBase ||
+            (rd(XIFB_P1_SAGV + 4) | rd(XIFB_CUR_SAGV + 4) | rd(0x70268) | rd(0x70168)) >> 31 ||
+            XifbHiDPI13::fixedClock(rd(0x51004), rd(0x46070), rd(0x46000)) != fCdBase) return false;
+        if (fDdbLast >= 2048 || fDdbLast < fDdbStart + fCurBlocks) return false;
+        const uint32_t last = fDdbLast - (fCurDdb ? fCurBlocks : 0);
+        if ((rd(XIFB_P1_BUF) & 0x0fff0fffu) != ((last << 16) | fDdbStart)) return false;
+        return !fCurDdb || (rd(XIFB_CUR_BUF) & 0x0fff0fffu) == ((fDdbLast << 16) | (last + 1u));
+    }
+    bool plan13(uint32_t w, uint32_t h, unsigned index) {
+        XifbHiDPI13::Panel p = { fSize[0].w, fSize[0].h, fT[NVK5_T_HTOT], (fT[NVK5_T_PCLK] + 999u) / 1000,
+            fCdBase, fDdbLast + 1u - fDdbStart - fCurBlocks, fCurBlocks, {}, fSagvUs };
+        for (unsigned i = 0; i < 6; ++i) p.latencyUs[i] = fLat[i];
+        return XifbHiDPI13::plan(p, w, h, fPlan13[index]);
+    }
     uint32_t cdNeed(uint32_t m) const {
+        if (fFixed13) return fCdBase;
         const uint32_t w = fSize[m >> 4].w, h = fSize[m >> 4].h;
         if (w <= fSize[0].w) return fCdBase;
         const XifbCdclk c = xifbCdclkFor(fCdRef, (xifbPixelRate(fT[NVK5_T_PCLK] / 1000, w, h, fSize[0].w, fSize[0].h) + 1) / 2);
@@ -2045,9 +2072,18 @@ private:
         if (big) {
             if (!fWm0P) { fWm0CWas = rd(XIFB_CUR_WM0); fWmTopBase = fWmTop; bcopy(fWmP, fWmPBase, sizeof fWmP); bcopy(fWmC, fWmCBase, sizeof fWmC); }
             uint32_t p[XIFB_WM_LEVELS] = {}, c[XIFB_WM_LEVELS] = {};
-            const unsigned n = wmLevels(w, h, p, c);                   // offered only with level 0 at least
+            unsigned n;
+            if (fFixed13) {
+                const XifbHiDPI13::Plan &plan = fPlan13[m >> 4];
+                n = plan.count;
+                for (unsigned i = 0; i < n; ++i) { p[i] = plan.levels[i].plane; c[i] = plan.levels[i].cursor; }
+                if (!fWm0P) fSagvWas = {rd(XIFB_P1_SAGV), rd(XIFB_CUR_SAGV)};
+                wr(XIFB_P1_SAGV, plan.sagv.plane);
+                wr(XIFB_CUR_SAGV, plan.sagv.cursor);
+            } else n = wmLevels(w, h, p, c);                   // offered only with level 0 at least
             bcopy(p, fWmP, sizeof p); bcopy(c, fWmC, sizeof c); fWmTop = n ? n - 1 : 0; fWm0P = p[0]; fWm0C = c[0];
         } else {
+            if (fFixed13) { wr(XIFB_P1_SAGV, fSagvWas.plane); wr(XIFB_CUR_SAGV, fSagvWas.cursor); }
             bcopy(fWmPBase, fWmP, sizeof fWmP); bcopy(fWmCBase, fWmC, sizeof fWmC); fWmTop = fWmTopBase; fWm0P = 0; fWm0C = 0;
         }
         wr(XIFB_CUR_WM0, big ? fWm0C : fWm0CWas); wr(XIFB_P1_WM0, big ? fWm0P : fWmFw[0]);
@@ -2057,7 +2093,7 @@ private:
     // The display clock, with the panel, its transcoder and the DC states off (i915 bxt_set_cdclk without crawl): the
     // power controller is told first and given the voltage level last. False, and the old clock, when it does not answer.
     bool cdSet(uint32_t khz) {
-        if (khz == fCdKhz || !fPowerLock) return khz == fCdKhz;
+        if (fFixed13 || khz == fCdKhz || !fPowerLock) return khz == fCdKhz;
         const XifbCdclk t = khz == fCdBase ? XifbCdclk { khz, khz * 2 / fCdRef, khz <= 312000 ? 0u : khz <= 326400 ? 1u : khz <= 556800 ? 2u : 3u }
                                            : xifbCdclkFor(fCdRef, khz);
         if (!t.ratio || t.khz != khz) return false;
@@ -2098,9 +2134,13 @@ private:
         if (!PE_parse_boot_argn("xeintelfbhidpi", &on, sizeof on) || !on || !fSizes) return;
         gHidpiNative = !(on & 2);
         const uint32_t pll = rd(0x46070), ctl = rd(0x46000), W = fSize[0].w, H = fSize[0].h;
-        fCdRef = xifbCdclkRef(rd(0x51004)); fCdBase = fCdKhz = fCdRef * (pll & 0xffu) / 2;
-        if (!isDisplay12() || (fDevice & 0xff00) == 0x4c00 || !fWmTop || !fCurReady || !panelCapable()) { note("XeFBHiDPI", "off: display not supported"); return; }
-        if (!fCdRef || (pll >> 30) != 3 || (ctl & (3u << 22)) || (ctl & 0x7ffu) != xifbCdclkDecimal(fCdBase)) {
+        const uint32_t dssm = rd(0x51004);
+        fFixed13 = isDisplay13() && XifbHiDPI13::knownDevice(fDevice);
+        fCdRef = xifbCdclkRef(dssm);
+        fCdBase = fCdKhz = fFixed13 ? XifbHiDPI13::fixedClock(dssm, pll, ctl) : fCdRef * (pll & 0xffu) / 2;
+        if ((!isDisplay12() && !fFixed13) || (fDevice & 0xff00) == 0x4c00 || !fWmTop || !fCurReady || !panelCapable()) { note("XeFBHiDPI", "off: display not supported"); return; }
+        if (fFixed13 && !fixedLayout13()) { note("XeFBHiDPI", "off: fixed clock or buffer layout not qualified"); return; }
+        if (!fFixed13 && (!fCdRef || (pll >> 30) != 3 || (ctl & (3u << 22)) || (ctl & 0x7ffu) != xifbCdclkDecimal(fCdBase))) {
             note("XeFBHiDPI", "off: display clock not as expected (%08x %08x %08x)", pll, ctl, rd(0x51004)); return;
         }
         static const uint8_t twelfths[] = { 24, 21, 20, 18, 16 };      // of the panel: 2, 1.75, 1.67, 1.5 and 1.33 times
@@ -2110,7 +2150,9 @@ private:
             uint32_t p[XIFB_WM_LEVELS], c[XIFB_WM_LEVELS];
             if (W * twelfths[i] % 12 || H * twelfths[i] % 12 || (w & 15) || (h & 1) || w > 5120 || h > 4096) continue;
             const uint32_t rate = xifbPixelRate(fT[NVK5_T_PCLK] / 1000, w, h, W, H);
-            if (!xifbCdclkFor(fCdRef, (rate + 1) / 2).ratio || !wmLevels(w, h, p, c)) continue;
+            if (fFixed13) {
+                if (!plan13(w, h, n)) continue;
+            } else if (!xifbCdclkFor(fCdRef, (rate + 1) / 2).ratio || !wmLevels(w, h, p, c)) continue;
             fSize[n].w = (uint16_t)w; fSize[n++].h = (uint16_t)h;
             if (w > mw) { mw = w; mh = h; }
         }
@@ -2118,9 +2160,10 @@ private:
         const uint64_t bytes = ((uint64_t)mw * 4 * mh + 0x3fff) & ~0x3fffull;
         fBig = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache,
                                                                 bytes, 0x7ffffff000ull);
-        IOByteCount len = 0; const addr64_t pa = fBig && fBig->prepare() == kIOReturnSuccess ? fBig->getPhysicalSegment(0, &len, kIOMemoryMapperNone) : 0;
+        const bool prepared = fBig && fBig->prepare() == kIOReturnSuccess;
+        IOByteCount len = 0; const addr64_t pa = prepared ? fBig->getPhysicalSegment(0, &len, kIOMemoryMapperNone) : 0;
         if (pa && !(pa & 0xfff) && len >= bytes) fBigDev = IODeviceMemory::withRange(pa, bytes);
-        if (!fBigDev) { if (fBig) fBig->release(); fBig = nullptr; note("XeFBHiDPI", "off: no %llu MB in one piece", (unsigned long long)(bytes >> 20)); return; }
+        if (!fBigDev) { if (prepared) fBig->complete(); if (fBig) fBig->release(); fBig = nullptr; note("XeFBHiDPI", "off: no %llu MB in one piece", (unsigned long long)(bytes >> 20)); return; }
         fBigPitch = mw * 4;
         note("XeFBHiDPI", "%u larger sizes up to %ux%u, %llu MB, clock now %u kHz", n - fSizes, mw, mh, (unsigned long long)(bytes >> 20), fCdBase);
         fSizes = n;

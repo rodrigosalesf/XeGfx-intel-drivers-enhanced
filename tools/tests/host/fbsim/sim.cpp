@@ -102,6 +102,8 @@ static void boot() {
     hw().edid = makeEdid(*M);
     if (opt["corrupt"]) hw().edid.back() ^= 1;
     hw().boot(*M, bar);
+    if (opt["invalidClock"]) hw().r(0x46000) ^= 1;
+    if (opt["transition"]) hw().r(0x7025c) |= 1u << 31;
     const uint64_t bytes = (uint64_t)M->w * 4 * M->h; Phys *gop = physNew(bytes, 0x4000000000ull);
     for (uint64_t i = 0; i < bytes; i += 4096) pte(0)[i >> 12] = (gop->pa + i) | 1;
     services()["XeGfxResident"] = new FakeXe;
@@ -149,15 +151,55 @@ static void sleepOnce(Way w, const std::string &name) {
 }
 static void modes() {
     std::vector<IODisplayModeID> ids(fb->getDisplayModeCount()); fb->getDisplayModes(ids.data()); IODisplayModeID was; IOIndex d; fb->getCurrentDisplayMode(&was, &d);
+    if (opt.count("expect_maxw")) {
+        unsigned top = 0;
+        for (auto id : ids) {
+            IODisplayModeInformation info{};
+            if (fb->getInformationForDisplayMode(id, &info)) fault("missing advertised mode");
+            if (info.nominalWidth > top) top = info.nominalWidth;
+        }
+        if (top != (unsigned)opt["expect_maxw"])
+            fault(str("widest desktop %u, expected %u", top, (unsigned)opt["expect_maxw"]));
+    }
+    const uint32_t planeSagv = G(0x70258), curSagv = G(0x70158), clock = G(0x46000), pll = G(0x46070);
+    unsigned seen = 0;
     ids.push_back(was);
     for (IODisplayModeID id : ids) {
         IODisplayModeInformation in; IOPixelInformation pi; fb->getInformationForDisplayMode(id, &in); fb->getPixelInformation(id, 0, kIOFBSystemAperture, &pi);
         const int hz = (int)((in.refreshRate + 0x8000) >> 16);
         step(str("mode %ux%u at %d Hz", (unsigned)in.nominalWidth, (unsigned)in.nominalHeight, hz));
+        if (opt["check13"] && in.nominalWidth > M->w) {
+            // The clock or cursor share can change after the catalogue was
+            // published. A refused switch must leave the old picture intact.
+            for (uint32_t o : {0x46000u, 0x7017cu, 0x7027cu, 0x7025cu, 0x70180u}) {
+                const uint32_t initial = G(o);
+                hw().r(o) ^= o == 0x7025c ? 1u << 31 : o == 0x70180 ? 1u << 15 : 1u;
+                const auto before = settings();
+                if (fb->setDisplayMode(id, 0) != kIOReturnNotReady || before != settings())
+                    fault(str("mode consumed a changed layout at %05x", o));
+                hw().r(o) = initial;
+            }
+        }
         if (const IOReturn e = fb->setDisplayMode(id, 0)) { fault(str("the mode is refused: %x", e)); continue; }
         wsaa(kIOWSAA_Accelerated); picture(pi.activeWidth, pi.activeHeight, hz); use(); picture(pi.activeWidth, pi.activeHeight, hz);
+        if (opt["check13"]) {
+            if (clock != G(0x46000) || pll != G(0x46070)) fault("fixed clock changed");
+            if (in.nominalWidth == 2880 || in.nominalWidth == 2560) {
+                // 38 us with 2250 clocks per line needs 6 or 5 full lines.
+                // 24 or 21 plane blocks per line, three for the cursor.
+                const bool large = in.nominalWidth == 2880;
+                const uint32_t plane = large ? 0x80018091 : 0x8001406a;
+                const uint32_t cursor = large ? 0x80018013 : 0x80014010;
+                if (G(0x70258) != plane || G(0x70240) != plane ||
+                    G(0x70158) != cursor || G(0x70140) != cursor)
+                    fault(str("WM0/SAGV mismatch: %x %x %x %x", G(0x70240), G(0x70258), G(0x70140), G(0x70158)));
+                seen |= large ? 1 : 2;
+            } else if (G(0x70258) != planeSagv || G(0x70158) != curSagv)
+                fault("native SAGV watermarks not restored");
+        }
         if (opt["modesleep"]) sleepOnce(opt["modesleep"] == 3 ? S3 : opt["modesleep"] == 2 ? KEEPS : DISPLAY, sim().phase + ", sleep");
     }
+    if (opt["check13"] && seen != 3) fault("missing 2560x1440 or 2880x1620");
 }
 static void light() {
     step("brightness"); uintptr_t v = 0;

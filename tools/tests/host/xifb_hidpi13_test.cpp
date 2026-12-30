@@ -16,6 +16,27 @@ static void reject(const Panel &p, uint32_t w = 3024, uint32_t h = 2016)
 
 int main()
 {
+    // The low ADL-P step uses the CD2X 1.5 divider. A /2-only
+    // decoder would overstate the available clock by fifty percent.
+    assert(fixedClock(0x40000000, 0xc000000e, 0x00780164) == 179200);
+    assert(fixedClock(0x20000000, 0xc000001b, 0x00780158) == 172800);
+    assert(fixedClock(0, 0xc0000016, 0x0078015e) == 176000);
+    assert(fixedClock(0x40000000, 0xc0000010, 0x00380264) == 307200);
+    assert(!fixedClock(0x40000000, 0xc000000e, 0x00380164));
+    assert(!fixedClock(0x40000000, 0xc000000e, 0x00780165));
+    assert(!fixedClock(0x40000000, 0x8000000e, 0x00780164));
+    assert(!fixedClock(0x60000000, 0xc000000e, 0x00780164));
+    assert(!fixedClock(0x40000000, 0xc0000010, 0x00b80264));
+    assert(knownDevice(0x46a3) && knownDevice(0x46a6) && knownDevice(0x46a8));
+    assert(knownDevice(0xa7a0) && knownDevice(0xa7a1) && knownDevice(0x46d1));
+    assert(!knownDevice(0x9a49) && !knownDevice(0xa78b) && !knownDevice(0x46ff));
+    const Panel acer{1920, 1080, 2250, 152840, 179200, 2012, 36, {3, 54, 83, 102, 147, 147}, 35};
+    Plan actual{};
+    assert(plan(acer, 2880, 1620, actual) && actual.minCdclkKHz == 171945);
+    assert(plan(acer, 2560, 1440, actual) && actual.minCdclkKHz == 135858);
+    reject(acer, 3200, 1800);
+    reject(acer, 3840, 2160);
+
     const Panel base{2520, 1680, 2700, 417960, 307200, 1970, 78,
                      {3, 54, 83, 102, 147, 147}, 35};
     Plan r{};

@@ -4,6 +4,10 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Wired opt-in Display 13 HiDPI modes into IntelFB. Check the clock, plane
+  layout and buffer budget before switching. Restore plane and cursor
+  watermarks, including SAGV, on return to native mode. Simulator coverage
+  includes the 46A3 panel. Physical mode changes remain unqualified.
 - Added connection-owned WindowServer surface marks (`xegfxsurfsync=1`).
   A timeout skips the frame. Full tables refuse new marks without evicting
   a pending producer. The plugin waits locally after a refusal.

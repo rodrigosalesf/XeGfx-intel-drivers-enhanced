@@ -51,6 +51,18 @@ done; wait
 one acer46a3 start xegfxaci=1 -xegfx-adlp-visual-st1 +expect_misc=0x01800154 & N=$((N + 1))
 one lat7430 start -xegfx-adlp-visual +expect_misc=0 & N=$((N + 1))
 wait
+# Display 13 never raises the firmware clock. Test both new sizes, rollback,
+# level 0 and separate SAGV settings before and after panel / system sleep.
+one acer46a3 modes +expect_maxw=1920 & N=$((N + 1))
+one acer46a3 modes xeintelfbhidpi=1 +invalidClock=1 +expect_maxw=1920 & N=$((N + 1))
+one acer46a3 modes xeintelfbhidpi=1 +transition=1 +expect_maxw=1920 & N=$((N + 1))
+wait
+for v in 1 3; do
+    one acer46a3 modes "$ALL" xeintelfbhidpi=1 -xegfx-adlp-visual +check13=1 +expect_maxw=2880 +expect_misc=0x01800150 +modesleep=$v &
+    N=$((N + 1))
+done
+one xps9320 modes "$ALL" xeintelfbhidpi=1 +expect_maxw=2880 & N=$((N + 1))
+wait
 # this project's own laptop, as it runs: self refresh, DC6, DC9, 4K scaled down
 G=$P=0x3d019
 for c in sleep light s3 panel "modes xeintelfbhidpi=1" "modes xeintelfbhidpi=1 +modesleep=2" "modes +modesleep=1" "sleep -xefbsleep xeintelfbhidpi=1"; do one g15 $c $G & N=$((N + 1)); done; wait
@@ -78,5 +90,8 @@ plant wells-at-once 's/for \(unsigned i = 4; i > 0; i--\) \{/for (unsigned i = 0
 plant no-training 's/const bool trained = linkTrain\(\);/const bool trained = true;/' g15 panel &
 plant pwm-period 's/xifbPwmRestore\(lost, fSeqKept, fBlCtl\)/0u/' xps9320 s3 $ALL &
 plant no-backlight 's/wr\(0xc7204, rd\(0xc7204\) \| 4u\);$/;/' xps9320 sleep $P=0x8000 & wait
+plant no-sagv 's/wr\(XIFB_P1_SAGV, plan.sagv.plane\);/;/' acer46a3 modes xeintelfbhidpi=1 +check13=1 &
+plant no-cursor-restore 's/wr\(XIFB_CUR_SAGV, fSagvWas.cursor\);/;/' acer46a3 modes xeintelfbhidpi=1 +check13=1 &
+plant fixed-clock-drift 's/!fPlan13\[m >> 4\].count \|\| !fixedLayout13\(\)/!fPlan13[m >> 4].count/' acer46a3 modes xeintelfbhidpi=1 +check13=1 & wait
 ls "$T"/p.*.bad > /dev/null 2>&1 && bad=$((bad + 1))
 [ $bad = 0 ] && echo "all ok" || { echo FAILED; exit 1; }
