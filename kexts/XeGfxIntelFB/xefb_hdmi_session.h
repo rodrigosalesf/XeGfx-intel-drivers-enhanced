@@ -60,6 +60,13 @@ struct SinkChange {
     }
 };
 
+enum class ProbeResult { Prepared, Rejected, Lost, TransferFailed, TooLarge, Malformed, Changed, Unsupported };
+// One combined transaction. Segment address 0 means omit the segment
+// pointer entirely, including on the final recheck of the base block.
+struct EdidRead {
+    unsigned pin, segmentAddress, segment, address, offset, length;
+};
+
 class Session {
     enum class State { Absent, Probe, Prepared, AwaitSignal, Active, Sleeping, Failed, Exhausted };
     Ticket current_;
@@ -123,6 +130,40 @@ public:
         XeEld::forStream(edid,n,eld_);
         state_ = State::Prepared;
         return true;
+    }
+    // Reader must own DDC, revalidate HPD and enforce a transfer timeout
+    // for each request. Scratch belongs to the caller, outside the kernel
+    // stack. Never publish a prefix, including when the last read fails.
+    template<class Reader, size_t N>
+    ProbeResult probe(Ticket t, Source src, Reader &reader, uint8_t (&scratch)[N]) {
+        static_assert(N>=128 && N%128==0 && N<=32768, "whole EDID blocks only");
+        auto finish=[&](ProbeResult status) {
+            for (auto &byte:scratch) byte=0;
+            if (in(t,State::Probe)) clear(State::Failed);
+            return status;
+        };
+        if (!in(t,State::Probe) || !supportsSource(src)) return finish(ProbeResult::Rejected);
+        auto owned=[&]{ return in(t,State::Probe) && reader.owns(t); };
+        unsigned count=1;
+        uint8_t recheck[128]={};
+        for (unsigned i=0; i<=count; ++i) {
+            const unsigned block=i==count?0:i;
+            const EdidRead q{src.route.pin,block>=2?0x30u:0u,block/2,0x50,(block&1)*128,128};
+            uint8_t *dest=i==count?recheck:scratch+128*i;
+            if (!owned()) return finish(ProbeResult::Lost);
+            const bool ok=reader.transfer(t,q,dest);
+            if (!owned()) return finish(ProbeResult::Lost);
+            if (!ok) return finish(ProbeResult::TransferFailed);
+            if (!checkedBlock(dest,!block)) return finish(ProbeResult::Malformed);
+            if (!i) {
+                if (scratch[18]!=1 || !(scratch[20]&0x80)) return finish(ProbeResult::Malformed);
+                count=unsigned(scratch[126])+1;
+                if (count>N/128) return finish(ProbeResult::TooLarge);
+            }
+        }
+        for (unsigned j=0; j<128; ++j)
+            if (scratch[j]!=recheck[j]) return finish(ProbeResult::Changed);
+        return finish(accept(t,src,scratch,128*count) ? ProbeResult::Prepared : ProbeResult::Unsupported);
     }
     const LinkPlan *pending(Ticket t) const {
         return in(t,State::Prepared) || in(t,State::AwaitSignal) ? &plan_ : nullptr;

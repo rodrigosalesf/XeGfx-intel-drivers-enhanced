@@ -29,6 +29,7 @@ HDMI_CASES = {
     'hotplug': 'HDMI hotplug:',
     'audio': 'HDMI audio:',
     'route': 'HDMI route:',
+    'segments': 'HDMI E-DDC:',
 }
 HOST = {
     'panel_depth': 'tools/tests/host/panel_depth.cpp',
