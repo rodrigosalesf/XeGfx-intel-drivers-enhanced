@@ -73,8 +73,24 @@ inline SinkLimits sinkLimits(const uint8_t *edid, unsigned n) {
     return {forumKHz ? forumKHz : legacyKHz, scdc};
 }
 
-// A 4:2:0-only data block is not evidence of 8-bit RGB support.
+// A Y420VDB explicitly excludes RGB, even if a different descriptor
+// contradicts it. A Y420 capability map (tag 0x0f) merely adds an option.
+inline bool only420Unchecked(const uint8_t *p, unsigned n, unsigned vic) {
+    return vic && XeModes::anyCtaUnchecked(p,n,[&](const uint8_t *c) {
+        for (unsigned i=4; i<c[2];) {
+            const unsigned tag=c[i]>>5, len=c[i]&31;
+            ++i;
+            if (tag==7 && len && c[i]==0x0e) {
+                for (unsigned j=1; j<len; ++j)
+                    if (c[i+j]==vic) return true;
+            }
+            i+=len;
+        }
+        return false;
+    });
+}
 inline bool allowsUhdUnchecked(const uint8_t *p, unsigned n, const XeTiming::Mode &m) {
+    if (only420Unchecked(p,n,m.vic)) return false;
     if (XeModes::ctaVicUnchecked(p,n,m.vic)) return true;
     for (unsigned i = 54; i <= 108; i += 18)
         if (XeModes::dtdMode(p+i,m)) return true;
@@ -103,7 +119,8 @@ inline LinkPlan plan(const Source &s, const uint8_t *edid, unsigned n) {
     } else {
         uint64_t mask = XeModes::advertised(edid,n);
         for (unsigned id = 1; id <= XeTiming::Count; ++id)
-            if (XeTiming::get(id).khz > p.budgetKHz) mask &= ~(1ull << (id-1));
+            if (XeTiming::get(id).khz > p.budgetKHz ||
+                only420Unchecked(edid,n,XeTiming::get(id).vic)) mask &= ~(1ull << (id-1));
         const unsigned id = XeModes::preferredMode(edid,n,mask);
         if (!id) return {};
         p.mode = XeTiming::get(id);

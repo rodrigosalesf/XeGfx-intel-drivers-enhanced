@@ -6,6 +6,9 @@ static void identityTests() {
     using namespace XeModeCatalog;
     XeEld::Data eld;
     uint64_t old = caps(true,a.b,256);
+    Sink invalid;
+    invalid.b[57]=0xfc; invalid.b[59]='X'; invalid.b[60]=0x7f; checksum(invalid.b);
+    check(!XeEld::make(invalid.b,256,eld) && !eld.len && !eld.bytes[20],"no partial ELD on invalid name");
     check(old==1 && allowed(old,1) && XeEld::make(a.b,256,eld),"A has 1080p and LPCM");
     a.b[255] ^= 1;
     check(!caps(true,a.b,256) && !allowed(0,1),"no 1080p on a removed or corrupt sink");
@@ -44,13 +47,17 @@ static void videoTests() {
     check(p.mode.h==3840 && p.mode.v==2160 && p.mode.ht==4400 && p.mode.vt==2250 &&
           p.mode.hs==4016 && p.mode.he==4104 && p.mode.vs==2168 && p.mode.ve==2178 &&
           p.mode.audioCode==13 && p.mode.polarity==3 && p.mode.millihz==60000, "VIC 97 complete timing");
-    check(p.pll0 && p.pll1 && p.avi[2]==97 && ((p.avi[1]>>24)&12)==4,"PLL and limited RGB AVI");
+    // 8910 MHz DCO with 38.4 MHz reference and 3:1 / 6:1 dividers.
+    check(p.pll0==0x001001d0 && p.pll1==0x448 && p.avi[2]==97 && ((p.avi[1]>>24)&12)==4,"PLL and limited RGB AVI");
     unsigned char sum=0;
     for (auto word : p.avi) for(unsigned i=0;i<4;++i) sum+=uint8_t(word>>(8*i));
     check(sum==0,"4K AVI checksum");
     auto choice=[&](){return plan(src,a.b,256).mode.vic;};
     src.route.limitKHz=340000;
     check(choice()==95, "VBT cap forces 4K30");
+    const auto low=plan(src,a.b,256);
+    check(low.pll0==0x001001d0 && low.pll1==0x488 && low.avi[2]==95 && low.scdc==0 &&
+          low.mode.audioCode==11 && low.mode.millihz==30000, "4K30 clock, packet and audio selection");
     src.route.limitKHz=0; src.maxKHz=593999;
     check(choice()==95, "source one kHz below required clock");
     src.maxKHz=296999;
@@ -70,10 +77,24 @@ static void videoTests() {
     check(choice()==95, "VIC 225 never aliases 97 in a plan");
     c[26]=0xe2; c[27]=0x0e; c[28]=97; checksum(c);
     check(choice()==16, "YCbCr 420-only VIC not offered as RGB");
+    // An RGB DTD or VIC contradicting an explicit 4:2:0-only declaration
+    // must not enable the high clock on a marginal link.
+    const uint8_t dtd[]={0x08,0xe8,0x00,0x30,0xf2,0x70,0x5a,0x80,0xb0,0x58,0x8a,0,0,0,0,0,0,0x1e};
+    std::memcpy(a.b+54,dtd,sizeof dtd); checksum(a.b);
+    check(XeModes::dtdMode(a.b+54,uhd60) && choice()==16,"Y420-only overrides contradictory 4K60 DTD");
+    c[5]=97; checksum(c);
+    check(!choice(),"Y420-only overrides contradictory RGB SVD");
+    c[5]=16; c[27]=0x0f; c[28]=1; checksum(c);
+    check(choice()==97,"Y420 capability does not prohibit RGB");
+    c[2]=26; checksum(c);
+    check(choice()==97,"complete RGB DTD with no Y420 conflict");
+    std::memset(a.b+54,0,sizeof dtd); checksum(a.b);
     uhd(a); c[18]=0xe7; c[19]=0x79; c[20]=0; c[21]=0; checksum(c);
     check(choice()==97, "HDMI Forum sink capability data block");
     c[19]=0x78; checksum(c);
     check(choice()==0,"uncollected extension override rejected");
+    uhd(a); c[23]=121; checksum(c);
+    check(choice()==0,"reject HF-VSDB max TMDS above 600 MHz");
     uhd(a); c[2]=37; std::memcpy(c+29,c+18,8); checksum(c);
     check(choice()==0,"ambiguous duplicate Forum data refused");
     uhd(a); c[2]=18; checksum(c);

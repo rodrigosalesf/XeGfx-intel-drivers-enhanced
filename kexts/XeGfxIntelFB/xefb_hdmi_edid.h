@@ -36,7 +36,7 @@ static inline Route firmwareRoute(const uint8_t *v,size_t n) {
                 if(!(t&2) || (c[16]!=1 && c[16]!=7)) continue; // HDMI-B or DP-B code
                 // Require fixed TMDS only, as in the proven WEX parser.
                 if((t&0x12)!=0x12 || (t&(4|0x1000|0x400|0x20|1)) ||
-                   (c[23]&0x17) || (c[33]&3) || c[19]<1 || c[19]>3) return {};
+                   (c[23]&0x17) || (c[24]&2) || (c[33]&3) || c[19]<1 || c[19]>3) return {};
                 if(chosen) {
                     for(unsigned k=0;k<p[4];++k) if(chosen[k]!=c[k]) return {};
                 } else { chosen=c; pin=c[19]; }

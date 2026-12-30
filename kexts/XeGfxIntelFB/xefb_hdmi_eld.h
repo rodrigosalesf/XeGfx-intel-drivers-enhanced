@@ -9,8 +9,8 @@ namespace XeEld {
 constexpr unsigned Words=12,Bytes=Words*4;
 struct Data {uint8_t bytes[Bytes]={};unsigned len=0;};
 // Called after validating the full stream profile or a diagnostic prefix.
-inline bool encode(const uint8_t *p,unsigned n,Data &e) {
-    e=Data{};
+inline bool encodeUnchecked(const uint8_t *p,unsigned n,Data &out) {
+    Data e;
     unsigned mnl=0;
     for(unsigned i=54;i<=108;i+=18){
         if(p[i]||p[i+1]||p[i+2]||p[i+3]!=0xfc||p[i+4])continue;
@@ -30,21 +30,20 @@ inline bool encode(const uint8_t *p,unsigned n,Data &e) {
     e.bytes[16]=p[8];e.bytes[17]=p[9];e.bytes[18]=p[10];e.bytes[19]=p[11];
     e.bytes[20+mnl]=9;e.bytes[21+mnl]=4;e.bytes[22+mnl]=1;
     e.len=4+4*e.bytes[2];
-    return e.len<=Bytes;
+    if (e.len>Bytes) return false;
+    out = e;
+    return true;
 }
 inline bool make(const uint8_t *p,unsigned n,Data &e) {
     e = {};
-    return XeModes::pcm48(p,n) && encode(p,n,e);
+    return XeModes::pcm48(p,n) && encodeUnchecked(p,n,e);
 }
 // Never turn a checked prefix or Basic Audio alone into a live ELD.
 inline bool forStream(const uint8_t *p,unsigned n,Data &e) {
     e = {};
     if (!XeModes::validEdid(p,n) || n != 128u*(p[126]+1u) ||
         !XeModes::hdmiVsdbUnchecked(p,n) || !XeModes::stereo48Unchecked(p,n,false)) return false;
-    Data candidate;
-    if (!encode(p,n,candidate)) return false;
-    e = candidate;
-    return true;
+    return encodeUnchecked(p,n,e);
 }
 inline uint32_t word(const Data &e,unsigned i){
     if (i>=Words || i>=e.len/4) return 0;

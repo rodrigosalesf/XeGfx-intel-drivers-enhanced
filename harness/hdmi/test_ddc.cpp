@@ -80,6 +80,19 @@ int main() {
         v=vbt(); v[78+33]=flag;
         assert(!firmwareRoute(v.data(),v.size()).pin);
     }
+    v=vbt(); v[78+24]=5; // HDMI and TMDS
+    assert(firmwareRoute(v.data(),v.size()).pin==2);
+    v[78+24]|=2; // conflicting DP flag, even with an HDMI-only device type
+    assert(!firmwareRoute(v.data(),v.size()).pin);
+    v=vbt(); v.resize(v.size()+40); v[24]+=40; v[68]+=40; v[71]+=40;
+    for(unsigned i=0;i<40;++i) v[118+i]=v[78+i];
+    assert(firmwareRoute(v.data(),v.size()).pin==2); // identical records
+    v[118+16]=2;
+    assert(!firmwareRoute(v.data(),v.size()).pin); // shared DDC
+    v[118+19]=1;
+    assert(firmwareRoute(v.data(),v.size()).pin==2); // independent wire
+    v[118+16]=1;
+    assert(!firmwareRoute(v.data(),v.size()).pin); // conflicting DDI B
     uint8_t buf[256]={};unsigned n=0;
     Mock ok;assert(edid(ok,2,buf,n)==OK&&n==256&&ok.reads==64&&ok.select==0);
     assert(ok.writes.size()==10 && !ok.held);

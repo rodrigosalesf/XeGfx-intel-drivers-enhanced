@@ -28,6 +28,9 @@ constexpr RgbRange selectRgbRange(unsigned mode,bool qs,RgbRange preferred=RgbRa
 constexpr unsigned quantizationCode(const XeTiming::Mode &mode,bool qs,RgbRange actual){
     return (qs||actual==defaultRgbRange(mode))?unsigned(actual):0;
 }
+constexpr unsigned quantizationCode(unsigned mode,bool qs,RgbRange actual){
+    return quantizationCode(XeTiming::get(mode),qs,actual);
+}
 inline void aviTiming(uint32_t (&words)[8],const XeTiming::Mode &m,bool qs,RgbRange actual) {
     uint8_t b[32]={0x82,2,13,0,0,2,0x20,0,16};
     b[7]=uint8_t(quantizationCode(m,qs,actual)<<2);

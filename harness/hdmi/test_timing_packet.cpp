@@ -5,6 +5,7 @@
 #include <cstdio>
 int main() {
     uint32_t c0=0,c1=0;
+    static_assert(XePacket::quantizationCode(1,false,XePacket::RgbRange::Limited)==1);
     assert(XeTiming::pll(1,c0,c1)&&c0==0x001001d0&&c1==0xe84);
     assert(XeTiming::pll(2,c0,c1)&&c0==0x009401d3&&c1==0x520);
     assert(XeTiming::pll(3,c0,c1)&&c0==0x001001d0&&c1==0x1a84);
