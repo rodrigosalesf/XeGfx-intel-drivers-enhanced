@@ -179,6 +179,7 @@ static bool xifbReadEdid(uint8_t *edid, int *len)
     return true;
 }
 #include "xifb_vbt.h"
+#include "xefb_hdmi_edid.h"
 #include "xifb_wm.h"
 #include "xifb_hidpi13.h"
 #include "xifb_auxbl.h"
@@ -2266,6 +2267,22 @@ private:
         for (uint32_t i = 0; i < n; i++) to[i] = s[i];
         map->release(); return true;
     }
+    // Optional read-only wiring evidence from the VBT already copied
+    // for the panel. Do not probe DDC, claim a port, publish an EDID
+    // or advertise a mode on the internal framebuffer.
+    void reportHdmiRoute(const uint8_t *v, size_t n) {
+        int enabled = 0;
+        if (fVendor != 0x8086 || !isDisplay13() ||
+            !PE_parse_boot_argn("xeintelfbhdmiinfo", &enabled, sizeof enabled) || enabled != 1) return;
+        const auto route = XeHDMI::firmwareRoute(v, n);
+        if (!route.pin) return;
+        // Version, fixed DDI B, DDC pin, firmware limit in kHz (0 = platform).
+        const uint32_t info[] = {1, 1, route.pin, route.limitKHz};
+        if (OSData *d = OSData::withBytes(info, sizeof info)) {
+            setProperty("XeFBHDMIRoute", d);
+            d->release();
+        }
+    }
     // the VBT in the firmware's OpRegion: at its raw VBT address when it gives one, else in mailbox 4 (intel_opregion_setup)
     // auxWait: xifbVbtAuxWait() of the same table
     int vbtMinBrightness(IOPCIDevice *pci, uint32_t *auxWait = nullptr) {
@@ -2281,8 +2298,19 @@ private:
                     if (pa > UINT64_MAX-asls) { IOFree(r, rs); return -1; }
                     pa += asls;
                 }             // 2.0 gives a physical address, later ones an offset
-                if (uint8_t *v = (uint8_t *)IOMalloc(n)) { if (pa <= UINT64_MAX-n && physCopy(pa, v, n)) { fVbtBpc=xifbVbtBpc(v,n); min = xifbVbtMinBrightness(v, n); if (auxWait) *auxWait = xifbVbtAuxWait(v, n); } IOFree(v, n); }
-            } else if (auxWait) *auxWait = xifbVbtAuxWait(r + 0x400, 0x1800);
+                if (uint8_t *v = (uint8_t *)IOMalloc(n)) {
+                    if (pa <= UINT64_MAX-n && physCopy(pa, v, n)) {
+                        reportHdmiRoute(v, n);
+                        fVbtBpc = xifbVbtBpc(v, n);
+                        min = xifbVbtMinBrightness(v, n);
+                        if (auxWait) *auxWait = xifbVbtAuxWait(v, n);
+                    }
+                    IOFree(v, n);
+                }
+            } else {
+                reportHdmiRoute(r + 0x400, 0x1800);
+                if (auxWait) *auxWait = xifbVbtAuxWait(r + 0x400, 0x1800);
+            }
             if (!fVbtBpc) fVbtBpc=xifbVbtBpc(r+0x400,0x1800);
             if (min < 0) min = xifbVbtMinBrightness(r + 0x400, 0x1800);
         }

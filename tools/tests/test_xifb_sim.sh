@@ -56,6 +56,19 @@ for args in "" "+extension=1" "+corrupt=1" "+extension=1 +corrupt=1"; do
     one acer46a3 ddc $args & N=$((N + 1))
 done
 wait
+# VBT describes wiring, never presence. No direct DDC transfer is started.
+one acer46a3 start +wire=1 +cap=3 & N=$((N + 1))
+one acer46a3 start xeintelfbhdmiinfo=1 +wire=1 +cap=3 +expect_wire=1 +expect_cap=594000 & N=$((N + 1))
+one acer46a3 start xeintelfbhdmiinfo=1 +wire=1 +rvda=1 +cap=1 +expect_wire=1 +expect_cap=297000 & N=$((N + 1))
+one acer46a3 start xeintelfbhdmiinfo=1 +wire=1 +expect_wire=1 & N=$((N + 1))
+wait
+for kind in 0 2 3 4 5; do
+    one acer46a3 start xeintelfbhdmiinfo=1 +wire=$kind & N=$((N + 1))
+done
+one acer46a3 start xeintelfbhdmiinfo=1 +wire=1 +cap=7 & N=$((N + 1))
+one xps9320 start xeintelfbhdmiinfo=1 +wire=1 +expect_wire=1 & N=$((N + 1))
+one g15 start xeintelfbhdmiinfo=1 +wire=1 & N=$((N + 1))
+wait
 # Display 13 never raises the firmware clock. Test both new sizes, rollback,
 # level 0 and separate SAGV settings before and after panel / system sleep.
 one acer46a3 modes +expect_maxw=1920 & N=$((N + 1))
@@ -95,6 +108,7 @@ plant wells-at-once 's/for \(unsigned i = 4; i > 0; i--\) \{/for (unsigned i = 0
 plant no-training 's/const bool trained = linkTrain\(\);/const bool trained = true;/' g15 panel &
 plant pwm-period 's/xifbPwmRestore\(lost, fSeqKept, fBlCtl\)/0u/' xps9320 s3 $ALL &
 plant no-backlight 's/wr\(0xc7204, rd\(0xc7204\) \| 4u\);$/;/' xps9320 sleep $P=0x8000 & wait
+plant wrong-hdmi-limit 's/route.pin, route.limitKHz/route.pin, 0/' acer46a3 start xeintelfbhdmiinfo=1 +wire=1 +cap=3 +expect_wire=1 +expect_cap=594000 &
 plant wrong-connector 's/ci != 0 \|\| isInactive\(\) \|\| fMux.offline/isInactive() || fMux.offline/' acer46a3 ddc &
 plant stale-edid 's/ci != 0 \|\| isInactive\(\) \|\| fMux.offline/ci != 0 || fMux.offline/' acer46a3 ddc &
 plant no-sagv 's/wr\(XIFB_P1_SAGV, plan.sagv.plane\);/;/' acer46a3 modes xeintelfbhidpi=1 +check13=1 &

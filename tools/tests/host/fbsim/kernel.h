@@ -291,7 +291,8 @@ class IOPCIDevice : public IOService {
 public:
     uint16_t dev = 0; uint8_t *bar = nullptr; int d3 = 0;
     uint16_t configRead16(int r) { return r == kIOPCIConfigDeviceID ? dev : r == kIOPCIConfigVendorID ? 0x8086 : 0; }
-    uint32_t configRead32(int) { return 0; }                                       // no OpRegion: the reports so far had no table either
+    uint32_t asls = 0;
+    uint32_t configRead32(int r) { return r == 0xfc ? asls : 0; }
     IOMemoryMap *mapDeviceMemoryWithRegister(int) { auto *m = new IOMemoryMap; m->p = bar; m->n = 16u << 20; return m; }
     IOReturn enablePCIPowerManagement(int st) { d3 = st; return kIOReturnSuccess; }
 };

@@ -116,10 +116,40 @@ static void boot() {
     auto *panel = new IOService; auto *pnlf = new IOService; pnlf->setProperty("_UID", "19"); panel->provider = pnlf;
     auto *tab = new OSDictionary; panel->setProperty("ApplePanels", tab); services()["AppleIntelPanel"] = panel;
     pci = new IOPCIDevice; pci->dev = M->dev; pci->bar = bar;
+    if (opt["wire"]) {
+        // Firmware data only. Use the same simulated OpRegion read as the
+        // panel, with either an inline table or a version 2.1 RVDA.
+        pci->asls=0x70000000;
+        auto *op=physPtr(physNew(8192,pci->asls));
+        memcpy(op,"IntelGraphicsMem",16);
+        op[16]=8; op[0x17]=2; op[0x16]=1; op[0x58]=4;
+        auto *v=op+0x400;
+        if (opt["rvda"]) {
+            op[0x3bb]=0x30; op[0x3c2]=118;
+            v=physPtr(physNew(4096,pci->asls+0x3000));
+        }
+        memcpy(v,"$VBT",4); v[22]=48; v[24]=118; v[28]=48;
+        auto *b=v+48;
+        memcpy(b,"BIOS_DATA_BLOCK ",16);
+        b[16]=249; b[18]=22; b[20]=70; b[22]=2; b[23]=45; b[29]=40;
+        auto *child=b+30;
+        child[2]=0x12; child[7]=uint8_t(opt["cap"]<<5); child[16]=1; child[19]=2;
+        if (opt["wire"]==2) child[33]=1;  // USB-C
+        if (opt["wire"]==3) child[2]|=4;  // DP capable
+        if (opt["wire"]==4) child[23]=4;  // LSPCON
+        if (opt["wire"]==5) b[23]=90;    // truncated
+    }
     fb = new XeGfxIntelFramebuffer; fb->gop = IODeviceMemory::withRange(gop->pa, bytes);
     fb->pix.activeWidth = M->w; fb->pix.activeHeight = M->h; fb->pix.bytesPerRow = M->w * 4; fb->pix.bitsPerPixel = 32; fb->pix.bitsPerComponent = 8; fb->pix.componentCount = 3; fb->pix.pixelType = kIORGBDirectPixels;
     step("start"); SInt32 score = 0;
     if (!fb->probe(pci, &score) || !fb->start(pci)) { fault("the framebuffer does not start"); return; }
+    auto *route=OSDynamicCast(OSData,fb->getProperty("XeFBHDMIRoute"));
+    if (opt["expect_wire"]) {
+        uint32_t desc[4]={};
+        if (route && route->getLength()==sizeof desc) memcpy(desc,route->getBytesNoCopy(),sizeof desc);
+        if (desc[0]!=1 || desc[1]!=1 || desc[2]!=2 || desc[3]!=uint32_t(opt["expect_cap"]))
+            fault("HDMI firmware route missing or wrong");
+    } else if (route) fault("unqualified HDMI firmware route");
     idle(50); picture();
     // IOFramebuffer::open()
     step("open"); IODisplayModeID id = 0; IOIndex d = 0; IOPixelInformation pi; std::vector<IODisplayModeID> ids(fb->getDisplayModeCount()); fb->getDisplayModes(ids.data());
