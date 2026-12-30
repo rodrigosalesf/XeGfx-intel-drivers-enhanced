@@ -2342,9 +2342,13 @@ private:
         // On display 13 the secondary pipes have separate wells 6..8.
         for (unsigned i=0;i<3;++i)
             if ((wells&(1u<<(12+2*i))) && rd(0x71008+0x1000*i)>>30) return EBUSY;
+        if (fWmLevels!=6) return EBUSY;
+        XeHDMI::Adlp::Latencies lat{};
+        for (unsigned i=0;i<6;++i) lat.us[i]=fLat[i];
+        lat.sagvUs=fSagvUs;
         HdmiProbeIO io{this,mach_absolute_time()};
         using XeHDMI::Adlp::Outcome;
-        switch (XeHDMI::Adlp::sample(io,fHdmiRoute,xifbCdclkRef(dssm),fLat[0],fSagvUs,*scratch,out)) {
+        switch (XeHDMI::Adlp::sample(io,fHdmiRoute,xifbCdclkRef(dssm),lat,*scratch,out)) {
         case Outcome::Prepared: return 0;
         case Outcome::Absent: return ENXIO;
         case Outcome::Busy: return EBUSY;

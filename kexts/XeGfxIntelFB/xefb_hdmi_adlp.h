@@ -74,8 +74,8 @@ template<class IO> struct Reader {
 };
 
 enum class Outcome { Prepared, Absent, Busy, Failed };
-template<class IO> Outcome sample(IO &io, Route route, unsigned refKHz, unsigned latencyUs,
-                                  unsigned sagvUs, Scratch &buf, Sample &out) {
+template<class IO> Outcome sample(IO &io, Route route, unsigned refKHz, const Latencies &lat,
+                                  Scratch &buf, Sample &out) {
     const uint32_t sequence=out.sequence;
     out={};
     out.sequence=sequence;
@@ -105,7 +105,7 @@ template<class IO> Outcome sample(IO &io, Route route, unsigned refKHz, unsigned
         out.state="lost"; return Outcome::Failed;
     }
     FhdPlan b;
-    const auto resource=prepare(io,*plan,latencyUs,sagvUs,b);
+    const auto resource=prepare(io,*plan,lat,b);
     if (!reader.owns(ticket)) { out.state="lost"; return Outcome::Failed; }
     if (resource!=Resource::Ready) {
         out.state=resource==Resource::Buffer ? "buffer" : resource==Resource::Clock ? "clock" : "rejected";

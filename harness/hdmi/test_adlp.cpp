@@ -123,51 +123,72 @@ int main() {
           "1080p60 clock and totals");
     Registers io;
     FhdPlan b;
-    check(prepare(io,fhd,3,35,b)==Resource::Ready && b.pll==0,"do not borrow PLL1 from panel");
+    const auto lat=XeAdlpTest::latencies;
+    check(prepare(io,fhd,lat,b)==Resource::Ready && b.pll==0,"do not borrow PLL1 from panel");
     check(b.cfg0==0x001001d0 && b.cfg1==0xe84,"8910 MHz DCO, p2 k2 q3, ADL 38.4 MHz");
     check(b.htotal==0x0897077f && b.hsync==0x080307d7 &&
           b.vtotal==0x04640437 && b.vsync==0x0440043b &&
           b.source==0x077f0437,"VIC 16 inclusive counts");
-    check(b.ddb==0x0fff0800 && b.wm0==0x80004010 && b.sagv==0x8000c031,
-          "upper DBUF half and independent WM0/SAGV");
+    check(b.plane.relative()==0x07db0000 && b.cursor.relative()==0x07ff07dc &&
+          b.wm[0].plane==0x80004010 && b.sagv.plane==0x8000c031,
+          "B primary relative to MBUS1 with cursor space and WM0/SAGV");
+    check(b.levels==6 && b.plane.first==2048 && b.plane.end==4060 &&
+          b.cursor.first==4060 && b.cursor.end==4096,"absolute B bank, 36 cursor blocks");
+    check(b.wm[0].cursor==0x80008006 && b.sagv.cursor==0x8000c00a &&
+          b.wm[5].cursor==0x8002801f,"independent cursor watermarks");
+    check(BRange{2088,4096}.relative()==0x07ff0028 && BRange{2048,2088}.relative()==0x00270000,
+          "independent cursor-prefix layout");
+    for (const auto &r:{BRange{0,2048},BRange{2047,2049},BRange{2048,2049},BRange{2048,4097},
+                        BRange{2100,2100},BRange{2150,2100},BRange{~0u,0}})
+        check(r.relative()==~0u,"invalid or disabled B range");
     check(b.pitch==7680 && b.bytes==8294400 && b.pages==2025,"independent linear surface size");
-    check(prepare(io,best,3,35,b)==Resource::Mode && !b.ready(),"cannot reuse a fast plan");
+    check(prepare(io,best,lat,b)==Resource::Mode && !b.ready(),"cannot reuse a fast plan");
     for (auto invalid : {0u,65536u,~0u}) {
-        check(prepare(io,fhd,invalid,35,b)==Resource::Buffer && !b.ready(),"invalid WM0");
-        check(prepare(io,fhd,3,invalid,b)==Resource::Buffer && !b.ready(),"invalid SAGV");
+        auto wrong=lat; wrong.us[0]=invalid;
+        check(prepare(io,fhd,wrong,b)==Resource::Buffer && !b.ready(),"invalid WM0");
+        wrong=lat; wrong.sagvUs=invalid;
+        check(prepare(io,fhd,wrong,b)==Resource::Buffer && !b.ready(),"invalid SAGV");
     }
+    auto partial=lat;
+    partial.us[3]=0;
+    check(prepare(io,fhd,partial,b)==Resource::Buffer && !b.ready(),"invalid latency gap");
+    partial.us[4]=partial.us[5]=0;
+    check(prepare(io,fhd,partial,b)==Resource::Ready && b.levels==3 && !b.wm[3].plane &&
+          b.cursor.first==4074 && b.cursor.relative()==0x07ff07ea,"shorter normalized latency table");
+    partial.sagvUs=1800;
+    check(prepare(io,fhd,partial,b)==Resource::Buffer && !b.ready(),"SAGV plus cursor exceeds bank");
     for (unsigned a=0;a<2;++a) {
         if (a) io.swapPanel();
         const unsigned spare=a, used=1-a;
-        check(prepare(io,fhd,3,35,b)==Resource::Ready && b.pll==spare,"either idle combo PLL");
+        check(prepare(io,fhd,lat,b)==Resource::Ready && b.pll==spare,"either idle combo PLL");
         for (unsigned flag : {0x80000000u,0x40000000u,0x08000000u,0x04000000u}) {
             auto other=io; other.v[0x46010+4*spare]|=flag;
-            check(prepare(other,fhd,3,35,b)==Resource::Clock && !b.ready(),"spare not off");
+            check(prepare(other,fhd,lat,b)==Resource::Clock && !b.ready(),"spare not off");
             other=io; other.v[0x46010+4*used]&=~flag;
-            check(prepare(other,fhd,3,35,b)==Resource::Clock && !b.ready(),"panel not locked");
+            check(prepare(other,fhd,lat,b)==Resource::Clock && !b.ready(),"panel not locked");
         }
         for (unsigned reg : {0x46140,0x46144,0x46148,0x4614c,0x46010,0x46014,0x164280}) {
             auto other=io; other.v[reg]=~0u;
-            check(prepare(other,fhd,3,35,b)==Resource::Clock && !b.ready(),"unreadable PLL state");
+            check(prepare(other,fhd,lat,b)==Resource::Clock && !b.ready(),"unreadable PLL state");
         }
         for (unsigned bit : {2u,0x400u,0x800u}) {
             auto other=io; other.v[0x164280]^=bit;
-            check(prepare(other,fhd,3,35,b)==Resource::Clock && !b.ready(),"unknown or active clock route");
+            check(prepare(other,fhd,lat,b)==Resource::Clock && !b.ready(),"unknown or active clock route");
         }
     }
     for (unsigned reg : {0x4438c,0x45008,0x44fe8,0x44300,0x44304,0x7027c,0x7017c}) {
         auto other=io; other.v[reg]=~0u;
-        check(prepare(other,fhd,3,35,b)==Resource::Buffer && !b.ready(),"invalid DBUF register");
+        check(prepare(other,fhd,lat,b)==Resource::Buffer && !b.ready(),"invalid DBUF register");
     }
     for (unsigned reg : {0x45008,0x44fe8,0x44300,0x44304}) {
         auto other=io; other.v[reg]&=~0x40000000u;
-        check(prepare(other,fhd,3,35,b)==Resource::Buffer && !b.ready(),"disabled DBUF slice");
+        check(prepare(other,fhd,lat,b)==Resource::Buffer && !b.ready(),"disabled DBUF slice");
     }
-    for (unsigned value : {0x08000000u,0x07dc0000u,0x07df07f0u}) {
+    for (unsigned value : {0x08000000u,0x07dc0000u,0x07df07f0u,0x87db0000u,0x07db1000u}) {
         auto other=io; other.v[0x7027c]=value;
-        check(prepare(other,fhd,3,35,b)==Resource::Buffer && !b.ready(),"plane overlaps cursor or B");
+        check(prepare(other,fhd,lat,b)==Resource::Buffer && !b.ready(),"plane overlaps cursor or B");
     }
-    check(prepare(io,fhd,3,35,b)==Resource::Ready,"recover after refusal");
+    check(prepare(io,fhd,lat,b)==Resource::Ready,"recover after refusal");
     check(b.range(0x20000000,1ull<<32,0x10000000,8294400),"aligned disjoint frame");
     check(b.range(0xfe600000,1ull<<32,0,8294400),"last aligned 1080p slot");
     for (uint64_t off : {0ull,1ull,0xfe640000ull,0xfef00000ull,0xff000000ull,

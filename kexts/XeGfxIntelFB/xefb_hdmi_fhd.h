@@ -8,11 +8,27 @@
 namespace XeHDMI { namespace Adlp {
 enum class Resource { Ready, Mode, Clock, Buffer };
 
+// Absolute half-open ranges describe slice ownership. PLANE_BUF_CFG and
+// CUR_BUF_CFG take inclusive endpoints relative to MBUS1 on unjoined B.
+// A zero end field disables the entry. Never feed a global range to MMIO.
+struct BRange {
+    unsigned first=0, end=0;
+    uint32_t relative() const {
+        if (first<2048 || first>=end || end>4096 || end==2049) return ~0u;
+        return ((end-1-2048)<<16) | (first-2048);
+    }
+};
+struct Latencies { uint32_t us[6], sagvUs; };
+struct Watermarks { uint32_t plane=0, cursor=0; };
+
 struct FhdPlan {
     unsigned pll=2; // neither combo clock
     uint32_t cfg0=0, cfg1=0, htotal=0, hsync=0, vtotal=0, vsync=0, source=0;
-    uint32_t ddb=0, wm0=0, sagv=0, pitch=0, bytes=0, pages=0;
-    bool ready() const { return pll<2 && bytes!=0; }
+    BRange plane{}, cursor{};
+    Watermarks wm[6]{}, sagv{};
+    unsigned levels=0;
+    uint32_t pitch=0, bytes=0, pages=0;
+    bool ready() const { return pll<2 && levels && bytes && plane.relative()!=~0u && cursor.relative()!=~0u; }
 
     // Validate a proposed drm_mm allocation. This cannot reserve memory or
     // replace i915's exclusion of other clients. Never choose a fixed GGTT VA.
@@ -29,8 +45,7 @@ struct FhdPlan {
 // Caller owns the register bank and has checked that B/C/D are inactive.
 // No choice here authorizes a modeset. Clock, DBUF and cable ownership must
 // be checked again at commit time, together with a real i915 reservation.
-template<class IO> Resource prepare(IO &io,const LinkPlan &link,unsigned latencyUs,
-                                   unsigned sagvUs,FhdPlan &out) {
+template<class IO> Resource prepare(IO &io,const LinkPlan &link,const Latencies &lat,FhdPlan &out) {
     out={};
     FhdPlan candidate;
     const auto &m=link.mode;
@@ -54,7 +69,7 @@ template<class IO> Resource prepare(IO &io,const LinkPlan &link,unsigned latency
 
     // ADL-P A+B, unjoined MBUS in 2x2 hashing mode. Leave slices 0/1 to
     // the existing panel and its cursor. Only plan for slices 2/3 if all
-    // four are requested and on. This plan has no B cursor or overlays.
+    // four are requested and on. Reserve the B cursor even while hidden.
     const uint32_t mbus=io.read(0x4438c);
     if ((mbus&0xdc000000u)!=0x1c000000u) return Resource::Buffer;
     constexpr uint32_t dbuf[]={0x45008,0x44fe8,0x44300,0x44304};
@@ -65,14 +80,32 @@ template<class IO> Resource prepare(IO &io,const LinkPlan &link,unsigned latency
     const uint32_t plane=io.read(0x7027c), cursor=io.read(0x7017c);
     const unsigned p0=plane&4095, p1=(plane>>16)&4095;
     const unsigned c0=cursor&4095, c1=(cursor>>16)&4095;
-    if (p0>=p1 || p1>=c0 || c0>=c1 || c1>=2048 ||
-        !latencyUs || !sagvUs || latencyUs>65535 || sagvUs>65535) return Resource::Buffer;
-    const auto base=xifbWmLevel(m.h,m.ht,m.khz,latencyUs,255);
-    const auto sagv=xifbWmLevel(m.h,m.ht,m.khz,latencyUs+sagvUs,255);
-    if (!base.need || base.need>2048 || !sagv.need || sagv.need>2048) return Resource::Buffer;
-    candidate.wm0=xifbWmReg(base);
-    candidate.sagv=xifbWmReg(sagv);
-    candidate.ddb=(4095u<<16)|2048u;
+    if (((plane|cursor)&0xf000f000u) || p0>=p1 || p1>=c0 || c0>=c1 || c1>=2048 ||
+        !lat.us[0] || !lat.sagvUs || lat.sagvUs>65535) return Resource::Buffer;
+
+    // One linear primary and a 256px cursor. Reserve the tail of the bank
+    // for the largest cursor requirement at any usable level, including
+    // SAGV. The two-pipe i915 minimum is eight blocks.
+    uint32_t primaryNeed=0, cursorNeed=8;
+    auto level=[&](uint32_t us,Watermarks &wm) {
+        const auto p=xifbWmLevel(m.h,m.ht,m.khz,us,255);
+        const auto c=xifbWmLevel(256,m.ht,m.khz,us,255);
+        if (!p.need || !c.need) return false;
+        if (primaryNeed<p.need) primaryNeed=p.need;
+        if (cursorNeed<c.need) cursorNeed=c.need;
+        wm={xifbWmReg(p),xifbWmReg(c)};
+        return true;
+    };
+    for (unsigned i=0;i<6;++i) {
+        if (!lat.us[i]) continue; // only a zero tail is valid after normalization
+        if (i!=candidate.levels || lat.us[i]>65535 || !level(lat.us[i],candidate.wm[i]))
+            return Resource::Buffer;
+        ++candidate.levels;
+    }
+    if (!level(lat.us[0]+lat.sagvUs,candidate.sagv) || primaryNeed+cursorNeed>2048)
+        return Resource::Buffer;
+    candidate.plane={2048,4096-cursorNeed};
+    candidate.cursor={candidate.plane.end,4096};
     candidate.htotal=XeTiming::pair(m.h,m.ht);
     candidate.hsync=XeTiming::pair(m.hs,m.he);
     candidate.vtotal=XeTiming::pair(m.v,m.vt);

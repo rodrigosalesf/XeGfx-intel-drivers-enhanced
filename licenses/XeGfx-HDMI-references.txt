@@ -355,7 +355,7 @@ https://github.com/ClaudevanAndrade/XeGfx-intel-drivers/blob/7148fb9181c11ace660
 
 Linux v6.18 register definitions, topology and allocation constraints.
 The Intel MIT permission and disclaimer above apply to these references.
-Copyright © 2014-2019, 2020, 2022, 2023, 2025 Intel Corporation.
+Copyright © 2014-2019, 2020, 2022, 2023, 2024, 2025 Intel Corporation.
 The Dave Airlie, Intel and Tungsten Graphics notices for GMBUS, DPLL
 and i915_reg.h are retained above.
 
@@ -374,3 +374,13 @@ https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/
 
 The GuC exclusion was also checked against the drm-kmod build input.
 https://github.com/freebsd/drm-kmod/blob/c16de0f9fa84f70b9551f69fde837a7f3a73c0e9/drivers/gpu/drm/i915/gt/intel_ggtt.c
+
+ADL-P MBUS-relative plane and cursor encodings (Intel MIT notices above).
+https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/drivers/gpu/drm/i915/display/skl_universal_plane.c
+https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/drivers/gpu/drm/i915/display/skl_universal_plane_regs.h
+https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/drivers/gpu/drm/i915/display/intel_cursor_regs.h
+
+Independent Display 13 cross-checks (WhateverXe-Enhanced, BSD-3-Clause above).
+https://github.com/rodrigosalesf/WhateverXe-Enhanced/blob/b63fc37f4eb38b862ca1247ed6f5e43a93af9ee8/WhateverXe/kern_display13_dbuf.hpp
+https://github.com/rodrigosalesf/WhateverXe-Enhanced/blob/b63fc37f4eb38b862ca1247ed6f5e43a93af9ee8/WhateverXe/kern_display13_clock.hpp
+https://github.com/rodrigosalesf/WhateverXe-Enhanced/blob/b63fc37f4eb38b862ca1247ed6f5e43a93af9ee8/tests/display13_dbuf.cpp

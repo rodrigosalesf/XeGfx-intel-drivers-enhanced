@@ -8,6 +8,7 @@
 #include "xefb_hdmi_session.h"
 
 namespace XeAdlpTest {
+constexpr XeHDMI::Adlp::Latencies latencies{{3,54,83,102,147,147},35};
 enum class Outcome { Refused, Complete, Aborted, Unsafe };
 
 // owns() protects the display resources. connected() additionally checks
@@ -20,7 +21,7 @@ Outcome exercise(IO &io,XeHDMI::Ticket key,const XeHDMI::LinkPlan &link) {
     const auto idle=[&] {
         return !(io.read(0x71008)>>30) && (io.read(0x64100)&0x80000080u)==0x80u;
     };
-    if (!key.valid() || !io.connected(key) || !idle() || prepare(io,link,3,35,b)!=Resource::Ready)
+    if (!key.valid() || !io.connected(key) || !idle() || prepare(io,link,latencies,b)!=Resource::Ready)
         return Outcome::Refused;
     constexpr uint32_t power=1u<<27, powered=1u<<26, on=1u<<31, locked=1u<<30;
     const uint32_t en=0x46010+4*b.pll, cfg=0x164284+8*b.pll;
