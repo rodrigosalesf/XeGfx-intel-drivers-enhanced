@@ -73,7 +73,8 @@ static void stress(void) {
 
 static void lifetime(void) {
     NVMTLResidencySet *s = [[NVMTLResidencySet alloc] initWithCapacity:0];
-    NVMTLCommandBuffer *cb = [NVMTLCommandBuffer new]; cb->_queue = [NVMTLCommandQueue new];
+    __attribute__((objc_precise_lifetime)) NVMTLCommandBuffer *cb = [NVMTLCommandBuffer new];
+    cb->_queue = [NVMTLCommandQueue new];
     cb->_queue->_resSets = [NSMutableArray arrayWithObject:s];
     cb->_residencySets = [NSMutableArray arrayWithObject:s];
     __weak Allocation *member;
@@ -97,12 +98,16 @@ static void lifetime(void) {
         [s endResidency]; [s removeAllAllocations]; [s commit];
         assert(member && !s.allocatedSize && !nvmtl_command_residency(cb));
     }
-    flight = nil;
+    // Releasing the pin also destroys a weak heap registry. Foundation
+    // may autorelease a member during teardown depending on array order.
+    // Drain that work while the set and command buffer are still live.
+    @autoreleasepool { flight = nil; }
     assert(!member);
-    puts("PASS request, de-duplication, byte saturation, heap pin and final release");
 }
 
 int main(void) { @autoreleasepool {
-    stress(); lifetime();
+    stress();
+    for (int i = 0; i < 64; ++i) @autoreleasepool { lifetime(); }
+    puts("PASS 64x request, de-duplication, byte saturation, heap pin and final release");
     return 0;
 } }
