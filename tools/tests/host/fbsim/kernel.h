@@ -85,6 +85,11 @@ inline void unlockIt(SimLock *l) {
 }
 inline IOLock *IOLockAlloc() { auto *l = new SimLock; l->id = ++locks().ids; return l; }
 inline IOSimpleLock *IOSimpleLockAlloc() { auto *l = IOLockAlloc(); l->spin = true; return l; }
+using IOThread = void *;
+inline IOThread IOThreadSelf() { return &sim(); }
+#define THREAD_UNINT 0
+inline void IOLockWakeup(IOLock *, void *, bool) {}
+inline void IOLockSleepDeadline(IOLock *, void *, uint64_t, int) { fault("unexpected concurrent wait in single-thread simulator"); }
 inline void IOLockFree(IOLock *l) { if (l->held) fault("a held lock is freed"); delete l; }
 inline void IOLockLock(IOLock *l) { mayBlock("IOLockLock"); lockIt(l); }
 inline void IOLockUnlock(IOLock *l) { unlockIt(l); }

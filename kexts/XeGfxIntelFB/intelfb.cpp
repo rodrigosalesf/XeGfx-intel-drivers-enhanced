@@ -690,7 +690,16 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     }
     uint32_t fT[NVK5_TIMING_WORDS] = {};             // the panel's detailed timing from its EDID
     bool fTimingOk = false;
-    struct Vbl { IOFBInterruptProc proc; OSObject *target; void *ref; volatile bool on; };
+    struct Vbl {
+        IOFBInterruptProc proc;
+        OSObject *target;
+        void *ref;
+        IOThread caller;
+        enum : uint32_t { Enabled = 1, Running = 2, Retiring = 4 };
+        uint32_t state;
+        uint32_t flags() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE); }
+    };
+    bool fVblArmed = false;
     Vbl fVbl[XIFB_VBL_SLOTS] = {};
     IOService *fXe = nullptr;
     const OSSymbol *fXeVblank = nullptr;
@@ -702,10 +711,17 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     }
     static void vblIrq(void *me_) {
         XeGfxIntelFramebuffer *me = (XeGfxIntelFramebuffer *)me_;
-        // XeGfx calls from its interrupt work loop; read the pointer once, a client may be unregistering
+        // The work loop runs with the master interrupt masked. Pin the
+        // callback tuple without blocking or holding a lock across a client.
         for (auto &v : me->fVbl) {
-            IOFBInterruptProc proc = __atomic_load_n(&v.proc, __ATOMIC_ACQUIRE);
-            if (proc && v.on) proc(v.target, v.ref);
+            uint32_t expected = Vbl::Enabled;
+            if (!__atomic_compare_exchange_n(&v.state, &expected, Vbl::Enabled | Vbl::Running,
+                                             false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+            __atomic_store_n(&v.caller, IOThreadSelf(), __ATOMIC_RELEASE);
+            v.proc(v.target, v.ref);
+            __atomic_store_n(&v.caller, nullptr, __ATOMIC_RELEASE);
+            if (__atomic_fetch_and(&v.state, ~Vbl::Running, __ATOMIC_RELEASE) & Vbl::Retiring)
+                IOLockWakeup(me->fVblLock, &v, false);
         }
     }
     // XeGfx keeps pages ready for new windows by the size of the desktop: told when it is up and after a change
@@ -717,15 +733,23 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         if (w && h) fXe->callPlatformFunction(fn, false, (void *)(uintptr_t)w, (void *)(uintptr_t)h, nullptr, nullptr);
         fn->release();
     }
-    // the interrupt runs while any client wants it; false until XeGfx is up. Called with fVblLock held.
-    bool vblUpdate() {
-        bool on = false;
-        for (auto &v : fVbl) on |= v.proc && v.on;
-        if (!fXe)
-            if (OSDictionary *m = serviceMatching("XeGfxResident")) { fXe = copyMatchingService(m); m->release(); deskSay(); }
-        if (!fXeVblank) fXeVblank = OSSymbol::withCStringNoCopy("xgVblank");
-        return fXe && fXeVblank && fXe->callPlatformFunction(fXeVblank, false, (void *)&XeGfxIntelFramebuffer::vblIrq, this,
-                                                             (void *)(uintptr_t)on, nullptr) == kIOReturnSuccess;
+    // xg_vblank_set acknowledges pending VBL on enable. Only change the
+    // hardware when the aggregate request changes. Called with fVblLock held.
+    bool vblUpdate(Vbl &slot, bool enable) {
+        bool on = enable;
+        for (auto &v : fVbl) if (&v != &slot && (v.flags() & Vbl::Enabled)) on = true;
+        if (on != fVblArmed) {
+            if (!fXe)
+                if (OSDictionary *m = serviceMatching("XeGfxResident")) { fXe = copyMatchingService(m); m->release(); deskSay(); }
+            if (!fXeVblank) fXeVblank = OSSymbol::withCStringNoCopy("xgVblank");
+            if (!fXe || !fXeVblank || fXe->callPlatformFunction(fXeVblank, false,
+                    (void *)&XeGfxIntelFramebuffer::vblIrq, this, (void *)(uintptr_t)on, nullptr) != kIOReturnSuccess)
+                return false;
+            fVblArmed = on;
+        }
+        if (enable) __atomic_fetch_or(&slot.state, Vbl::Enabled, __ATOMIC_RELEASE);
+        else __atomic_fetch_and(&slot.state, ~Vbl::Enabled, __ATOMIC_RELEASE);
+        return true;
     }
     // --- screen power (see XIFB_PW_WM) ---
     uint32_t fCurBlocks = 32, fLat[XIFB_WM_LEVELS] = {}, fSagvUs = 0, fWmP[XIFB_WM_LEVELS] = {}, fWmC[XIFB_WM_LEVELS] = {}, fWmFw[XIFB_WM_LEVELS] = {};
@@ -2892,11 +2916,10 @@ public:
             IOReturn r = kIOReturnNoResources;
             IOLockLock(fVblLock);
             for (auto &v : fVbl) {
-                if (v.proc) continue;
-                v.target = target; v.ref = ref; v.on = true;
-                __atomic_store_n(&v.proc, proc, __ATOMIC_RELEASE);
-                if (vblUpdate()) { *iref = &v; r = kIOReturnSuccess; }
-                else { v.proc = nullptr; r = kIOReturnNotReady; }
+                if (v.proc || v.flags()) continue;
+                v.target = target; v.ref = ref; v.proc = proc;
+                if (vblUpdate(v, true)) { *iref = &v; r = kIOReturnSuccess; }
+                else { v.proc = nullptr; v.target = nullptr; v.ref = nullptr; r = kIOReturnNotReady; }
                 break;
             }
             IOLockUnlock(fVblLock);
@@ -2913,7 +2936,26 @@ public:
     }
     IOReturn unregisterInterrupt(void *iref) override {
         if (Vbl *v = vblSlot(iref)) {
-            IOLockLock(fVblLock); v->on = false; v->proc = nullptr; vblUpdate(); IOLockUnlock(fVblLock);
+            IOLockLock(fVblLock);
+            if (!v->proc || (v->flags() & Vbl::Retiring)) { IOLockUnlock(fVblLock); return kIOReturnBadArgument; }
+            __atomic_fetch_or(&v->state, Vbl::Retiring, __ATOMIC_ACQ_REL);
+            if (!vblUpdate(*v, false)) {
+                // Never keep a client's pointer callable after unregister.
+                __atomic_fetch_and(&v->state, ~Vbl::Enabled, __ATOMIC_RELEASE);
+                fVblArmed = false;
+            }
+            // A caller can remove itself. A foreign remover must not return
+            // its opaque ref to the client while a callback can still use it.
+            // The IRQ signals without taking this mutex. Recheck on a short
+            // deadline as well in case it finished just before the sleep.
+            while ((v->flags() & Vbl::Running) && __atomic_load_n(&v->caller, __ATOMIC_ACQUIRE) != IOThreadSelf()) {
+                uint64_t dl;
+                clock_interval_to_deadline(1, kMillisecondScale, &dl);
+                IOLockSleepDeadline(fVblLock, v, dl, THREAD_UNINT);
+            }
+            v->proc = nullptr; v->target = nullptr; v->ref = nullptr;
+            __atomic_fetch_and(&v->state, ~Vbl::Retiring, __ATOMIC_RELEASE);
+            IOLockUnlock(fVblLock);
             return kIOReturnSuccess;
         }
         if (iref == &fConn) { __atomic_store_n(&fConn.proc, (IOFBInterruptProc)nullptr, __ATOMIC_RELEASE); return kIOReturnSuccess; }
@@ -2921,8 +2963,12 @@ public:
     }
     IOReturn setInterruptState(void *iref, UInt32 state) override {
         if (Vbl *v = vblSlot(iref)) {
-            IOLockLock(fVblLock); v->on = state == kEnabledInterruptState; vblUpdate(); IOLockUnlock(fVblLock);
-            return kIOReturnSuccess;
+            IOLockLock(fVblLock);
+            IOReturn r = kIOReturnBadArgument;
+            if (v->proc && !(v->flags() & Vbl::Retiring))
+                r = vblUpdate(*v, state == kEnabledInterruptState) ? kIOReturnSuccess : kIOReturnNotReady;
+            IOLockUnlock(fVblLock);
+            return r;
         }
         if (iref == &fConn) return kIOReturnSuccess;
         return IONDRVFramebuffer::setInterruptState(iref, state);
