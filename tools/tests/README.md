@@ -51,6 +51,21 @@ handles nor direct kernel syncobj export is covered. See Apple's
 [shared events](https://developer.apple.com/documentation/metal/synchronizing-events-between-a-gpu-and-the-cpu)
 and [Metal 4 command model](https://developer.apple.com/documentation/metal/understanding-the-metal-4-core-api).
 
+Use `--require gpu_residency` with the same provider inputs for staged
+membership, heap lifetime and queue removal during an event wait. It exercises
+normal, validation-only and selective ANV lists. The last two runs require the
+list counters from [this Mesa patch](../../package/patches/mesa-submit-list.patch).
+Unlisted references and unlisted bindings must both stay at zero for the
+buffer path. Heap submissions preserve the conservative full list. The checks
+follow the macOS 26 SDK `MTLResidencySet.h` contract for pending membership
+and committed bytes. They cover lifetime in the plugin and the i915 submit
+list, without claiming VM_BIND or eviction under physical pressure.
+
+`xe_residency` exercises the same set implementation with concurrent host
+allocations under ASan/UBSan and TSan. `xe_use_list` tests both allocation
+failures at each of four growth points, including the room reserved for
+coverage and the 192 optional binding checks.
+
 ### Reading results
 
 The runner prints a summary and output location. Inspect `results.json`, the

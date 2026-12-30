@@ -18,7 +18,7 @@ def main():
     cli.add_argument('--provider', type=Path, required=True)
     cli.add_argument('--translator', type=Path, required=True)
     cli.add_argument('--output', type=Path, required=True)
-    cli.add_argument('--suite', choices=['events'], required=True)
+    cli.add_argument('--suite', choices=['events', 'residency'], required=True)
     args = cli.parse_args()
     out = args.output.resolve()
     out.mkdir(mode=0o700)
@@ -50,6 +50,9 @@ def main():
             raise SystemExit(f'{args.suite}/{name} failed with status {process.returncode}')
 
     run('default')
+    if args.suite == 'residency':
+        run('check', NVMTL_USE_LIST='2')
+        run('lists', NVMTL_USE_LIST='1')
     if args.suite == 'events':
         run('unfolded', NVMTL_G79_OFF='ev,sub', NVMTL_EVFOLD='0')
 

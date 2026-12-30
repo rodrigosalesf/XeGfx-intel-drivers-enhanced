@@ -670,20 +670,35 @@ static NSArray<NVMTLBuffer *> *nvmtl_submission_copies(NSSet *resources, BOOL wr
 }
 // <wtl> Metal names what a command buffer uses, as Apple's drivers do for their per-segment resource list: hand those
 // memories to ANV for this submission (nvmtl_vk_use_list). Anything here this does not know makes the submission list every
-// memory, as before: heaps (their members), residency sets, acceleration structures, indirect command buffers.
-typedef struct { void **m; unsigned char *how; unsigned n, cap; } nvmtl_use_t;
+// memory, as before: heaps, acceleration structures and indirect command buffers.
+typedef struct { void **m; unsigned char *how; unsigned n, cap; BOOL failed; } nvmtl_use_t;
 static void nvmtl_use_add(nvmtl_use_t *u, void *mem, BOOL own) {
-    if (!mem) return;
-    if (u->n + 192 >= u->cap) { const unsigned c = u->cap ? u->cap * 2 : 512;
-        void **m = realloc(u->m, c * sizeof *m); if (m) u->m = m;
-        unsigned char *h = realloc(u->how, c); if (h) u->how = h;
-        if (!m || !h) { u->cap = 0; return; }
-        u->cap = c; }
-    u->m[u->n] = mem; u->how[u->n++] = own;
+    if (!mem || u->failed) return;
+    // Leave room for the coverage buffer and every binding check. Growth
+    // failure disables this whole list. A later add must never restart at
+    // capacity 512 with the old entry count still in place.
+    const unsigned extra = 1 + sizeof(((nvk_cmdbuf *)0)->bmem) / sizeof(void *);
+    if (u->cap - u->n <= extra) {
+        if (u->cap > INT_MAX / 2) { u->failed = YES; u->cap = 0; return; }
+        const unsigned c = u->cap ? u->cap * 2 : 512;
+        void **m = realloc(u->m, c * sizeof *m);
+        if (m) u->m = m;
+        unsigned char *h = m ? realloc(u->how, c) : NULL;
+        if (!h) { u->failed = YES; u->cap = 0; return; }
+        u->how = h;
+        u->cap = c;
+    }
+    u->m[u->n] = mem;
+    u->how[u->n++] = own;
 }
 static void nvmtl_use_buffer(nvmtl_use_t *u, const nvk_buffer *b) { nvmtl_use_add(u, b->mem, !b->placed && !b->pool); }
 static BOOL nvmtl_use_resource(nvmtl_use_t *u, id r) {
     const Class k = object_getClass(r);
+    if (k == [NVMTLHeapPin class]) {
+        for (id member in [(NVMTLHeapPin *)r allMembers])
+            if (!nvmtl_use_resource(u, member)) return NO;
+        return YES;
+    }
     if (k == [NVMTLBuffer class]) { NVMTLBuffer *b = r; if (b->_heap) return NO; nvmtl_use_buffer(u, &b->_b); return YES; }
     if (k == [NVMTLTexture class]) {
         for (NVMTLTexture *t = r; t; t = t->_parent) {
@@ -698,9 +713,8 @@ static BOOL nvmtl_use_resource(nvmtl_use_t *u, id r) {
         return YES; }
     return k == [NVMTLRenderPipelineState class] || k == [NVMTLComputePipelineState class] || k == [NVMTLSamplerState class] || k == [NVMTLDepthStencilState class];
 }
-static void nvmtl_use_part(nvmtl_use_t *u, NVMTLSubmissionPart *part, NVMTLCommandQueue *q) {
+static void nvmtl_use_part(nvmtl_use_t *u, NVMTLSubmissionPart *part) {
     if (!nvmtl_vk_use_list_mode()) return;
-    @synchronized (q) { if (q->_resSets.count) return; }
     BOOL ok = YES;
     for (id r in part->resources) if (!nvmtl_use_resource(u, r)) { ok = NO;
         static _Atomic unsigned said; if (atomic_fetch_add(&said, 1) < 6) nvlog_raw("use list: a %s is used, this submission lists every memory", object_getClassName(r)); break; }
@@ -777,7 +791,7 @@ static BOOL nvmtl_ahead_no(int why, NVMTLSubmissionPart *part) {
         [self nvmtlMarkScheduled];
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
         nvmtl_vk_next_submit_band([_queue nvmtlBand]);
-        nvmtl_use_t use = { 0 }; nvmtl_use_part(&use, part, _queue);
+        nvmtl_use_t use = { 0 }; nvmtl_use_part(&use, part);
         const int r = nvmtl_vk_submit_begin(&part->commands, f);
         free(use.m); free(use.how);
         _nextSubmit++;
@@ -856,7 +870,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
             nvmtl_vk_next_submit_band([_queue nvmtlBand]);
             if (!f) result = nvmtl_vk_submit_wait(&part->commands);
             else {
-                nvmtl_use_t use = { 0 }; nvmtl_use_part(&use, part, _queue);
+                nvmtl_use_t use = { 0 }; nvmtl_use_part(&use, part);
                 result = nvmtl_vk_submit_begin(&part->commands, f);
                 free(use.m); free(use.how);
                 if (!result) {
@@ -932,6 +946,14 @@ static void nvmtl_gsub_ahead_pass1(void) {
     // the commit's kernel marks can wait for the accelerator lock, so they go in outside the class lock (see
     // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
     // (_commitMarking stops the submit-ahead pass) or completes it (it is not pending yet) before its marks are in.
+    NVMTLHeapPin *pin = nvmtl_command_residency(self);
+    if (pin) {
+        for (NVMTLSubmissionPart *part in _parts) {
+            // Sealed resource sets are owned by the recording until
+            // _commitMarking clears. Each event segment needs the same pin.
+            if (part->commands.cb) [(NVMTLResSet *)part->resources addObject:pin];
+        }
+    }
     nvmtl_ws_mark_pending(self);
     @synchronized ([NVMTLCommandBuffer class]) {
         _commitMarking = NO;

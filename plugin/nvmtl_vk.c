@@ -9905,9 +9905,12 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     const uint64_t sE = nvmtl_perf_now();
     if (pt[0]) { pt[1] = pt[0] + (sA - pt[0]) + (sD - sC); pt[2] = pt[1] + (sB - sA) + (sE - sD); pt[3] = pt[2] + (sC - sB); }
     nvmtl_xe_apply_band(band);
-    if (use.m) {   // <wtl> the arrays have room for the 192 of bmem </wtl>
-        if (c->cov) { if (use.n < use.cap) { use.m[use.n] = c->cov->args.mem; use.how[use.n++] = 0; } else use.m = NULL; }
-        for (unsigned k = 0; use.m && k < c->nbmem && use.n < use.cap; k++) { use.m[use.n] = c->bmem[k]; use.how[use.n++] = 2; }
+    // ANV must see a complete list or use its normal all-memory path.
+    if (use.m && (use.n > use.cap || c->nbmem > sizeof c->bmem / sizeof c->bmem[0] ||
+                  c->nbmem + (c->cov != NULL) > use.cap - use.n)) use.m = NULL;
+    if (use.m) {
+        if (c->cov) { use.m[use.n] = c->cov->args.mem; use.how[use.n++] = 0; }
+        for (unsigned k = 0; k < c->nbmem; k++) { use.m[use.n] = c->bmem[k]; use.how[use.n++] = 2; }
         atomic_store(&g_named_any, 1);
         pxe_submit_list(g_dev, (int)use.n, (const VkDeviceMemory *)use.m, use.how);
     }

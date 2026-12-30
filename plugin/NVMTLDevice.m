@@ -3415,8 +3415,10 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 }
 - (id<MTLResidencySet>)newResidencySetWithDescriptor:(MTLResidencySetDescriptor *)d error:(NSError **)err {
     if (err) *err = nil;
-    NVMTLResidencySet *r = [NVMTLResidencySet new]; r->_dev = self; r->_label = d.label; r->_allocs = [NSMutableArray new];
-    nvlog("newResidencySetWithDescriptor: -> %p (residency is implicit here)", (__bridge void *)r); return r;
+    NVMTLResidencySet *r = [[NVMTLResidencySet alloc] initWithCapacity:d.initialCapacity];
+    if (!r) return nil;
+    r->_dev = self; r->_label = [d.label copy];
+    nvlog("newResidencySetWithDescriptor: -> %p", (__bridge void *)r); return r;
 }
 - (id<MTLEvent>)newEvent { NVMTLEvent *e = [NVMTLEvent new]; e->_dev = self; return e; }
 - (id<MTLSharedEvent>)newSharedEvent { NVMTLSharedEvent *e = [NVMTLSharedEvent new]; e->_dev = self; return e; }

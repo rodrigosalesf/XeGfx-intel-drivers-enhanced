@@ -9,7 +9,7 @@ EXCLUDED = {'gc6_guard': 'excluded by g15/provas.py on active display systems'}
 SHELL = """
 app_args aviso_boots enc_inside gc6_guard instalar instalar_mux k5_scaled llvm_alone
 lower_passes lowlat medir_conta provas reader_late reflect_once report_gc6 xe_flippause
-xe_live_default xegfx_mux xg_aging xg_apptile xg_chunk xg_d3 xg_dmar xg_ebtime xg_env
+xe_live_default xe_residency xe_use_list xegfx_mux xg_aging xg_apptile xg_chunk xg_d3 xg_dmar xg_ebtime xg_env
 xg_gtclock xg_kept xg_kpages xg_loose xg_pm_down xg_pm_gates xg_pool_desk xg_stretch
 xg_subgroup xg_vmtrace xgthreads xifb_auxbl xifb_hidpi13 xifb_lost xifb_mux xifb_sim
 xifb_ten xifb_tiles
@@ -106,9 +106,11 @@ def jobs(a, out):
     require = ('gpu', 'provider', 'translator')
     yield Job('gpu_archive', 'gpu', [('roundtrip', python + ['tools/tests/gpu/archive.py',
               '--provider', a.provider, '--translator', a.translator, '--output', out / 'gpu_archive/run'])], require)
-    yield Job('gpu_events', 'gpu', [('queues', python + ['tools/tests/gpu/metal.py',
-              '--suite', 'events', '--provider', a.provider, '--translator', a.translator,
-              '--output', out / 'gpu_events/run'])], require)
+    for suite in ('events', 'residency'):
+        name = 'gpu_' + suite
+        yield Job(name, 'gpu', [('client', python + ['tools/tests/gpu/metal.py',
+                  '--suite', suite, '--provider', a.provider, '--translator', a.translator,
+                  '--output', out / name / 'run'])], require)
     vfe = python + ['aci/tests/vfe/run.py']
     folder = out / 'gpu_vfe/run'
     yield Job('gpu_vfe', 'gpu', [('readback', vfe + [a.provider, folder, '--translator', a.translator, '--glass']),

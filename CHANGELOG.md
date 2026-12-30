@@ -4,6 +4,10 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Committed residency sets now pin distinct buffers, textures and heap
+  members for each Metal 3 and 4 submission. Application changes cannot
+  release an earlier submission's snapshot. ANV receives complete lists or
+  uses its full fallback if list allocation fails.
 - Fixed a Metal 4 queue deadlock when a consumer waited before a producer
   on another queue. Recordings now reserve capacity only on their chosen
   queue at submission. Added offscreen signal, ordering and data checks.

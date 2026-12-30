@@ -526,8 +526,8 @@ API_AVAILABLE(macos(26.0))
     return [self renderCommandEncoderWithDescriptor:d];
 }
 - (id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder { nvlog("Metal 4: machine learning encoders are not implemented"); return nil; }
-- (void)useResidencySet:(id<MTLResidencySet>)s { if (!_sets) _sets = [NSMutableArray new]; if (s) [_sets addObject:s]; }   // held until commit; residency is implicit here
-- (void)useResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])s count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self useResidencySet:s[i]]; }
+- (void)useResidencySet:(id<MTLResidencySet>)s { if (!_sets) _sets = [NSMutableArray new]; if (s) [_sets addObject:s]; }
+- (void)useResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])s count:(NSUInteger)n { if (!s) return; for (NSUInteger i = 0; i < n; i++) [self useResidencySet:s[i]]; }
 - (void)pushDebugGroup:(NSString *)s { [[self nvmtlUnderlying] pushDebugGroup:s]; }
 - (void)popDebugGroup { [[self nvmtlUnderlying] popDebugGroup]; }
 - (void)writeTimestampIntoHeap:(id<MTL4CounterHeap>)h atIndex:(NSUInteger)i {
@@ -582,9 +582,14 @@ API_AVAILABLE(macos(26.0))
             if (batch) [batch xeStart:0 end:0 error:[NSError errorWithDomain:MTL4CommandQueueErrorDomain code:MTL4CommandQueueErrorInternal userInfo:nil]];
             continue;
         }
-        NSArray *sets=[c->_sets copy];
+        NSArray *queueSets;
+        @synchronized (self) { queueSets = [_sets copy]; }
+        NSArray *sets = [c->_sets copy];
+        for (id set in queueSets) [u useResidencySet:set];
+        for (id set in sets) [u useResidencySet:set];
+        [c->_sets removeAllObjects];
         [u addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            (void)sets;  // retain residency sets until completion
+            (void)sets; (void)queueSets;  // keep the registrations through completion
             if (batch) [batch xeStart:done.GPUStartTime end:done.GPUEndTime error:done.error];
         }];
         c->_committed=YES; c->_u=nil; c->_begun=NO;
@@ -619,9 +624,9 @@ API_AVAILABLE(macos(26.0))
 }
 - (void)waitForDrawable:(id<MTLDrawable>)d {}
 - (void)addResidencySet:(id<MTLResidencySet>)s { @synchronized (self) { if (!_sets) _sets = [NSMutableArray new]; if (s && ![_sets containsObject:s]) [_sets addObject:s]; } }
-- (void)addResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])s count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self addResidencySet:s[i]]; }
+- (void)addResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])s count:(NSUInteger)n { if (!s) return; for (NSUInteger i = 0; i < n; i++) [self addResidencySet:s[i]]; }
 - (void)removeResidencySet:(id<MTLResidencySet>)s { @synchronized (self) { [_sets removeObject:s]; } }
-- (void)removeResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])s count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self removeResidencySet:s[i]]; }
+- (void)removeResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])s count:(NSUInteger)n { if (!s) return; for (NSUInteger i = 0; i < n; i++) [self removeResidencySet:s[i]]; }
 - (void)updateTextureMappings:(id<MTLTexture>)t heap:(id<MTLHeap>)h operations:(const MTL4UpdateSparseTextureMappingOperation [])o count:(NSUInteger)n { nvlog("Metal 4: sparse texture mapping updates through the queue are not implemented"); }
 - (void)copyTextureMappingsFromTexture:(id<MTLTexture>)s toTexture:(id<MTLTexture>)d operations:(const MTL4CopySparseTextureMappingOperation [])o count:(NSUInteger)n { nvlog("Metal 4: sparse texture mapping copies through the queue are not implemented"); }
 - (void)updateBufferMappings:(id<MTLBuffer>)b heap:(id<MTLHeap>)h operations:(const MTL4UpdateSparseBufferMappingOperation [])o count:(NSUInteger)n { nvlog("Metal 4: sparse buffer mapping updates through the queue are not implemented"); }

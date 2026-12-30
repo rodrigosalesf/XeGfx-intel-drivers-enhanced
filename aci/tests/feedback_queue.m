@@ -76,6 +76,7 @@ int main(void) { @autoreleasepool {
 @implementation Pending
 - (void)addCompletedHandler:(MTLCommandBufferHandler)handler { self.handler = handler; }
 - (void)commit { self.committed++; }
+- (void)useResidencySet:(id<MTLResidencySet>)set { (void)set; }
 - (void)finish {
     MTLCommandBufferHandler handler = self.handler;
     self.handler = nil;

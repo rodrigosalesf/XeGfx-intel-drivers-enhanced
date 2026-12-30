@@ -139,9 +139,7 @@ static int nvmtl_tile_born(IOSurfaceRef surf, uint32_t w, uint32_t h, uint32_t b
   NSString *_vname, *_fname, *_blend, *_vdesc; MTLRenderPipelineDescriptor *_descriptor; NSMutableDictionary *_samplerVariants;
   NVMTLFunction *_linkedVert, *_linkedFrag; uint32_t _a8mask; uint8_t _cov; } @end
 @interface NVMTLCommandQueue : NSObject <MTLCommandQueue> {
-  // _resSets: the residency sets this queue was given. A set retains its allocations, so holding the
-  // set is what keeps them alive; without this nobody did, and an app that handed its only reference
-  // to the queue had every resource in the set freed under work the queue had not finished.
+  // Queue registrations are captured at command submission.
   @public nvk_queue _q; id _dev; id _completionQueue; dispatch_queue_t _callbackOrderQueue; NSMutableArray *_reservations; dispatch_semaphore_t _capacity; NSUInteger _capacityCount; NSMutableArray *_resSets;
   BOOL _recordingOnly;
 }
@@ -169,6 +167,7 @@ static int nvmtl_tile_born(IOSurfaceRef surf, uint32_t w, uint32_t h, uint32_t b
   NSUInteger _nextPart;
   NSUInteger _nextSubmit;
   id _reservation;
+  NSMutableArray *_residencySets;
   NSCondition *_completionCondition;
   dispatch_group_t _callbackGroup, _scheduledGroup;
   BOOL _wasScheduled, _executionDone, _completionReady, _scheduleAfterPublish;
@@ -193,7 +192,10 @@ static int nvmtl_tile_born(IOSurfaceRef surf, uint32_t w, uint32_t h, uint32_t b
   int _stencil; uint32_t _sf[6], _sb[6]; } @end
 @interface NVMTLSamplerState : NSObject <MTLSamplerState> { @public nvk_sampler _s; NSDictionary *_pixelState; uint64_t _resid; } @end
 @interface NVMTLFence : NSObject <MTLFence> { @public id<MTLDevice> _dev; NSString *_label; } @end
-@interface NVMTLResidencySet : NSObject <MTLResidencySet> { @public id<MTLDevice> _dev; NSString *_label; NSMutableArray *_allocs; } @end
+@interface NVMTLResidencySet : NSObject <MTLResidencySet> { @public id<MTLDevice> _dev; NSString *_label; }
+- (instancetype)initWithCapacity:(NSUInteger)n;
+- (NSArray *)nvmtlCommittedAllocations;
+@end
 @interface NVMTLEvent : NSObject <MTLEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; } @end
 @interface NVMTLSharedEvent : NSObject <MTLSharedEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; NSMutableArray *_notifications; } @end
 @interface NVMTLHeap : NSObject <MTLHeap> {

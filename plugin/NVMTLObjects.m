@@ -317,11 +317,9 @@ static uint64_t nvmtl_ep_now(void);
 static inline void nvmtl_res3_wait_move(int *rs) { while (__atomic_load_n(rs, __ATOMIC_ACQUIRE) == 2) sched_yield(); }
 static void nvmtl_res2_kick(int scan);
 static _Atomic int gRes2Scan;
-static Class gNVMTLTexClass;
 static inline void nvmtl_resref(id o, int d) {
-    if (!gNVMTLTexClass) gNVMTLTexClass = [NVMTLTexture class];
-    if (![o isKindOfClass:gNVMTLTexClass]) {
-        static Class BC; if (!BC) BC = [NVMTLBuffer class];
+    if (![o isKindOfClass:[NVMTLTexture class]]) {
+        const Class BC = [NVMTLBuffer class];
         if (object_getClass(o) != BC) return;
         NVMTLBuffer *b = o;
         const int v = __atomic_add_fetch(&b->_resRefs, d, __ATOMIC_ACQ_REL);
@@ -743,7 +741,7 @@ static int nvmtl_res3_move(NVMTLBuffer *b, int to_sys) {
     __atomic_store_n(&b->_rstate, 0, __ATOMIC_RELEASE);
     return r;
 }
-static inline BOOL r2_tex(id o) { return [o isKindOfClass:gNVMTLTexClass]; }
+static inline BOOL r2_tex(id o) { return [o isKindOfClass:[NVMTLTexture class]]; }
 static inline int *r2_rst(id o)  { if (r2_tex(o)) { NVMTLTexture *t = o; return &t->_rstate; }  NVMTLBuffer *b = o; return &b->_rstate; }
 static inline int *r2_refs(id o) { if (r2_tex(o)) { NVMTLTexture *t = o; return &t->_resRefs; } NVMTLBuffer *b = o; return &b->_resRefs; }
 static inline int *r2_want(id o) { if (r2_tex(o)) { NVMTLTexture *t = o; return &t->_wantOn; }  NVMTLBuffer *b = o; return &b->_wantOn; }
@@ -762,7 +760,6 @@ static void nvmtl_res2_pass(void) {
     os_unfair_lock_lock(&gRes2RegLock); all = gRes2Reg.count ? gRes2Reg.allObjects : nil; os_unfair_lock_unlock(&gRes2RegLock);
     const uint64_t want = atomic_exchange(&gRes2Want, 0);
     if (!all.count) return;
-    if (!gNVMTLTexClass) gNVMTLTexClass = [NVMTLTexture class];
     if (!nvmtl_ep_room()) { nvlog("residency (res2): PAUSED - a command buffer from %llu epochs ago has not completed; nothing moves until it does",
                                   (unsigned long long)(atomic_load(&gRes2Epoch) - atomic_load(&gRes2Drained))); return; }
     const uint64_t tick = atomic_load(&gRes2Tick);
@@ -3648,12 +3645,11 @@ static _Atomic uint64_t gHeapPinRefsTaken, gHeapPinRefsSkipped;
 // Does nvmtl_resref on this member do anything anyone reads? See the comment above NVMTLHeapPin for each reader.
 static BOOL nvmtl_heap_pin_needs_ref(id o) {
     if (nvmtl_heap_pin_legacy()) return YES;
-    if (!gNVMTLTexClass) gNVMTLTexClass = [NVMTLTexture class];
-    if ([o isKindOfClass:gNVMTLTexClass]) {
+    if ([o isKindOfClass:[NVMTLTexture class]]) {
         NVMTLTexture *t = o; if (t->_parent) t = t->_parent;   // nvmtl_resref counts on the owner
         return !(t->_heap || t->_subHeap || t->_backBuf);
     }
-    static Class BC; if (!BC) BC = [NVMTLBuffer class];
+    const Class BC = [NVMTLBuffer class];
     if (object_getClass(o) != BC) return NO;   // nvmtl_resref ignores every other class already
     NVMTLBuffer *b = o;
     return !(b->_heap || b->_subHeap);
@@ -8129,6 +8125,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt { NVPROF(NVP
 @end
 
 #pragma mark - command buffer / queue
+#import "NVMTLResidency.m"
 #import "NVMTLEventSync.m"
 @implementation NVMTLCommandBuffer
 // Never a lock on the command buffer itself: apps may hold @synchronized(commandBuffer) around -waitUntilCompleted
@@ -8156,12 +8153,16 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt { NVPROF(NVP
     }
     return self;
 }
-// as on the queue, but for this command buffer only: holding the set holds its allocations, and the
-// resource set is released when the command buffer completes
-- (void)useResidencySet:(id<MTLResidencySet>)r { nvmtl_retain_resource(self, r); }
+- (void)useResidencySet:(id<MTLResidencySet>)r {
+    if (!r) return;
+    @synchronized ([NVMTLResidencySet class]) {
+        if (!_residencySets) _residencySets = [NSMutableArray new];
+        if (![_residencySets containsObject:r]) [_residencySets addObject:r];
+    }
+}
 - (void)useResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])r count:(NSUInteger)n {
     if (!r) return;
-    for (NSUInteger i = 0; i < n; i++) nvmtl_retain_resource(self, r[i]);
+    for (NSUInteger i = 0; i < n; i++) [self useResidencySet:r[i]];
 }
 - (NSMutableDictionary *)userDictionary {
     @synchronized ([NVMTLCommandBuffer class]) { if (!_userDictionary) _userDictionary = [NSMutableDictionary new]; return _userDictionary; }
@@ -8721,12 +8722,12 @@ static int nvmtl_free_quiet(void) {
     return YES;
 }
 - (BOOL)setBackgroundGPUPriority:(NSUInteger)priority offset:(uint16_t)offset { (void)offset; return [self setBackgroundGPUPriority:priority]; }
-// Residency is implicit in this backend, so these only have to hold the set: a set retains the
-// allocations added to it, so the app may hand the queue its only reference and release its own.
-// They are called from any thread, hence the lock.
 - (void)addResidencySet:(id<MTLResidencySet>)r {
     if (!r) return;
-    @synchronized (self) { if (!_resSets) _resSets = [NSMutableArray new]; [_resSets addObject:r]; }
+    @synchronized ([NVMTLResidencySet class]) {
+        if (!_resSets) _resSets = [NSMutableArray new];
+        if (![_resSets containsObject:r]) [_resSets addObject:r];
+    }
 }
 - (void)addResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])r count:(NSUInteger)n {
     if (!r) return;
@@ -8734,7 +8735,7 @@ static int nvmtl_free_quiet(void) {
 }
 - (void)removeResidencySet:(id<MTLResidencySet>)r {
     if (!r) return;
-    @synchronized (self) { [_resSets removeObject:r]; }
+    @synchronized ([NVMTLResidencySet class]) { [_resSets removeObject:r]; }
 }
 - (void)removeResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])r count:(NSUInteger)n {
     if (!r) return;
@@ -8803,23 +8804,6 @@ static int nvmtl_free_quiet(void) {
 - (NSUInteger)maxCommandBufferCount { return nvmtl_async_commit_on() && _capacityCount ? _capacityCount : 64; }
 @end
 
-#pragma mark - residency + events (2026-09-21, honest no-op objects)
-@implementation NVMTLResidencySet
-- (id<MTLDevice>)device { return _dev; }
-- (NSString *)label { return _label; }
-- (uint64_t)allocatedSize { uint64_t s = 0; for (id<MTLAllocation> a in _allocs) s += [a allocatedSize]; return s; }
-- (void)requestResidency {}
-- (void)endResidency {}
-- (void)addAllocation:(id<MTLAllocation>)a { if (a) [_allocs addObject:a]; }
-- (void)addAllocations:(const id<MTLAllocation> __unsafe_unretained [])a count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) if (a[i]) [_allocs addObject:a[i]]; }
-- (void)removeAllocation:(id<MTLAllocation>)a { if (a) [_allocs removeObject:a]; }
-- (void)removeAllocations:(const id<MTLAllocation> __unsafe_unretained [])a count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) if (a[i]) [_allocs removeObject:a[i]]; }
-- (void)removeAllAllocations { [_allocs removeAllObjects]; }
-- (BOOL)containsAllocation:(id<MTLAllocation>)a { return a && [_allocs containsObject:a]; }
-- (NSArray<id<MTLAllocation>> *)allAllocations { return [_allocs copy]; }
-- (NSUInteger)allocationCount { return _allocs.count; }
-- (void)commit {}
-@end
 // Sparse mapping is applied when the call is made, not at its place on the GPU timeline: a bind waits for the queue before it removes
 // anything, so work already submitted is safe, and work encoded earlier in this same command buffer sees the new mapping.
 @implementation NVMTLResourceStateCommandEncoder
