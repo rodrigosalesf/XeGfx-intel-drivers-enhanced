@@ -28,7 +28,10 @@ static uint64_t check(const char *hex,const char *label){
 int main(){
  assert(count(true)==XeTiming::Count&&count(false)==1&&XeTiming::Count==38);
  assert(known(true,2)&&!known(false,2)&&known(true,38)&&!known(true,39));
- assert(caps(true,nullptr,0)==0&&allowed(0,1)&&!allowed(0,2));
+ // No EDID is not evidence of a 1080p-capable sink. The legacy
+ // preference for 1080p still applies to displays that advertise it.
+ assert(caps(true,nullptr,0)==0&&!allowed(0,1)&&!allowed(0,2));
+ assert(allowed(1,1)&&!allowed(1,2));
  const auto h=check(home,"Samsung-A"),s=check(samsung,"Samsung-B"),l=check(lg,"LG"),o=check(odyssey,"Odyssey");
  assert((h&15)==15&&(s&15)==15&&(l&15)==15&&(o&1)&&!(o&2)&&!(o&8)&&(o&4));
  // Verified EDID with only a native CTA 720p60, no 1080p.

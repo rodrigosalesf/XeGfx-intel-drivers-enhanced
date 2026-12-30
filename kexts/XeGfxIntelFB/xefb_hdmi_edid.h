@@ -138,16 +138,22 @@ template<class IO> Result block(IO &io,unsigned pin,unsigned offset,uint8_t *p) 
 // The fixed 256-byte caller buffer permits the base plus first extension.
 // Preserve the original advertised count: this is a verified prefix, not
 // a rewritten EDID. E-DDC segment-pointer reads belong to the wired driver.
-template<class IO> Result edid(IO &io,unsigned pin,uint8_t *p,unsigned &n) {
-    n=0; Result r=block(io,pin,0,p);
-    if(r!=OK) return r;
-    if(!checkedBlock(p,true)) return InvalidEDID;
-    if(p[126]) {
-        r=block(io,pin,128,p+128);
-        if(r!=OK) return r;
-        if(!checkedBlock(p+128,false)) return InvalidEDID;
+template<class IO> Result edid(IO &io, unsigned pin, uint8_t (&out)[256], unsigned &n) {
+    // Never expose a half-read extension or the previous sink's data when
+    // HPD drops, the transfer times out or a checksum fails.
+    n = 0;
+    for (auto &byte : out) byte = 0;
+    uint8_t blocks[256];
+    Result r = block(io, pin, 0, blocks);
+    if (r != OK) return r;
+    if (!checkedBlock(blocks, true)) return InvalidEDID;
+    if (blocks[126]) {
+        r = block(io, pin, 128, blocks + 128);
+        if (r != OK) return r;
+        if (!checkedBlock(blocks + 128, false)) return InvalidEDID;
     }
-    n=p[126]?256:128;
+    n = blocks[126] ? 256 : 128;
+    for (unsigned i = 0; i < n; ++i) out[i] = blocks[i];
     return OK;
 }
 }

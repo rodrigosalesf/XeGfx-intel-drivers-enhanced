@@ -45,7 +45,13 @@ inline bool ctaVicUnchecked(const uint8_t *p,unsigned n,unsigned vic,bool native
   const unsigned end=c[2];if(end<4)return false;
   for(unsigned i=4;i<end;){
    unsigned tag=c[i]>>5,len=c[i]&31;++i;
-   if(tag==2)for(unsigned j=0;j<len;++j)if((c[i+j]&127)==vic&&(!nativeOnly||(c[i+j]&128)))return true;
+   if(tag==2)for(unsigned j=0;j<len;++j){
+    // CTA only encodes the native flag on VIC 1..64. 193..253
+    // are eight-bit codes, not aliases of older seven-bit timings.
+    const unsigned svd=c[i+j];
+    const bool native=svd>=129&&svd<=192;
+    if((native?svd-128:svd)==vic&&(!nativeOnly||native))return true;
+   }
    i+=len;
   }
   return false;
@@ -100,7 +106,9 @@ inline uint64_t advertised(const uint8_t *p,unsigned n){
 inline bool supportsMode(const uint8_t *p,unsigned n,unsigned id){return XeTiming::valid(id)&&(advertised(p,n)&(1ull<<(id-1)));}
 inline bool supports(const uint8_t *p,unsigned n){return advertised(p,n)!=0;}
 inline unsigned preferredMode(const uint8_t *p,unsigned n,uint64_t mask){
- if(!mask||!validEdid(p,n))return 1;
+ // A caller may still hold a mask from before the last hotplug.
+ mask &= advertised(p,n);
+ if(!mask)return 0;
  auto has=[&](unsigned id){return (mask&(1ull<<(id-1)))!=0;};
  if(p[24]&2)for(unsigned id=1;id<=XeTiming::Count;++id)if(has(id)&&dtdMode(p+54,XeTiming::get(id)))return id;
  if(has(1))return 1; // proven full-HD fallback over CTA-native lower rates
@@ -110,7 +118,7 @@ inline unsigned preferredMode(const uint8_t *p,unsigned n,uint64_t mask){
   const auto &m=XeTiming::get(id);const uint64_t s=uint64_t(m.h)*m.v*100000+m.millihz;
   if(s>score){score=s;best=id;}
  }
- return best?best:1;
+ return best;
 }
 inline int hex(char c){return c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:-1;}
 inline bool decode(const char *s,uint8_t *out,unsigned &n) {
@@ -132,8 +140,7 @@ inline bool decode(const char *s,uint8_t *out,unsigned &n) {
     n=size;return true;
 }
 // A valid HDMI VSDB identifies the HDMI sink. A DVI-only EDID retains DVI mode.
-inline bool hdmiSink(const uint8_t *p,unsigned n) {
- if(!supports(p,n))return false;
+inline bool hdmiVsdbUnchecked(const uint8_t *p,unsigned n) {
  return anyCtaUnchecked(p,n,[](const uint8_t *c){
   const unsigned end=c[2];
   for(unsigned i=4;i<end;){
@@ -144,18 +151,42 @@ inline bool hdmiSink(const uint8_t *p,unsigned n) {
   return false;
  });
 }
+inline bool hdmiSink(const uint8_t *p,unsigned n) {
+ return supports(p,n) && hdmiVsdbUnchecked(p,n);
+}
+// A checked prefix is useful to the diagnostic reader. An active stream
+// additionally needs a complete EDID and an explicit LPCM SAD. Validate
+// all audio blocks before offering even the first matching descriptor.
+inline bool stereo48Unchecked(const uint8_t *p, unsigned n, bool allowBasic) {
+    bool basic = false, explicitPcm = false;
+    unsigned count = 0;
+    for (unsigned off = 128; off < n; off += 128) {
+        const auto *c = p + off;
+        if (c[0] != 2) continue;
+        if (c[1] < 3 || c[1] > 7) return false;
+        basic |= (c[3] & 0x40) != 0;
+        for (unsigned i = 4; i < c[2];) {
+            const unsigned tag = c[i] >> 5, len = c[i] & 31;
+            ++i;
+            if (tag == 1) {
+                if (!len || len % 3 || count + len / 3 > 15) return false;
+                count += len / 3;
+                for (unsigned j = 0; j < len; j += 3) {
+                    const auto *sad = c + i + j;
+                    if (((sad[0] >> 3) & 15) != 1) continue;
+                    if ((sad[0] & 0x80) || (sad[1] & 0x80) || !sad[1] ||
+                        (sad[2] & 0xf8) || !sad[2]) return false;
+                    // Both rate and depth must occur in the SAME SAD.
+                    if ((sad[0] & 7) >= 1 && (sad[1] & 4) && (sad[2] & 1)) explicitPcm = true;
+                }
+            }
+            i += len;
+        }
+    }
+    return explicitPcm || (allowBasic && basic);
+}
 inline bool pcm48(const uint8_t *p,unsigned n) {
- if(!hdmiSink(p,n))return false;
- return anyCtaUnchecked(p,n,[](const uint8_t *c){
-  const unsigned end=c[2];
-  for(unsigned i=4;i<end;){
-   unsigned tag=c[i]>>5,len=c[i]&31;++i;
-   if(tag==1&&len%3==0)for(unsigned j=0;j<len;j+=3)
-    if((c[i+j]>>3)==1&&(c[i+j]&7)>=1&&(c[i+j+1]&4)&&(c[i+j+2]&1))return true;
-   i+=len;
-  }
-  return (c[3]&0x40)!=0; // basic audio: LPCM stereo 32/44.1/48kHz 16-bit
- });
+ return hdmiSink(p,n) && stereo48Unchecked(p,n,true);
 }
 inline unsigned ceaRevision(const uint8_t *p,unsigned n){
  if(!validEdid(p,n))return 0;

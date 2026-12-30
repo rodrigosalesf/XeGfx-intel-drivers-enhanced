@@ -72,9 +72,16 @@ int main() {
     multi.data[127]=uint8_t(0u-sum);
     assert(edid(multi,2,buf,n)==OK&&n==256&&buf[126]==2&&multi.reads==64&&!multi.held);
     Mock no;no.hpd=0;assert(edid(no,2,buf,n)==NoHPD&&n==0&&no.writes.empty());
+    // Refusals must not retain a previous display in the caller's cache.
+    for (uint8_t value : buf) assert(!value);
+    Mock one;
+    one.data[126]=0; ++one.data[127];
+    assert(edid(one,2,buf,n)==OK && n==128);
+    for (unsigned j=128;j<sizeof buf;++j) assert(buf[j]==0);
     Mock busy;busy.select=1;assert(edid(busy,2,buf,n)==Busy&&busy.writes.empty());
     Mock bad;bad.data[10]=1;assert(edid(bad,2,buf,n)==InvalidEDID&&n==0&&bad.select==0);
     Mock removed;removed.drop=true;assert(edid(removed,2,buf,n)==Removed&&n==0&&removed.select==0);
+    for (uint8_t value : buf) assert(!value);
     Mock timed;timed.timeout=true;assert(edid(timed,2,buf,n)==Timeout&&n==0&&timed.sleeps<=120&&timed.select==0);
     Mock nak;nak.nak=true;assert(edid(nak,2,buf,n)==Nak&&n==0&&nak.select==0&&nak.writes.size()==6 && !nak.held);
     Mock other;other.held=true;assert(edid(other,2,buf,n)==Busy&&other.writes.empty()&&other.held);

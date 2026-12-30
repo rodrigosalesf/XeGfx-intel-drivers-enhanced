@@ -9,6 +9,6 @@ inline uint64_t caps(bool all,const uint8_t *e,unsigned n){
 }
 inline unsigned count(bool all){return all?XeTiming::Count:1;}
 inline bool known(bool all,unsigned mode){return mode==1||(all&&XeTiming::valid(mode));}
-inline bool allowed(uint64_t mask,unsigned mode){return XeTiming::valid(mode)&&(mask?(mask&(1ull<<(mode-1))):mode==1);}
+inline bool allowed(uint64_t mask,unsigned mode){return XeTiming::valid(mode)&&(mask&(1ull<<(mode-1)));}
 inline unsigned defaultMode(const uint8_t *e,unsigned n,uint64_t mask){return XeModes::preferredMode(e,n,mask);}
 }

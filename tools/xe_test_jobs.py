@@ -26,6 +26,7 @@ HDMI_CASES = {
     'timing_packet': 'HDMI timing/AVI:',
     'eld': 'ELD real Samsung sinks:',
     'extensions': 'HDMI review:',
+    'hotplug': 'HDMI hotplug:',
 }
 HOST = {
     'panel_depth': 'tools/tests/host/panel_depth.cpp',
