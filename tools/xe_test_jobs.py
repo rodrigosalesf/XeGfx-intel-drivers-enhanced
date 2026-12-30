@@ -27,6 +27,7 @@ HDMI_CASES = {
     'eld': 'ELD real Samsung sinks:',
     'extensions': 'HDMI review:',
     'hotplug': 'HDMI hotplug:',
+    'audio': 'HDMI audio:',
 }
 HOST = {
     'panel_depth': 'tools/tests/host/panel_depth.cpp',
