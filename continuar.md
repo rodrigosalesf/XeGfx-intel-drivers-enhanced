@@ -46,7 +46,7 @@ python3 -IB tools/test.py --list
 
 **Pendência de integração para a sessão 12.** Implementar os adaptadores físicos de DDC/SCDC, controle de uma segunda saída e associação ao HDA antes da qualificação. Repetir a GPU isolada e a cadência antes de comparar versões. DP e USB-C precisam de seus próprios caminhos. Na sessão 13, verificar 4K60 real, PCM, remoção e retorno após repouso antes e depois de reconectar o cabo. O modelo não substitui essa verificação.
 
-**Pendência já isolada para a sessão 07.** No modelo Acer, forçar `+modesleep=3` sem a máscara de recuperação resulta nas mesmas 198 falhas na base e no código da sessão 04. Com a configuração do [guia do simulador](tools/tests/README.md#output-identity-and-vblank), foram 1.004 quadros, oito treinamentos e zero falhas. Conferir as precondições de energia antes de interpretar os resultados. Manter a suspensão real bloqueada nesta bancada.
+**Pendência já isolada para a sessão 07.** No modelo Acer, forçar `+modesleep=3` sem a máscara de recuperação resulta nas mesmas 198 falhas na base e no código da sessão 03. Com a configuração do [guia do simulador](tools/tests/README.md#output-identity-and-vblank), foram 1.004 quadros, oito treinamentos e zero falhas. Conferir as precondições de energia antes de interpretar os resultados. Manter a suspensão real bloqueada nesta bancada.
 
 ## Roadmap das sessões 05 a 13
 
