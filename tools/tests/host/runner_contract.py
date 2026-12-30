@@ -57,7 +57,7 @@ class Contracts(unittest.TestCase):
         cases = runner.HDMI_CASES
         self.assertEqual(set(cases), {p.stem[5:] for p in (TOOLS.parent / 'harness/hdmi').glob('test_*.cpp')})
         self.assertTrue({'ddc', 'clock', 'catalog', 'timing_packet', 'eld', 'extensions',
-                         'hotplug', 'audio', 'route', 'segments'} <= set(cases))
+                         'hotplug', 'audio', 'route', 'segments', 'adlp'} <= set(cases))
         # Successful processes without their own completion line cannot pass.
         for omitted in [None, *cases]:
             steps = [('run-' + case, ['/bin/echo', '' if case == omitted else marker])

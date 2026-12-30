@@ -30,6 +30,7 @@ HDMI_CASES = {
     'audio': 'HDMI audio:',
     'route': 'HDMI route:',
     'segments': 'HDMI E-DDC:',
+    'adlp': 'HDMI ADL-P:',
 }
 HOST = {
     'panel_depth': 'tools/tests/host/panel_depth.cpp',
