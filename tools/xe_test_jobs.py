@@ -17,6 +17,16 @@ xifb_ten xifb_tiles xifb_vblank
 # A test that substitutes a tool, an installer, or a boot service gets a
 # separate mode. Only the fixtures run. No live installer is a runner job.
 FIXTURES = {'instalar', 'instalar_mux', 'xegfx_mux', 'report_gc6', 'provas', 'medir_conta', 'aviso_boots'}
+# Keep a distinct completion line for each executable. A stub that exits
+# successfully without running its assertions must not pass the whole job.
+HDMI_CASES = {
+    'ddc': 'HDMI DDC:',
+    'clock': 'HDMI clock:',
+    'catalog': 'HDMI EDID:',
+    'timing_packet': 'HDMI timing/AVI:',
+    'eld': 'ELD real Samsung sinks:',
+    'extensions': 'HDMI review:',
+}
 HOST = {
     'panel_depth': 'tools/tests/host/panel_depth.cpp',
     'visual_reference': 'tools/test_xifb_visual.cpp',
@@ -64,6 +74,16 @@ def jobs(a, out):
             requires = ('xnu_ref',)
         yield Job(name, 'shim', [('extract-build-run', ['/bin/bash', 'shim/tests/run.sh', source.stem])],
                   requires, env)
+    hdmi_steps = []
+    for case in HDMI_CASES:
+        source = ROOT / 'harness/hdmi' / ('test_' + case + '.cpp')
+        binary = out / 'xifb_hdmi' / case
+        hdmi_steps.append(('compile-' + case, [
+            'clang++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-UNDEBUG',
+            '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-Ikexts/XeGfxIntelFB',
+            source, '-o', binary]))
+        hdmi_steps.append(('run-' + case, [binary]))
+    yield Job('xifb_hdmi', 'cpu', hdmi_steps)
     for name, source in HOST.items():
         cpp = source.endswith('.cpp')
         compiler = ['clang++', '-std=c++17'] if cpp else ['clang', '-std=gnu11']

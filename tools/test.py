@@ -22,7 +22,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from xe_test_jobs import EXCLUDED, Job, ROOT, jobs
+from xe_test_jobs import EXCLUDED, HDMI_CASES, Job, ROOT, jobs
 sys.path.pop(0)
 
 
@@ -119,6 +119,20 @@ def run_job(job, output, timeout):
                                          seconds=round(time.monotonic() - before, 3)))
             if code:
                 result.update(status='failed', failed_stage=label)
+                break
+    if job.name == 'xifb_hdmi' and result['status'] == 'passed':
+        completed = []
+        stage = None
+        for line in path.read_text(errors='replace').splitlines():
+            if line.startswith('STAGE '):
+                stage = line[6:]
+            elif stage and stage.startswith('run-') and stage[4:] in HDMI_CASES:
+                if line.startswith(HDMI_CASES[stage[4:]]):
+                    completed.append(stage[4:])
+        result['completed'] = completed
+        for case in HDMI_CASES:
+            if completed.count(case) != 1:
+                result.update(status='failed', failed_stage='missing-' + case)
                 break
     if job.kind in ('rust', 'shim') or job.name in ('llvm_alone', 'lowlat'):
         content = path.read_text(errors='replace')

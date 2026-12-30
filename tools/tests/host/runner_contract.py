@@ -44,6 +44,31 @@ class Contracts(unittest.TestCase):
         self.assertIn('runner_contract', by_name)
         self.assertIn('xg_pm_gates', by_name)
 
+    def test_hdmi_inventory_and_missing_execution(self):
+        inventory = json.loads(self.cli('--list', '--only', 'xifb_hdmi', '--require', 'xifb_hdmi'))
+        selected = [j for j in inventory['jobs'] if j['selected']]
+        self.assertEqual([j['name'] for j in selected], ['xifb_hdmi'])
+        self.assertTrue(selected[0]['required'])
+        self.assertEqual(selected[0]['missing'], [])
+        sys.path.insert(0, str(TOOLS))
+        self.addCleanup(sys.path.pop, 0)
+        import test as runner
+        cases = runner.HDMI_CASES
+        self.assertEqual(set(cases), {p.stem[5:] for p in (TOOLS.parent / 'harness/hdmi').glob('test_*.cpp')})
+        self.assertTrue({'ddc', 'clock', 'catalog', 'timing_packet', 'eld', 'extensions'} <= set(cases))
+        # Successful processes without their own completion line cannot pass.
+        for omitted in [None, *cases]:
+            steps = [('run-' + case, ['/bin/echo', '' if case == omitted else marker])
+                     for case, marker in cases.items()]
+            folder = self.root / (omitted or 'control')
+            folder.mkdir()
+            r = runner.run_job(runner.Job('xifb_hdmi', 'cpu', steps), folder, 10)
+            self.assertEqual(r['status'], 'failed' if omitted else 'passed')
+            if omitted:
+                self.assertEqual(r['failed_stage'], 'missing-' + omitted)
+        failed = runner.Job('xifb_hdmi', 'cpu', [('run-ddc', ['/bin/sh', '-c', 'exit 9'])])
+        self.assertEqual(runner.run_job(failed, self.root, 5)['failed_stage'], 'run-ddc')
+
     def test_required_adds_selection_and_fails_on_missing_inputs(self):
         self.cli('--only', 'shader_modes', '--require', 'gpu_archive', '--output', self.out, code=1)
         result = json.loads((self.out / 'results.json').read_text())
