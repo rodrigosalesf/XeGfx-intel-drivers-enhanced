@@ -587,16 +587,22 @@ public:
         NVAccel *me = (NVAccel *)target;
         if (!me || !newService) return true;
         unsigned idx = 0;
+#ifdef NMX_XEGFX
+        // Only head 4 implements Intel scanout, VBlank and colour. Never
+        // map a secondary IONDRVFramebuffer there just because it appeared
+        // first. The boot framebuffer may omit index zero. NMIntelFB alone
+        // publishes the explicit legacy index 4.
+        OSObject *property = newService->copyProperty("IOFBDependentIndex");
+        OSNumber *num = OSDynamicCast(OSNumber, property);
+        const bool primary = !property || (num && (num->unsigned64BitValue() == 0 ||
+            (num->unsigned64BitValue() == 4 && newService->metaCast("NMIntelFB"))));
+        if (property) property->release();
+        if (!primary || !me->fPCI || me->fPCI->isInactive() || newService->isInactive() ||
+            newService->getProvider() != me->fPCI) return true;
+        idx = 4;
+#else
         OSNumber *num = OSDynamicCast(OSNumber, newService->getProperty("IOFBDependentIndex"));
         if (num) idx = num->unsigned32BitValue();
-#ifdef NMX_XEGFX
-        // the Intel panel is head 4 here, the slot the NVIDIA build gives another GPU's panel (the copy path); a boot
-        // framebuffer on any other device is not ours
-        if (me->fPCI && newService->getProvider() != me->fPCI) {
-            ALOG("%s is on another device -- not ours", newService->getName());
-            return true;
-        }
-        idx = 4;
 #endif
         const char *what = "kept";
         if (idx >= kNvMaxFB) what = "OUT OF RANGE -- this head will get no pipe";
@@ -622,7 +628,8 @@ public:
 #ifdef NMX_XEGFX
         // over XeGfx there is no NVIDIA head 0: the Intel panel (head 4) is the primary framebuffer (N-243: register
         // and the copy path both stopped at "no framebuffer" with it only slotted)
-        } else if (idx != 4 || !OSCompareAndSwapPtr(nullptr, newService, (void *volatile *)&me->fFB)) newService->release();
+        } else if (idx != 4 || __atomic_load_n(&me->fFBs[4], __ATOMIC_ACQUIRE) != newService ||
+                   !OSCompareAndSwapPtr(nullptr, newService, (void *volatile *)&me->fFB)) newService->release();
 #else
         } else if (idx != 0 || !OSCompareAndSwapPtr(nullptr, newService, (void *volatile *)&me->fFB)) newService->release();
 #endif
@@ -983,7 +990,13 @@ public:
         IOService *fb = *(IOService *const volatile *)((const uint8_t *)pipe + 0x98);
         if (!fb) return nullptr;
         for (unsigned i = 0; i < kNvMaxFB; i++)
-            if (fFBs[i] == fb) { if (idx) *idx = i; return fb; }
+            if (fFBs[i] == fb) {
+#ifdef NMX_XEGFX
+                if (!fPCI || fb->isInactive() || fb->getProvider() != fPCI) return nullptr;
+#endif
+                if (idx) *idx = i;
+                return fb;
+            }
         return nullptr;
     }
     IOService *fNVRM = nullptr;
