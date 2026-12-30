@@ -151,9 +151,9 @@ public:
             const EdidRead q{src.route.pin,block>=2?0x30u:0u,block/2,0x50,(block&1)*128,128};
             uint8_t *dest=i==count?recheck:scratch+128*i;
             if (!owned()) return finish(ProbeResult::Lost);
-            const bool ok=reader.transfer(t,q,dest);
+            const auto received=reader.transfer(t,q,dest);
             if (!owned()) return finish(ProbeResult::Lost);
-            if (!ok) return finish(ProbeResult::TransferFailed);
+            if (received!=q.length) return finish(ProbeResult::TransferFailed);
             if (!checkedBlock(dest,!block)) return finish(ProbeResult::Malformed);
             if (!i) {
                 if (scratch[18]!=1 || !(scratch[20]&0x80)) return finish(ProbeResult::Malformed);

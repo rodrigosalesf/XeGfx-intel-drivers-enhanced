@@ -104,7 +104,8 @@ inline bool allowsUhdUnchecked(const uint8_t *p, unsigned n, const XeTiming::Mod
 }
 inline bool supportsSource(const Source &s) {
     return s.owned && s.hpd && s.transport==Transport::HDMI && s.ddi==1 &&
-           s.route.pin>=1 && s.route.pin<=3 && s.maxKHz && s.bpc==8 && s.refKHz==38400;
+           s.route.pin>=1 && s.route.pin<=3 && s.maxKHz && s.maxKHz<=600000 &&
+           s.route.limitKHz<=594000 && s.bpc==8 && s.refKHz==38400;
 }
 inline LinkPlan plan(const Source &s, const uint8_t *edid, unsigned n) {
     if (!supportsSource(s)) return {};

@@ -8,7 +8,7 @@ struct Ddc {
     Session &port;
     Ticket key, replacement{};
     uint8_t bytes[512]={};
-    unsigned calls=0, fail=0, lose=0, flip=0;
+    unsigned calls=0, fail=0, lose=0, flip=0, shortRead=0;
     bool removed=false, changed=false;
     Ddc(Session &s,Ticket t):port(s),key(t) {
         Sink a;
@@ -23,14 +23,18 @@ struct Ddc {
         std::memcpy(bytes+384,audio,sizeof audio); checksum(bytes+384);
     }
     bool owns(Ticket t) const { return !removed && t==key; }
-    bool transfer(Ticket t, const EdidRead &q, uint8_t *out) {
+    unsigned transfer(Ticket t, const EdidRead &q, uint8_t *out) {
         const unsigned i=calls++;
         const unsigned block=i==4?0:i;
         check(owns(t) && i<5 && q.pin==2 && q.address==0x50 && q.length==128 &&
               q.segmentAddress==(block>1?0x30:0) && q.segment==(block>>1) &&
               q.offset==((block&1)*128),"correct E-DDC sequence, no segment transfer on 0/1");
-        if (i>=5) return false;
-        if (fail==calls) { out[0]=0xff; return false; }
+        if (i>=5) return 0;
+        if (fail==calls) { out[0]=0xff; return 0; }
+        if (calls==shortRead) {
+            std::memcpy(out,bytes+block*128,127);
+            return 127;
+        }
         std::memcpy(out,bytes+block*128,128);
         if (flip==calls) out[103]^=1;
         if (i==4 && changed) { out[8]^=1; checksum(out); }
@@ -39,7 +43,7 @@ struct Ddc {
             port.change(Event::Unplug);
             replacement=port.change(Event::Plug);
         }
-        return true;
+        return 128;
     }
 };
 
@@ -78,6 +82,14 @@ int main() {
             }
         }
     }
+    t=session.change(Event::Plug);
+    Ddc partial(session,t);
+    // A previous read in the same temporary storage may still contain
+    // a matching checksum byte. Only the exact byte count is evidence.
+    std::memcpy(scratch,partial.bytes,sizeof scratch);
+    partial.shortRead=4;
+    check(session.probe(t,source(),partial,scratch)==ProbeResult::TransferFailed && empty() &&
+          partial.calls==4 && !session.pending(t),"short read cannot inherit the previous checksum");
     t=session.change(Event::Plug);
     Ddc swapped(session,t); swapped.changed=true;
     check(session.probe(t,source(),swapped,scratch)==ProbeResult::Changed && empty() && !session.pending(t),

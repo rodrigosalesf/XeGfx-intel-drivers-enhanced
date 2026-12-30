@@ -113,6 +113,8 @@ static void videoTests() {
     src=source(); src.owned=false; check(!choice(),"require current ownership");
     src=source(); src.route.pin=0; check(!choice(),"missing firmware pin");
     src=source(); src.ddi=0; check(!choice(),"never borrow a panel route");
+    src=source(); src.maxKHz=~0u; check(!choice(),"unavailable source limit");
+    src=source(); src.route.limitKHz=~0u; check(!choice(),"unavailable firmware limit");
     src=source(); src.refKHz=19200; check(!choice(),"wrong reference for the combo PLL calculation");
     src=source(); src.bpc=10; check(!choice(),"10 bpc is not RGB 8 bpc");
     src=source();
