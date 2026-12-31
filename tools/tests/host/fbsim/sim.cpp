@@ -617,6 +617,10 @@ static void pacedPanel() {
     picture();
 }
 
+#ifdef XIFB_TEST_SWAP
+#include "panel_worker.h"
+#endif
+
 int main(int argc, char **argv) {
     std::string what = argc > 2 ? argv[2] : ""; for (auto &m : machines()) if (argc > 1 && !strcmp(argv[1], m.name)) M = &m;
     if (!M) { printf("sim <machine> <scenario> [-v] [boot-arg=value]\n"); return 2; }
@@ -629,6 +633,9 @@ int main(int argc, char **argv) {
     boot(); mapped(0x10000000, 0x3000000); mapped(0x14000000, 0x3000000); step("in use"); use(); picture();
     step("a picture in X tiles"); { const bool took = flip(0x10000000, (M->w * 4 + 511) / 512 * 512, true); idle(40); if (took != (M->ver == 12)) fault(took ? "X tiles are taken on a display that cannot read them" : "X tiles are refused"); picture(); use(); picture(); }
     if (what == "pace60") pacedPanel();
+#ifdef XIFB_TEST_SWAP
+    else if (what == "worker60") Worker::exercise();
+#endif
     else if (what == "panelresume") panelResume();
     else if (what == "mirror") mirror();
     else if (what == "hdmi") hdmi();

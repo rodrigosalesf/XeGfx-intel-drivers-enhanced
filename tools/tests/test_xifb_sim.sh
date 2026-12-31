@@ -31,7 +31,14 @@ build() {                                                              # build <
         { echo "does not build: $(grep -m1 error "$1/log")"; return 1; }
 }
 run() { perl -e 'alarm 90; exec @ARGV or die' "$@"; }
-build "$T/main" "" "-fsanitize=address,undefined -fno-sanitize-recover=undefined" || exit 1
+# Exercise the actual worker and the framebuffer in one process. Only
+# the main image needs the worker. Keep the FB-only mutations independent.
+A=kexts/XeGfxAccel/accel
+cp "$A/xe_panel_timing.h" "$T/inc/" || exit 1
+sed -nE '/^static (void|IOReturn|bool|int) (nvXeTimeNote|nvXeFlipCall|nvXeFlipArm|nvXeFlipLive|nvXeFlipHome|nvXeFlipFrame|nvXeSwapRun|nvXeSwapStart)\(.*\)$/,/^}/p' \
+    "$A/nvrm-accel.cpp" > "$T/inc/worker.inc" || exit 1
+[ "$(grep -c '^static ' "$T/inc/worker.inc")" = 8 ] || exit 1
+build "$T/main" "" "-DXIFB_TEST_SWAP -fsanitize=address,undefined -fno-sanitize-recover=undefined" || exit 1
 if [ $# -gt 0 ]; then run "$T/main/sim" "$@"; exit; fi
 
 P=xeintelfbpower; ALL=$P=0x38000; bad=0; N=0
@@ -57,6 +64,7 @@ one acer46a3 start xegfxaci=1 -xegfx-adlp-visual-st1 +expect_misc=0x01800154 & N
 one lat7430 start -xegfx-adlp-visual +expect_misc=0 & N=$((N + 1))
 wait
 # The real platform function at the negotiated mode and under IRQ loss.
+one acer46a3 worker60 -xegfx_vsync_tune +acer=1 & N=$((N + 1))
 one acer46a3 pace60 -xegfx_vsync_tune +acer=1 & N=$((N + 1))
 for a in "+acer=1" "+acer=1 -xegfx_vsync_tune +corrupt=1" "+acer=3 -xegfx_vsync_tune" "+acer=1 -xegfx_vsync_tune -xeintelfbnovbl"; do
     one acer46a3 pace60 +decline=1 $a & N=$((N + 1))
