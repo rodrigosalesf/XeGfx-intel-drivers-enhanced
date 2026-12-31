@@ -48,15 +48,49 @@ def manifest(root):
     return ''.join(rows)
 
 
-def verify(folder):
+def check_required(folder, report, required, same_revision):
+    """Compare the report with the current job contracts, including stage order."""
+    summary = report['summary']
+    if summary['changed'] or summary['failed'] or summary['required_skips']:
+        return False
+    if same_revision:
+        if (not report['revision'] or report['dirty'] is not False or
+                report['revision'] != git('rev-parse', 'HEAD') or
+                git('status', '--porcelain', '--untracked-files=normal') != ''):
+            return False
+    for job in required:
+        row = report['jobs'][job.name]
+        path = folder / job.name / 'test.log'
+        if (row['status'] != 'passed' or row['kind'] != job.kind or
+                row.get('cases', {}).get('ignored') or path.is_symlink() or
+                path.parent.is_symlink() or not path.is_file()):
+            return False
+        stages = row['stages']
+        expected = [name for name, _ in job.steps]
+        if (not expected or [s['stage'] for s in stages] != expected or
+                any(s['timed_out'] is not False or s['returncode'] != 0 for s in stages)):
+            return False
+        labels = [line[6:] for line in path.read_text(errors='replace').splitlines()
+                  if line.startswith('STAGE ')]
+        if labels != expected:
+            return False
+    return True
+
+
+def verify(folder, required=(), same_revision=False):
     sums = folder / 'SHA256SUMS'
     result = folder / 'results.json'
     try:
         valid = (sums.is_file() and not sums.is_symlink() and result.is_file()
                  and not result.is_symlink() and sums.read_text() == manifest(folder))
-    except (OSError, ValueError):
+        if valid and required:
+            valid = check_required(folder, json.loads(result.read_text()), required, same_revision)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         valid = False
-    print('Evidence OK' if valid else 'Incomplete or changed evidence')
+    if required:
+        print('Required evidence OK' if valid else 'Missing, failed or inconsistent required evidence')
+    else:
+        print('Evidence OK' if valid else 'Incomplete or changed evidence')
     return int(not valid)
 
 
@@ -166,6 +200,8 @@ def options(argv):
     p.add_argument('--timeout', type=float, default=900, help='total seconds per job including compilation')
     p.add_argument('--output', type=Path, help='new evidence directory (default: private temporary directory)')
     p.add_argument('--verify', type=Path, help='verify an existing evidence directory and exit')
+    p.add_argument('--same-revision', action='store_true',
+                   help='require clean evidence matching this clean checkout with --verify and --require')
     for flag, description in [('gpu', 'allow local GPU and VideoToolbox jobs'),
                               ('long-hdr', 'allow the 9000-frame media job'),
                               ('fixtures', 'include installer/mux mocks and g15 script fixtures'),
@@ -200,7 +236,11 @@ def options(argv):
 
 def main(argv=None):
     p, a = options(argv)
-    if a.verify:
+    if a.same_revision and not (a.verify and a.require):
+        p.error('--same-revision needs --verify and --require')
+    if a.verify and (a.only or a.output or a.list):
+        p.error('use --verify alone for integrity or with --require for job results')
+    if a.verify and not a.require:
         return verify(a.verify)
     plan = list(jobs(a, Path('<output>')))
     names = {j.name for j in plan}
@@ -209,6 +249,9 @@ def main(argv=None):
     for pattern in a.only + a.require:
         if not any(fnmatch.fnmatchcase(name, pattern) for name in names):
             p.error('no registered job matches ' + pattern)
+    if a.verify:
+        required = [j for j in plan if any(fnmatch.fnmatchcase(j.name, pat) for pat in a.require)]
+        return verify(a.verify, required, a.same_revision)
     inventory = {}
     for job in plan:
         required = any(fnmatch.fnmatchcase(job.name, pat) for pat in a.require)
@@ -260,6 +303,8 @@ def main(argv=None):
     changed = [k for k, path in files.items() if not path.is_file() or sha256(path) != hashes[k]]
     if git('rev-parse', 'HEAD') != revision:
         changed.append('git_head')
+    if dirty == '' and git('status', '--porcelain', '--untracked-files=normal') != '':
+        changed.append('git_worktree')
     required_skips = sorted(k for k in skipped if inventory[k]['required'])
     summary = dict(passed=sum(r['status'] == 'passed' for r in results.values()),
                    failed=failures, skipped=skipped, required_skips=required_skips,

@@ -165,6 +165,64 @@ class Contracts(unittest.TestCase):
         (self.out / 'results.json').unlink()
         self.cli('--verify', self.out, code=1)
 
+    def test_required_proof(self):
+        # An intact report is still useful for a failed control, but it
+        # cannot satisfy a CI gate for absent, skipped or unexecuted work.
+        self.cli('--only', 'shader_modes', '--only', 'gpu_archive', '--output', self.out)
+        self.cli('--verify', self.out)
+        self.cli('--verify', self.out, '--require', 'shader_modes')
+        self.cli('--verify', self.out, '--require', 'gpu_archive', code=1)
+        self.cli('--verify', self.out, '--require', 'shader_modes', '--require', 'panel_depth', code=1)
+        self.cli('--verify', self.out, '--require', 'not-a-job', code=2)
+        self.cli('--verify', self.out, '--only', 'shader_modes', code=2)
+        self.cli('--verify', self.out, '--same-revision', code=2)
+        self.cli('--same-revision', '--only', 'shader_modes', code=2)
+
+    def test_required_proof_checks_log_and_stages(self):
+        sys.path.insert(0, str(TOOLS))
+        self.addCleanup(sys.path.pop, 0)
+        import test as runner
+        self.cli('--only', 'shader_modes', '--output', self.out)
+        result = self.out / 'results.json'
+        sums = self.out / 'SHA256SUMS'
+        original = result.read_text()
+        for field, value in [('timed_out', True), ('returncode', 2), ('stage', 'another')]:
+            data = json.loads(original)
+            data['jobs']['shader_modes']['stages'][0][field] = value
+            result.write_text(json.dumps(data))
+            sums.write_text(runner.manifest(self.out))
+            self.cli('--verify', self.out, '--require', 'shader_modes', code=1)
+        data = json.loads(original)
+        data['summary']['changed'] = ['git_head']
+        result.write_text(json.dumps(data))
+        sums.write_text(runner.manifest(self.out))
+        self.cli('--verify', self.out, '--require', 'shader_modes', code=1)
+        result.write_text(original)
+        log = self.out / 'shader_modes/test.log'
+        log.write_text('STAGE compile\n')
+        sums.write_text(runner.manifest(self.out))
+        self.cli('--verify', self.out, '--require', 'shader_modes', code=1)
+        log.unlink()
+        sums.write_text(runner.manifest(self.out))
+        self.cli('--verify', self.out, '--require', 'shader_modes', code=1)
+
+    def test_revision_pair(self):
+        from unittest.mock import patch
+        sys.path.insert(0, str(TOOLS))
+        self.addCleanup(sys.path.pop, 0)
+        import test as runner
+        self.cli('--only', 'shader_modes', '--output', self.out)
+        data = json.loads((self.out / 'results.json').read_text())
+        data.update(dirty=False, revision='a' * 40)
+        _, args = runner.options(['--only', 'shader_modes'])
+        job = next(j for j in runner.jobs(args, self.out) if j.name == 'shader_modes')
+        for head, worktree, expected in [('a' * 40, '', True), ('b' * 40, '', False),
+                                         ('a' * 40, ' M file', False), (None, '', False)]:
+            with patch.object(runner, 'git', side_effect=[head, worktree]):
+                self.assertEqual(runner.check_required(self.out, data, [job], True), expected)
+        data.update(dirty=True)
+        self.assertFalse(runner.check_required(self.out, data, [job], True))
+
     def test_nested_success_needs_evidence(self):
         sys.path.insert(0, str(TOOLS))
         import test as runner

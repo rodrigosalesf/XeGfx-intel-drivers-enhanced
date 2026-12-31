@@ -1,5 +1,26 @@
 # XeGfx regression runner
 
+## CI and evidence
+
+Run `bash tools/ci.sh "$TMPDIR/xe-check-unique"` in a clean checkout.
+Choose a new directory outside the repository. The host gate follows
+[WhateverXe's CI approach](https://github.com/rodrigosalesf/WhateverXe-Enhanced/blob/d0065a4eeb30aa97c4c4746b271c9255458bb317/.github/workflows/ci.yml).
+It runs deterministic CPU cases, sanitizers, the display simulator with
+injected failures, and fixture checks without a running XeGfx installation.
+
+- `--verify DIR` checks file integrity alone. A failed experiment is still
+  a valid record. The digest list is local, with no attestation of origin.
+- `--verify DIR --require NAME` also checks the named job against the
+  current contract. Repeat the option or use a quoted glob. Missing,
+  skipped, ignored, failed or timed-out required work fails the gate.
+  The job stages must match the stage log. The suite must have no
+  failures, required skips or changed inputs. Optional skips remain visible.
+- Add `--same-revision` to require the same Git commit and clean source
+  trees at test and verification time. Historical reports from other
+  revisions remain available with the integrity-only form.
+
+## Display and task queues
+
 Use `--only display_ids --require display_ids --require xifb_tiles
 --require panel_depth --require visual_reference --require colour_writer
 --require xifb_sim` for the display policy. The ID test compares the
