@@ -130,7 +130,8 @@ static BOOL asynchronous(id<MTLDevice> d,id<MTLLibrary> lib,BOOL object) {
 
 int main(int argc,char **argv) { @autoreleasepool {
     const BOOL directOnly=argc==3 && !strcmp(argv[2],"--direct-only");
-    if ((!directOnly && argc!=2) || geteuid()==0 ||
+    const BOOL guard=argc==3 && !strcmp(argv[2],"--check-refusal");
+    if ((!directOnly && !guard && argc!=2) || geteuid()==0 ||
         NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious) return 75;
     setbuf(stdout,NULL);
     id<MTLDevice> d=provider(argv[1],NULL);
@@ -138,7 +139,24 @@ int main(int argc,char **argv) { @autoreleasepool {
     NSError *err=nil;
     id<MTLLibrary> lib=[d newLibraryWithSource:source options:nil error:&err];
     if (!lib) return problem("mesh library",err);
-    if (directOnly) {
+    if (guard) {
+        // No object draw, even if an old provider accidentally accepts it.
+        MTLMeshRenderPipelineDescriptor *desc=descriptor(lib,YES);
+        id<MTLRenderPipelineState> ps=[d newRenderPipelineStateWithMeshDescriptor:desc options:0 reflection:nil error:&err];
+        NSString *reason=@"Intel object stage unavailable";
+        check(!ps && [err.localizedDescription containsString:reason],"Intel object pipeline rejected before submission");
+        __block BOOL refused=NO;
+        dispatch_semaphore_t done=dispatch_semaphore_create(0);
+        [d newRenderPipelineStateWithMeshDescriptor:desc options:0 completionHandler:
+            ^(id<MTLRenderPipelineState> candidate,MTLRenderPipelineReflection *unused,NSError *e) {
+                (void)unused;
+                refused=!candidate && !NSThread.isMainThread && [e.localizedDescription containsString:reason];
+                dispatch_semaphore_signal(done);
+            }];
+        if (dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC))) _exit(75);
+        check(refused,"asynchronous object pipeline refusal");
+    }
+    if (directOnly || guard) {
         // Safe with a pre-bounded provider. Only the direct mesh pipeline is
         // created and submitted. The timer stops before draw and readback.
         check(asynchronous(d,lib,NO),"direct mesh descriptor snapshot and nested callbacks off main");

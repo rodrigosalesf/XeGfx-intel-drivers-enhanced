@@ -19,7 +19,7 @@ def main():
     cli.add_argument('--provider', type=Path, required=True)
     cli.add_argument('--translator', type=Path, required=True)
     cli.add_argument('--output', type=Path, required=True)
-    cli.add_argument('--suite', choices=['events', 'residency', 'surface', 'air', 'icb', 'sparse', 'stream', 'async', 'cadence', 'tile', 'tileflow', 'mesh', 'meshclock'], required=True)
+    cli.add_argument('--suite', choices=['events', 'residency', 'surface', 'air', 'icb', 'sparse', 'stream', 'async', 'cadence', 'tile', 'tileflow', 'mesh', 'meshclock', 'meshguard'], required=True)
     args = cli.parse_args()
     out = args.output.resolve()
     out.mkdir(mode=0o700)
@@ -28,10 +28,12 @@ def main():
     app = out / 'client'
     display = (['-framework', 'CoreGraphics', '-framework', 'CoreVideo', '-Wno-deprecated-declarations']
                if args.suite == 'cadence' else [])
-    source = 'mesh' if args.suite == 'meshclock' else args.suite
+    source = 'mesh' if args.suite in ('meshclock', 'meshguard') else args.suite
     client = [app, provider]
     if args.suite == 'meshclock':
         client.append('--direct-only')
+    elif args.suite == 'meshguard':
+        client.append('--check-refusal')
     command('/usr/bin/xcrun', 'clang', '-arch', 'x86_64', '-std=gnu11', '-O1',
             '-Wall', '-Wextra', '-Werror', '-mmacosx-version-min=26.0',
             '-fobjc-arc', '-fblocks', '-framework', 'Foundation', '-framework', 'Metal',
@@ -71,6 +73,9 @@ def main():
 
     if args.suite == 'meshclock':
         run('direct', NVMTL_PIPELINE_THREADS='1')
+        return
+    if args.suite == 'meshguard':
+        run('refusal', NVMTL_PIPELINE_THREADS='1')
         return
     if args.suite == 'mesh':
         run('bounded', NVMTL_PIPELINE_THREADS='1')

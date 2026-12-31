@@ -3892,6 +3892,13 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
       if (tw) return nvmtl_fail(err, tw); }
     if (!nvmtl_xlate_ready() || !xlate_lower_mesh2)
         return nvmtl_mesh_fail(err, @"REFUSED - this translator has no nvmtl_lower_mesh2 (rebuild nvmtl_translate-merge with patch_xl_mesh2.py)");
+#if NVMTL_RELEASE || !defined(NVMTL_BOUNDED_OBJECT_LAB)
+    // The old indirect sequence lost the device on Intel. The bounded
+    // prototype kept the device but failed color readback. Reject before
+    // lowering, allocating scratch, or submitting either path.
+    if (of && nvmtl_vk_vendor()==0x8086)
+        return nvmtl_mesh_fail(err, @"Intel object stage unavailable pending pixel validation");
+#endif
     if (of && md.maxTotalThreadgroupsPerMeshGrid>UINT32_MAX)
         return nvmtl_mesh_fail(err, @"Object mesh capacity exceeds the grid ABI");
     uint32_t cap = of ? (uint32_t)(md.maxTotalThreadgroupsPerMeshGrid ?: 1024) : 0;

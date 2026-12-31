@@ -280,6 +280,14 @@ and the arrival of its callback, then checks all 2,048 output pixels and a
 nested error callback. Compare the same translator and workload on both
 providers. No object commands or screen presentation are used in this job.
 
+Run `--require gpu_meshguard` on Intel with a release provider. It checks
+synchronous and asynchronous rejection of an object pipeline, then draws
+a direct mesh and checks its pixels. It never submits object work. The
+bounded prototype retained the clear color instead of the triangle on
+46A3. Keep positive `gpu_mesh` testing separate. Its bounded path is only
+available to a non-release build compiled with `NVMTL_BOUNDED_OBJECT_LAB`.
+Release providers reject the Intel object stage regardless of that define.
+
 Run `--require mesh_grid` on the host to exercise object and mesh limits
 under ASan and UBSan. `--require gpu_mesh` runs one signed Metal client
 with a single compiler worker. It needs a provider and translator with
