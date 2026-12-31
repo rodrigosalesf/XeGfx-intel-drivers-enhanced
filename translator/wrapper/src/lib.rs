@@ -509,7 +509,12 @@ pub extern "C" fn nvmtl_lower_mesh2(
     };
     let ll = match text(ll, "ll") { Ok(s) => s, Err(e) => { set_err(&e); return -1; } };
     let entry = match text(entry, "entry") { Ok(s) => s, Err(e) => { set_err(&e); return -1; } };
-    let link = match mode { 0 => Link::Direct, 1 => Link::Object, 2 => Link::Indirect, _ => { set_err("mode must be 0|1|2"); return -1; } };
+    // Mode 3 has no GPU-generated dispatch or draw arguments. Older
+    // translators reject that mode before any commands can be recorded.
+    let link = match mode {
+        0 => Link::Direct, 1 => Link::Object, 2 => Link::Indirect, 3 => Link::BoundedObject,
+        _ => { set_err("unknown mesh lowering mode"); return -1; }
+    };
     if link != Link::Direct && cap == 0 { set_err("a linked mesh needs a threadgroup cap > 0"); return -1; }
     let mut obj: Option<(String, String)> = None;
     let rs = match link {
@@ -518,7 +523,7 @@ pub extern "C" fn nvmtl_lower_mesh2(
             match payload_len(&ll, &entry) { Ok(0) => {}, Ok(n) => { set_err(&format!("mesh {entry} reads a {n}-byte payload but is drawn without an object stage")); return -1; }, Err(e) => { set_err(&e); return -1; } }
             record_stride(0)
         }
-        Link::Object => {
+        Link::Object | Link::BoundedObject => {
             if out_o.is_null() || out_o_len.is_null() { return -1; }
             let ol = match text(obj_ll, "obj_ll") { Ok(s) => s, Err(e) => { set_err(&e); return -1; } };
             let oe = match text(obj_entry, "obj_entry") { Ok(s) => s, Err(e) => { set_err(&e); return -1; } };
@@ -531,7 +536,7 @@ pub extern "C" fn nvmtl_lower_mesh2(
     };
     let m = match lower_mesh_linked(&ll, &entry, link, rs, cap) { Ok(m) => m, Err(e) => { set_err(&e); return -1; } };
     let o_text = match &obj {
-        Some((ol, oe)) => match lower_object(ol, oe, &m.layout, m.tr, rs) { Ok(t) => Some(t), Err(e) => { set_err(&e); return -1; } },
+        Some((ol, oe)) => match lower_object_for_draw(ol, oe, &m.layout, m.tr, rs, link == Link::BoundedObject) { Ok(t) => Some(t), Err(e) => { set_err(&e); return -1; } },
         None => None,
     };
     let give = |text: String, o: *mut *mut u8, ol: *mut usize| {

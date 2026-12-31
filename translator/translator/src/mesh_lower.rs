@@ -10,6 +10,9 @@ pub enum Link {
     Direct,
     Object,
     Indirect,
+    /// A direct dispatch covers the declared capacity. Skip inactive
+    /// groups before user code, including stores and threadgroup barriers.
+    BoundedObject,
 }
 
 pub fn record_stride(payload_len: u32) -> u32 {
@@ -342,6 +345,7 @@ pub fn lower_mesh_linked(
     rs: u32,
     cap: u32,
 ) -> Result<LoweredMesh, String> {
+    let bounded = link == Link::BoundedObject;
     let linked = link != Link::Direct;
     if linked && (rs < 16 || !rs.is_multiple_of(16) || cap == 0) {
         return Err(format!(
@@ -383,7 +387,7 @@ pub fn lower_mesh_linked(
         let b = &nodes[a];
         if b.contains("!\"air.payload\"") {
             match link {
-                Link::Object => payload = Some((*a, first_int(b).ok_or("mesh lowering: payload argument has no index")? as usize)),
+                Link::Object | Link::BoundedObject => payload = Some((*a, first_int(b).ok_or("mesh lowering: payload argument has no index")? as usize)),
                 Link::Direct => return Err("mesh lowering: an object-stage payload ([[payload]]) needs the object stage it belongs to (lower_mesh_linked with Link::Object)".into()),
                 Link::Indirect => return Err("mesh lowering: a mesh function with a [[payload]] cannot be drawn without its object stage".into()),
             }
@@ -549,7 +553,7 @@ pub fn lower_mesh_linked(
     let tr = if linked { HEADER_BYTES + block } else { 0 };
     let pk = np * k;
 
-    let retyped = if link == Link::Object {
+    let retyped = if matches!(link, Link::Object | Link::BoundedObject) {
         ll.replace(mesh_ty, out_ty)
             .replace("addrspace(6)", "addrspace(1)")
     } else {
@@ -588,14 +592,29 @@ pub fn lower_mesh_linked(
         if let Some(p) = prologue.take() {
             let label =
                 !t.starts_with(';') && t.split(';').next().unwrap_or("").trim_end().ends_with(':');
-            if label {
-                out.push_str(line);
-                out.push('\n');
+            if bounded {
+                // All lanes see the same object record and group index.
+                // Return uniformly before the first user instruction. Keep
+                // the original entry label as the predecessor of any phi.
+                let first = if label {
+                    t.split(';').next().unwrap().trim_end().trim_end_matches(':').to_owned()
+                } else { entry_num.to_string() };
+                out.push_str("m2v.bounds:\n");
                 out.push_str(&p);
-                continue;
+                out.push_str(&format!(
+                    "  br i1 %m2v.dead, label %m2v.inactive, label %{first}\nm2v.inactive:\n  ret void\n{first}:\n"
+                ));
+                if label { continue; }
+            } else {
+                if label {
+                    out.push_str(line);
+                    out.push('\n');
+                    out.push_str(&p);
+                    continue;
+                }
+                out.push_str(&format!("{entry_num}:\n"));
+                out.push_str(&p);
             }
-            out.push_str(&format!("{entry_num}:\n"));
-            out.push_str(&p);
         }
         if t.starts_with("declare ")
             && t.contains("@air.set_")
@@ -620,7 +639,7 @@ pub fn lower_mesh_linked(
             let mut narrow = String::new();
             let (utgp, untg) = match link {
                 Link::Direct => ("%m2v.tgp", "%m2v.ntg"),
-                Link::Object => ("%m2v.ltgp", "%m2v.g"),
+                Link::Object | Link::BoundedObject => ("%m2v.ltgp", "%m2v.g"),
                 Link::Indirect => ("%m2v.tgp", "%m2v.g"),
             };
             for (h, (name, src)) in [("%m2v.tgp", utgp), ("%m2v.ntg", untg)].iter().enumerate() {
@@ -672,7 +691,7 @@ pub fn lower_mesh_linked(
             let mv = mesh_value.as_str();
             prologue = Some(match link {
                 Link::Direct => format!("{narrow}{}  %m2v.boff = mul i32 %m2v.lin, {block}\n{gep}", lin.replace("GRID", "%m2v.ntg")),
-                Link::Object => format!(
+                Link::Object | Link::BoundedObject => format!(
                     "  %m2v.j = extractelement <3 x i32> %m2v.tgp, i32 0\n  %m2v.o = extractelement <3 x i32> %m2v.tgp, i32 1\n\
                      {}{}  %m2v.big = icmp ugt i32 %m2v.mx0, {cap}\n  %m2v.mx = select i1 %m2v.big, i32 {cap}, i32 %m2v.mx0\n  \
                      %m2v.r0 = mul i32 %m2v.o, {rs}\n  %m2v.rec = add i32 %m2v.r0, {tr}\n  %m2v.plo = add i32 %m2v.rec, 16\n\
@@ -1089,6 +1108,19 @@ pub fn lower_object(
     tr: u32,
     rs: u32,
 ) -> Result<String, String> {
+    lower_object_for_draw(ll, entry, mesh, tr, rs, false)
+}
+
+/// The bounded path consumes a fixed header from the encoder. Only per-object
+/// grid dimensions and payloads are generated on the GPU.
+pub fn lower_object_for_draw(
+    ll: &str,
+    entry: &str,
+    mesh: &MeshLayout,
+    tr: u32,
+    rs: u32,
+    bounded: bool,
+) -> Result<String, String> {
     let opaque = !ll.contains("%struct._mesh_grid_properties_t addrspace(3)*");
     let mgp_ty = if opaque {
         "ptr addrspace(3)"
@@ -1310,6 +1342,7 @@ pub fn lower_object(
                      {ind}store <3 x i32> {g}, <3 x i32> addrspace(1)* %m2v.gp{c}, align 4\n"
                 ));
             }
+            if bounded { continue; }
             out.push_str(&format!(
                 "{ind}%m2v.gx{c} = extractelement <3 x i32> {g}, i32 0\n{ind}%m2v.gy{c} = extractelement <3 x i32> {g}, i32 1\n\
                  {ind}%m2v.gz{c} = extractelement <3 x i32> {g}, i32 2\n{ind}%m2v.gq{c} = mul i32 %m2v.gx{c}, %m2v.gy{c}\n\
@@ -1444,7 +1477,7 @@ pub fn lower_object(
             "!{pay_n} = !{{i32 {pi}, !\"air.buffer\", !\"air.location_index\", i32 {PAYLOAD_BUFFER}, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 1, !\"air.arg_type_align_size\", i32 1, !\"air.arg_type_name\", !\"uchar\", !\"air.arg_name\", !\"m2v_payload\"}}\n"
         ));
     }
-    if !kernel.contains("declare i32 @air.atomic.global.max.u.i32(") {
+    if !bounded && !kernel.contains("declare i32 @air.atomic.global.max.u.i32(") {
         let at = kernel.find("\n!").map(|i| i + 1).unwrap_or(kernel.len());
         kernel.insert_str(at, atomic_max_decl(opaque));
     }
@@ -1794,6 +1827,45 @@ mod mesh_lower_tests {
             0,
             "a mesh without a payload states none"
         );
+    }
+
+    #[test]
+    fn bounded_object_skips_inactive_groups_and_keeps_the_header_immutable() {
+        let rs = record_stride(payload_len(OBJ, "o_quads").unwrap());
+        // The fixture bundles four functions. The plugin hands the compiler
+        // one function's AIR at a time, without unrelated mesh intrinsics.
+        let stage = |entry: &str| {
+            let mut skip = false;
+            let mut result = String::new();
+            for line in OBJ.lines() {
+                if line.starts_with("define ") { skip = !line.contains(entry); }
+                if skip {
+                    if line == "}" { skip = false; }
+                    continue;
+                }
+                if line.starts_with("declare ") && line.contains("@air.set_")
+                    && line.contains("_mesh_properties") != (entry == "@o_quads(") { continue; }
+                result.push_str(line);
+                result.push('\n');
+            }
+            result
+        };
+        let m = lower_mesh_linked(&stage("@m_quad("), "m_quad", Link::BoundedObject, rs, 4).unwrap();
+        let obj = lower_object_for_draw(&stage("@o_quads("), "o_quads", &m.layout, m.tr, rs, true).unwrap();
+        assert!(obj.contains("store <3 x i32> <i32 2, i32 1, i32 1>"));
+        assert!(!obj.contains("air.atomic.global.max.u.i32"));
+        assert!(m.kernel_ll.contains("br i1 %m2v.dead, label %m2v.inactive, label %5"));
+        assert!(m.kernel_ll.contains("m2v.inactive:\n  ret void"));
+        assert!(m.vertex_ll.contains("icmp ult i32 %m.j, %m.mx"));
+        assert!(lower_mesh_linked(OBJ, "m_quad", Link::BoundedObject, rs, 0).is_err());
+        let tmp = std::env::temp_dir().join(format!("mesh_bounded_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        use crate::passes::Stage;
+        for (text, stage) in [(&obj, Stage::Kernel), (&m.kernel_ll, Stage::Kernel), (&m.vertex_ll, Stage::Vertex)] {
+            let bytes = crate::translate_sanitized_native(text, stage, &tmp).unwrap_or_else(|e| panic!("bounded mesh lowering {stage:?} {e}"));
+            crate::tools::spirv_val_bytes(&bytes, &tmp).expect("valid bounded stage");
+        }
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[test]
