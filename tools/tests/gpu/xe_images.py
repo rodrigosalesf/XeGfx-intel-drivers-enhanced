@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause
-"""Stage a signed translator and attest the actual dladdr result in each test process."""
+"""Verify staged or installed XeGfx images and attest the translator loaded by each client."""
 import hashlib
 from pathlib import Path
 import re
@@ -7,19 +7,35 @@ import shutil
 import subprocess
 
 LIBRARY = 'libnvmtl_translate.dylib'
+BUNDLES = Path('/Library/GPUBundles')
+INSTALLED_DRIVER = BUNDLES / 'NVMTLDriverXe.bundle/Contents/MacOS/NVMTLDriverXe'
+INSTALLED_LIB = BUNDLES / 'nvmtl-xe' / LIBRARY
+
+
+def translator_target(source, provider, folder):
+    # A bundle signature covers its Info.plist. Keep the deployed pair intact
+    # and never put a candidate beside a plugin outside the private test dir.
+    if provider == INSTALLED_DRIVER and source == INSTALLED_LIB:
+        return INSTALLED_LIB
+    if provider.parent != folder:
+        raise ValueError('Use the installed pair or a standalone plugin with a candidate translator')
+    return folder / LIBRARY
 
 
 def stage_translator(source, provider, folder):
     if not source:
         return None
-    if provider.parent != folder:
-        raise ValueError('Supply a standalone plugin to test a separate translator')
     source = source.resolve(strict=True)
-    staged = folder / LIBRARY
-    if staged.exists() or staged.is_symlink():
-        raise ValueError('Unexpected image next to the provider')
-    shutil.copyfile(source, staged)
-    staged.chmod(0o700)
+    staged = translator_target(source, provider, folder)
+    installed = staged == INSTALLED_LIB
+    if installed:
+        subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', provider.parents[2]],
+                       timeout=30, check=True)
+    else:
+        if staged.exists() or staged.is_symlink():
+            raise ValueError('Unexpected image next to the provider')
+        shutil.copyfile(source, staged)
+        staged.chmod(0o700)
     subprocess.run(['/usr/bin/codesign', '--verify', '--strict', staged], timeout=30, check=True)
     if subprocess.check_output(['/usr/bin/lipo', '-archs', staged], timeout=30).strip() != b'x86_64':
         raise ValueError('Unexpected translator architecture')
@@ -29,13 +45,13 @@ def stage_translator(source, provider, folder):
         raise ValueError('Invalid translator UUID or copy')
     digest = hashlib.sha256(staged.read_bytes()).hexdigest()
     print('translator', uuid, 'sha256', digest, flush=True)
-    return {'uuid': uuid, 'sha256': digest}
+    return {'uuid': uuid, 'sha256': digest, 'installed': installed}
 
 
 def check_translator(identity, folder, log):
     if not identity:
         return
-    staged = folder / LIBRARY
+    staged = INSTALLED_LIB if identity.get('installed') else folder / LIBRARY
     if hashlib.sha256(staged.read_bytes()).hexdigest() != identity['sha256']:
         raise ValueError('Translator changed while running')
     # nvmtl_image_ident obtains the module of the resolved nvmtl_translate symbol.

@@ -28,7 +28,7 @@ host jobs, default 3. Cargo and GPU jobs run individually after host work.
 | `--deps DIR` or `--vk-include DIR` | Vulkan headers from `DIR/Vulkan-Headers/include` or an explicit include directory for video host tests and the GPU probe. |
 | `--kext-sdk DIR`, `--ogkm DIR`, `--plugin-sdk DIR`, `--deps DIR`, `--web-deps DIR` | Build IntelFB, AGDC, Accel, the plugin and WebKit when their inputs are present. Supply a kernel SDK, open GPU kernel module sources, a Metal 4 SDK, plugin dependencies and WebKit dependency root, respectively. Each build writes to its own directory. The core kext and active kernel collection are outside this runner. |
 | `--llvm FILE` | Test an original unmodified LLVM library with its sibling zstd. The tool works on copies. |
-| `--gpu` | Explicitly opt into local XeGfx GPU tests as the logged-in user. The plugin clients require stage 7 and use `--provider FILE` (standalone driver executable) and `--translator FILE` (signed dylib). Both are staged privately. The installed Mesa, runtime helpers and kexts are still in use. |
+| `--gpu` | Explicitly opt into local XeGfx GPU tests as the logged-in user. The plugin clients require stage 7 and use `--provider FILE` (standalone driver executable) and `--translator FILE` (signed dylib). Standalone builds are staged privately. The installed pair can be checked in place. The installed Mesa, runtime helpers and kexts are still in use. |
 | `--gpu --video-bin DIR` | Local VideoToolbox dylib and signed clients built by `video/build.sh`. The media matrix also needs ffmpeg with x265, libvpx and libaom. `--long-hdr` adds the long 4K test with a repeated sequence. |
 
 Run the affected checks as required jobs. For example, after a plugin change
@@ -40,6 +40,30 @@ python3 -IB tools/test.py --gpu --provider "$driver" --translator "$translator" 
     --only translator_abi --require gpu_archive --require gpu_vfe --require gpu_events --require gpu_surface
 python3 -IB tools/test.py --cargo --only 'rust_*' --require 'rust_*'
 ```
+
+#### Recheck a deployed pair
+
+For a post-boot test, provide the **executable** of the installed bundle and
+its matching translator. The runner verifies the signed bundle in place. It
+never writes into the bundle or copies just its executable out of the signature.
+Standalone builds still stage the requested translator in the private run
+directory. An installed plugin paired with a different translator is rejected.
+The consumer must log exactly one matching translator path and UUID. Both
+files must retain their input hashes throughout the test.
+
+```sh
+gpu=/Library/GPUBundles
+out="$(mktemp -d)/after-boot"
+python3 -IB tools/test.py --gpu --output "$out" \
+  --provider "$gpu/NVMTLDriverXe.bundle/Contents/MacOS/NVMTLDriverXe" \
+  --translator "$gpu/nvmtl-xe/libnvmtl_translate.dylib" --video-bin "$gpu/nvmtl-xe" \
+  --only gpu_surface --require gpu_surface --require gpu_events --require gpu_video_metal
+python3 -IB tools/test.py --verify "$out"
+```
+
+Clients run offscreen with private caches. Their image identities say nothing
+about which plugin another process such as WindowServer has loaded. Use a
+separate directory containing the signed diagnostic clients for `gpu_video`.
 
 Add `--require gpu_air` to verify integer texture and buffer atomics, SIMD
 and quad operations, and five sets of function constants on the selected

@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Let offscreen Metal tests verify the deployed plugin and translator in
+  place. Check the bundle signature, file hashes and translator path and
+  UUID without modifying the installed files.
 - Order blit copies and resets of indirect commands after GPU writers.
   Clear shared records on host resets, retain overlapping copy semantics
   and reject unusable or oversized GPU record storage.

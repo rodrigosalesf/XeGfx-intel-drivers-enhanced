@@ -45,6 +45,39 @@ class Contracts(unittest.TestCase):
         self.assertEqual(by_name['xifb_hdmi_probe']['kind'], 'cpu')
         self.assertIn('xg_pm_gates', by_name)
 
+    def test_installed_pair_and_translator_evidence(self):
+        from hashlib import sha256
+        from unittest.mock import patch
+        sys.path.insert(0, str(TOOLS / 'tests/gpu'))
+        self.addCleanup(sys.path.pop, 0)
+        import xe_images as images
+        plugin = self.root / 'NVMTLDriverXe'
+        lib = self.root / images.LIBRARY
+        lib.write_bytes(b'installed')
+        plugin.touch()
+        self.out.mkdir()
+        staged = self.out / images.LIBRARY
+        self.assertEqual(images.translator_target(lib, self.out / plugin.name, self.out), staged)
+        with patch.object(images, 'INSTALLED_DRIVER', plugin), patch.object(images, 'INSTALLED_LIB', lib):
+            self.assertEqual(images.translator_target(lib, plugin, self.out), lib)
+            for src, provider in [(staged, plugin), (lib, self.root / 'other')]:
+                with self.assertRaises(ValueError):
+                    images.translator_target(src, provider, self.out)
+            ident = dict(uuid='12345678-1234-1234-1234-123456789ABC',
+                         sha256=sha256(lib.read_bytes()).hexdigest(), installed=True)
+            log = self.root / 'driver.log'
+            line = "translate: opened {} {} (cache tag uuid-abc)\n".format(ident['uuid'], lib)
+            log.write_text(line)
+            images.check_translator(ident, self.out, log)
+            for bad in ('', line * 2, line.replace(str(lib), str(staged)), line.replace('1234', '5678')):
+                log.write_text(bad)
+                with self.assertRaises(ValueError):
+                    images.check_translator(ident, self.out, log)
+            log.write_text(line)
+            lib.write_bytes(b'changed')
+            with self.assertRaises(ValueError):
+                images.check_translator(ident, self.out, log)
+
     def test_hdmi_inventory_and_missing_execution(self):
         inventory = json.loads(self.cli('--list', '--only', 'xifb_hdmi', '--require', 'xifb_hdmi'))
         selected = [j for j in inventory['jobs'] if j['selected']]
