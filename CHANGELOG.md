@@ -4,6 +4,10 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Serialize device addresses into GPU-written Metal indirect commands.
+  Preserve per-slot compute buffer addresses when the translator adds
+  the dispatch origin. Exercise compute, render and indexed render
+  with both table layouts. This remains opt-in via `NVMTL_GPU_ICB=1`.
 - Keep the values of function constants live until specialization in
   the optional shared-module path. Fall back to individual variants
   for interfaces controlled by function constants. Verify a second

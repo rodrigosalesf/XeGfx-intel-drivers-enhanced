@@ -1681,6 +1681,48 @@ entry:
 }
 
 #[test]
+fn native_bda_ptrtoint_materializes_both_argument_and_derived_addresses() {
+    let ll = r#"
+define void @k(ptr addrspace(1) %out, ptr addrspace(1) %in, i32 %i) {
+entry:
+  %p = load ptr addrspace(1), ptr addrspace(1) %in, align 8
+  %q = getelementptr inbounds i32, ptr addrspace(1) %in, i32 %i
+  %handle = ptrtoint ptr addrspace(1) %p to i64
+  %address = ptrtoint ptr addrspace(1) %q to i64
+  store i64 %handle, ptr addrspace(1) %out, align 8
+  %dst = getelementptr i64, ptr addrspace(1) %out, i64 1
+  store i64 %address, ptr addrspace(1) %dst, align 8
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ulong", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"in"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+"#;
+    let bytes = crate::native::emit_vulkan_spirv_all_buffers_raw_bda(ll).expect("bda emit");
+    let module = load_bytes(&bytes).expect("module");
+    let defs = module.all_inst_iter()
+        .filter_map(|inst| inst.result_id.map(|n| (n, inst)))
+        .collect::<HashMap<_, _>>();
+    let mut addresses = Vec::new();
+    for inst in module.all_inst_iter().filter(|i| i.class.opcode == Op::CopyObject) {
+        let Some(ty) = inst.result_type.and_then(|n| defs.get(&n)) else { continue };
+        if ty.class.opcode != Op::TypeInt || ty.operands.first() != Some(&Operand::LiteralBit32(64)) {
+            continue;
+        }
+        let Operand::IdRef(id) = inst.operands[0] else { panic!("missing pointer bits") };
+        addresses.push(defs[&id].class.opcode);
+    }
+    assert!(addresses.contains(&Op::IAdd), "derived address: {addresses:?}");
+    assert!(addresses.contains(&Op::BitwiseOr) || addresses.contains(&Op::Load),
+            "argument address: {addresses:?}");
+    assert!(!addresses.contains(&Op::ConstantNull));
+}
+
+#[test]
 fn native_bda_as_data_pointer_intrinsic_is_device_address_passthrough() {
     let ll = r#"
 define void @k(ptr addrspace(1) %out, ptr addrspace(1) %in) {

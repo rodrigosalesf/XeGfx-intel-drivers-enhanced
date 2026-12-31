@@ -462,7 +462,7 @@ int  nvmtl_vk_pipeline_create_rt(const void *vs, size_t vn, const void *fs, size
                                  const nvk_tess_desc *td, void *out);
 int  nvmtl_vk_pipeline_create_rt_cached(const void *vs, size_t vn, const void *fs, size_t fn, const nvk_rt *rt,
                                         const void *vin, uint32_t samples, const nvk_tess_desc *td, void *out, void *cache);
-int  nvmtl_vk_compute_pipeline_create_cached(const void *cs, size_t n, nvk_pipeline *out, void *cache);
+int  nvmtl_vk_compute_pipeline_create_cached(const void *cs, size_t n, nvk_pipeline *out, void *cache, int gpu_icb);
 void *xe_cache_new(const void *bytes, size_t length, uint32_t *driver);
 void *xe_cache_copy(void *cache, size_t *length);
 void xe_cache_destroy(void *cache);

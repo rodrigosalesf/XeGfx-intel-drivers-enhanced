@@ -2178,7 +2178,15 @@ static BOOL nvmtl_region_fits(MTLRegion r, NSUInteger level, NSUInteger slice) {
         && level <= UINT32_MAX && slice <= UINT32_MAX;
 }
 // ---- GPU-encoded indirect command buffers (NVMTL_GPU_ICB=1)
-int nvmtl_gpu_icb_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_GPU_ICB"); on = e && e[0] == '1'; } return on; }
+int nvmtl_gpu_icb_on(void) {
+    static dispatch_once_t once;
+    static int on;
+    dispatch_once(&once, ^{
+        const char *e = getenv("NVMTL_GPU_ICB");
+        on = e && e[0] == '1';
+    });
+    return on;
+}
 static NSHashTable *g_icb_cand[2]; static os_unfair_lock g_icb_cand_lock = OS_UNFAIR_LOCK_INIT;
 void nvmtl_icb_register_pipeline(id ps, BOOL compute) {
     os_unfair_lock_lock(&g_icb_cand_lock);
@@ -3220,8 +3228,13 @@ NSDictionary *nvmtl_index_argument_fields(NSArray *fields) {
 - (void)setComputePipelineStates:(const id<MTLComputePipelineState> __unsafe_unretained [])p withRange:(NSRange)r {
     for (NSUInteger k = 0; k < r.length; k++) [self setComputePipelineState:p ? p[k] : nil atIndex:r.location + k]; }
 - (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)icb atIndex:(NSUInteger)index {
-    { static int said; if (icb && !said++) nvlog("argument encoder: setIndirectCommandBuffer: writes the ICB's gpuResourceID; GPU-side ICB "
-                                             "execution and encoding stay UNSUPPORTED (this ICB is a CPU replay list) (said once)"); }
+    if (icb && [icb isKindOfClass:[NVMTLIndirectCommandBuffer class]]
+        && !((NVMTLIndirectCommandBuffer *)icb)->_recBuf) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            nvlog("argument encoder: this ICB has no GPU record buffer, only CPU replay is available");
+        });
+    }
     [self nvmtlPutHandle:icb ? icb.gpuResourceID._impl : 0 atIndex:index what:"IndirectCommandBuffer"];
 }
 - (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> __unsafe_unretained [])b withRange:(NSRange)r {
@@ -5226,7 +5239,7 @@ bound:   // <wtl/>
 // GPU-encoded commands (NVMTL_GPU_ICB=1): the records a kernel wrote are gathered, per candidate pipeline (one that was made with
 // supportIndirectCommandBuffers, or the pipeline the encoder already holds) and per primitive type, into indirect arguments whose
 // counts are zero for every slot that is not that pipeline's and that type's; each candidate then replays every slot as an indirect
-// draw. Buffers are the encoder's own bindings (a command's recorded buffer addresses are not applied), indexed draws are not carried.
+// draw. The patch pass replaces the per-slot addresses. Indexed draws use the bounded copy below.
 - (void)nvmtlGpuIcb:(NVMTLIndirectCommandBuffer *)b loc:(uint32_t)loc len:(uint32_t)len range:(NVMTLBuffer *)rb offset:(NSUInteger)ro {
     if (!b->_recBuf) return;
     const uint32_t slots = nvmtl_icb_slots(b->_cmds.count);
@@ -7195,7 +7208,8 @@ static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said &&
                 NSData *spirv = nvmtl_translate_variant(_ps->_function, _samplers, _tgLen, &why);
                 if (spirv) {
                     selected = [NVMTLComputePipelineState new];
-                    if (nvmtl_vk_compute_pipeline_create(spirv.bytes, spirv.length, &selected->_p)) {
+                    if (nvmtl_vk_compute_pipeline_create_cached(spirv.bytes, spirv.length, &selected->_p, NULL,
+                                                                _ps->_icb && nvmtl_gpu_icb_on())) {
                         selected = nil; why = @"Vulkan compute pipeline creation failed";
                     }
                     // A variant is re-translated from the kernel's AIR with this encoder's samplers or threadgroup sizes,
@@ -7571,7 +7585,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
 // GPU-encoded dispatches (NVMTL_GPU_ICB=1). The threadgroup size a kernel recorded is only in the GPU record, and Vulkan needs it when the
 // dispatch is recorded, so every candidate pipeline is tried at the sizes an encoder normally uses (the pipeline's thread execution width,
 // its maximum, and its required size when it has one); a command recorded with any other size does not run, and that is logged.
-// Buffers are the encoder's own bindings, as for draws.
+// The per-slot tables supply kernel addresses just as they do for draws.
 - (void)nvmtlGpuIcb:(NVMTLIndirectCommandBuffer *)b loc:(uint32_t)loc len:(uint32_t)len range:(NVMTLBuffer *)rb offset:(NSUInteger)ro {
     if (!b->_recBuf) return;
     const uint32_t slots = nvmtl_icb_slots(b->_cmds.count);

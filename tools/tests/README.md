@@ -50,6 +50,20 @@ checks per-lane values and unordered atomic tickets on the GPU. The runner check
 compute modules with `spirv-val --target-env vulkan1.3`, and checks the
 operations with `spirv-dis`. Both utilities must be on PATH.
 
+Add `--require gpu_icb` with the provider and translator to run the
+experimental GPU-authored indirect commands. The client leaves all CPU
+slots unarmed. A compute kernel writes the pipeline, per-slot addresses,
+dispatch or draw, and a nonzero-offset range. Compare every value and
+pixel for full and GPU-selected ranges. The render path mixes direct
+triangles and 16/32-bit indexed triangles. Repeat with dynamic uniform
+and storage address tables, validate SPIR-V before and after lowering
+and require the five shader stages to use the intended table.
+
+This opts in only the isolated test processes. Replay uses the existing
+Vulkan compute gather and indirect calls. It covers 32×1×1 compute groups
+and four slots. It does not qualify arbitrary threadgroup sizes, sparse
+resources or a hardware device-generated-commands extension.
+
 The `gpu_events` client checks a Metal 3 GPU → CPU → GPU exchange and a Metal 4
 consumer submitted before its producer on another queue. It repeats with
 submit-ahead and event folding disabled. It compares data, checks the event

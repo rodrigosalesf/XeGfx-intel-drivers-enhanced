@@ -3313,7 +3313,8 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
         if (![archive select:@[cs] descriptor:d error:err]) return nil;
         cs = archive->_modules[0];
     }
-    if (nvmtl_vk_compute_pipeline_create_cached(cs.bytes, cs.length, &ps->_p, archive ? archive->_native : NULL)) {
+    const BOOL gpuIcb = d && NVMTL_SINCE(11.0, BOOL, d.supportIndirectCommandBuffers, NO) && nvmtl_gpu_icb_on();
+    if (nvmtl_vk_compute_pipeline_create_cached(cs.bytes, cs.length, &ps->_p, archive ? archive->_native : NULL, gpuIcb)) {
         return nvmtl_fail(err, @"newComputePipelineState: vkCreateComputePipelines FAILED"); }
     if (archive && ![archive finish:err]) return nil;
     if (g_app_edit_last) {

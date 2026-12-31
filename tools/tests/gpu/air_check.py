@@ -20,7 +20,9 @@ def unpack(path):
     if (magic, size, digest) != (b'VCF1', len(data), value):
         raise ValueError('invalid shader cache footer')
     table = 0
-    if data.startswith(b'SPC1'):
+    if path.name.split('.')[1] == 'low1':
+        data = data[16:]  # Four alignment/guard words precede the lowered module.
+    elif data.startswith(b'SPC1'):
         table = struct.unpack_from('<I', data, 4)[0]
         if not table or table % 20 or table > len(data) - 28:
             raise ValueError('invalid constant table')
@@ -80,3 +82,36 @@ def validate_air(home, *, builds=None):
             raise ValueError('unexpected specialization build, fallback or cache miss')
     (home / 'modules.json').write_text(json.dumps(modules, sort_keys=True, indent=2) + '\n')
     print('PASS spirv-val Vulkan 1.3', len(modules), 'modules,', len(spec), 'shared', flush=True)
+
+
+def validate_icb(home):
+    log = (home / 'driver.log').read_text(errors='replace')
+    if (log.count('indirect dispatch(es) recorded') < 2 or log.count('indirect draw(s) recorded') < 2
+            or log.count('replayed 0 of 4 slot(s)') < 2 or log.count('0 armed slot(s) of 4') < 2):
+        raise ValueError('missing GPU replay or unexpected CPU commands')
+    if any(token in log for token in ('tables could not be prepared', 'GPU record array of',
+                                      'only CPU replay', 'address lowering REFUSED')):
+        raise ValueError('indirect resource setup failed')
+    seen = set()
+    modules = []
+    for path in sorted((home / 'spvcache').glob('*.c3.spv')):
+        stage = path.name.split('.')[1]
+        if stage not in ('kernel', 'vertex', 'fragment', 'low1'):
+            continue
+        data, _ = unpack(path)
+        subprocess.run(['spirv-val', '--target-env', 'vulkan1.3', '--scalar-block-layout', '-'],
+                       input=data, timeout=20, check=True)
+        text = subprocess.check_output(['spirv-dis', '-'], input=data, timeout=20).decode()
+        if stage == 'low1':
+            bindings = {line.split()[-1] for line in text.splitlines() if ' Binding ' in line}
+            if bindings != {'640'}:
+                raise ValueError('expected the address table for all ICB stages')
+            for name in ('encode_slots', 'fill_slot', 'make_draws', 'positions', 'paint'):
+                if f'"{name}"' in text:
+                    seen.add(name)
+        modules.append(dict(stage=stage, sha256=sha256(data).hexdigest()))
+    if len(seen) != 5:
+        raise ValueError('missing lowered ICB stages')
+    (home / 'modules.json').write_text(json.dumps(modules, sort_keys=True, indent=2) + '\n')
+    print('PASS GPU command stream, five stages, spirv-val Vulkan 1.3', len(modules),
+          'modules', flush=True)

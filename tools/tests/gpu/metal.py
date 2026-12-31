@@ -18,7 +18,7 @@ def main():
     cli.add_argument('--provider', type=Path, required=True)
     cli.add_argument('--translator', type=Path, required=True)
     cli.add_argument('--output', type=Path, required=True)
-    cli.add_argument('--suite', choices=['events', 'residency', 'surface', 'air'], required=True)
+    cli.add_argument('--suite', choices=['events', 'residency', 'surface', 'air', 'icb'], required=True)
     args = cli.parse_args()
     out = args.output.resolve()
     out.mkdir(mode=0o700)
@@ -51,6 +51,12 @@ def main():
         if process.returncode:
             raise SystemExit(f'{args.suite}/{name} failed with status {process.returncode}')
 
+    if args.suite == 'icb':
+        from air_check import validate_icb
+        for mode, options in [('default', {}), ('storage', {'NVMTL_TABLE_SSBO': '1'})]:
+            run(mode, NVMTL_GPU_ICB='1', NVMTL_ICB_INDEX_CAP='32', **options)
+            validate_icb(out / mode)
+        return
     if args.suite == 'surface':
         run('cache-off', NVMTL_HOST_KEEP='0')
     run('default')

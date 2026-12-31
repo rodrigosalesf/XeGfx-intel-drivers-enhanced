@@ -5771,6 +5771,10 @@ static void nvmtl_lowered_store(NSString *file, NSData *d, const uint32_t info[4
     nvmtl_cache_io(^{ (void)nvmtl_cache_write(file, e); });
 }
 // </wtl>
+// nvmtl_lower_buffer_addresses_ex flags. The flags are also part of
+// both shader cache keys. Do not reuse an ordinary descriptor module
+// when a GPU command needs a per-slot address table.
+enum { NVMTL_LOWER_SAFE = 1u, NVMTL_LOWER_ICB_GRID = 4u };
 static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t flags, uint32_t *info);
 static NSData *nvmtl_address_shader_g_uncached(const void *data, size_t len, uint32_t flags, uint32_t *info);
 static NSData *nvmtl_address_shader_g(const void *data, size_t len, uint32_t flags, uint32_t *info) {
@@ -5830,7 +5834,7 @@ static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t fl
     }
     uint8_t *out = NULL; size_t n = 0; char err[512] = {0};
     const int ubo = nvmtl_table_ubo();
-    const int ex = xlate_lower_ex && (nvmtl_align_guard_on() || ubo);
+    const int ex = xlate_lower_ex && (nvmtl_align_guard_on() || ubo || (flags & NVMTL_LOWER_ICB_GRID));
     if (ex ? xlate_lower_ex(data, len, flags | (ubo ? 2u : 0u), &out, &n, info, err, sizeof err) : xlate_lower(data, len, &out, &n, err, sizeof err)) {
         if (info) memset(info, 0, 4 * sizeof *info);
         if (said++ < 40) nvlog("address lowering REFUSED, shader kept as-is: %s", err);
@@ -6799,9 +6803,12 @@ void nvmtl_vk_sampler_destroy(nvk_sampler *s)
 
 static int nvmtl_vk_compute_pipeline_create_g(const void *cs, size_t n, uint32_t flags, nvk_pipeline *out, VkPipelineCache cache);
 int nvmtl_vk_compute_pipeline_create(const void *cs, size_t n, nvk_pipeline *out) { return nvmtl_vk_compute_pipeline_create_g(cs, n, 0, out, VK_NULL_HANDLE); }
-int nvmtl_vk_compute_pipeline_create_cached(const void *cs, size_t n, nvk_pipeline *out, void *cache)
+int nvmtl_vk_compute_pipeline_create_cached(const void *cs, size_t n, nvk_pipeline *out, void *cache, int gpu_icb)
 {
-    return nvmtl_vk_compute_pipeline_create_g(cs,n,0,out,(VkPipelineCache)cache);
+    // A GPU-provided address cannot be inspected by the host alignment
+    // guard at dispatch. Use scalar alignment for these targets up front.
+    const uint32_t flags = gpu_icb ? NVMTL_LOWER_ICB_GRID | NVMTL_LOWER_SAFE : 0;
+    return nvmtl_vk_compute_pipeline_create_g(cs,n,flags,out,(VkPipelineCache)cache);
 }
 static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size_t n, uint32_t flags, nvk_pipeline *out, VkPipelineCache cache);
 // A module that indexes a heap binding the heap was not created with (NVMTL_NO_HEAP_STORAGE=1 keeps two bindings,

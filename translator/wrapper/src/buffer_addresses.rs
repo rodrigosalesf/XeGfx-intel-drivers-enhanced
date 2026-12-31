@@ -44,12 +44,51 @@ fn data_dependent(v: u32, local: &HashMap<u32, &Instruction>, defs: &HashMap<u32
         _ => d.operands.iter().filter_map(id).any(|o| data_dependent(o, local, defs, value_types, seen, budget)),
     }
 }
+// The translator adds the dispatch origin to thread_position_in_grid.
+// For a GPU ICB target those three push-constant words are part of the
+// built-in grid, not a second buffer read. Recognize only the exact
+// constant-index chain emitted by passes/stage_input/kernel_grid.rs.
+fn dispatch_origin_loads(
+    m: &rspirv::dr::Module,
+    defs: &HashMap<u32, Instruction>,
+    local: &HashMap<u32, &Instruction>,
+) -> Vec<u32> {
+    let Some(grid) = m.debug_names.iter().find_map(|i| match i.operands.as_slice() {
+        [Operand::IdRef(v), Operand::LiteralString(name)]
+            if i.class.opcode == Op::Name && name == "metal2vulkan_dispatch_region" => Some(*v),
+        _ => None,
+    }) else { return Vec::new() };
+    if !defs.get(&grid).is_some_and(|d| d.class.opcode == Op::Variable
+        && d.operands.first() == Some(&Operand::StorageClass(StorageClass::PushConstant))) {
+        return Vec::new();
+    }
+    local.iter().filter_map(|(&v, load)| {
+        if load.class.opcode != Op::Load { return None; }
+        let chain = local.get(&id(load.operands.first()?)?)?;
+        if chain.class.opcode != Op::AccessChain || chain.operands.len() != 2
+            || id(&chain.operands[0]) != Some(grid) {
+            return None;
+        }
+        let index = defs.get(&id(&chain.operands[1])?)?;
+        (index.class.opcode == Op::Constant
+            && matches!(index.operands.as_slice(), [Operand::LiteralBit32(3..=5)]))
+            .then_some(v)
+    }).collect()
+}
+
 /// The buffers that stay descriptors: roots whose block holds a runtime array that an access chain indexes with a
 /// data-dependent value, and whose pointers reach nothing but access chains, loads, stores and OpArrayLength (a call
 /// or a pointer used as a value would need the pointer in both forms, so such a root is lowered as before). Returns
 /// the kept roots and every pointer derived from them.
-fn kept_roots(m: &rspirv::dr::Module, defs: &HashMap<u32, Instruction>, sb_types: &HashMap<u32, u32>, roots: &[(u32, u32, u32)], value_types: &HashMap<u32, u32>) -> (HashSet<u32>, HashSet<u32>) {
-    let local: HashMap<u32, &Instruction> = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).filter_map(|i| Some((i.result_id?, i))).collect();
+fn kept_roots(m: &rspirv::dr::Module, defs: &HashMap<u32, Instruction>, sb_types: &HashMap<u32, u32>, roots: &[(u32, u32, u32)], value_types: &HashMap<u32, u32>, icb: bool) -> (HashSet<u32>, HashSet<u32>) {
+    let mut local: HashMap<u32, &Instruction> = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).filter_map(|i| Some((i.result_id?, i))).collect();
+    if icb {
+        // Leave memory-derived inputs in the dependency walk. In particular
+        // any further index loaded from an SSBO keeps its robust descriptor.
+        for origin in dispatch_origin_loads(m, defs, &local) {
+            local.remove(&origin);
+        }
+    }
     let mut owner: HashMap<u32, u32> = roots.iter().filter(|r| sb_types.get(&r.1).is_some_and(|&p| holds_runtime_array(p, defs, 0))).map(|r| (r.0, r.0)).collect();
     let (mut needs, mut bad) = (HashSet::new(), HashSet::new());
     for i in m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()) {
@@ -99,9 +138,13 @@ fn keep_stated_align(scalar: u32, stated: Option<&Operand>) -> u32 {
 }
 
 pub fn lower(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    lower_for_pipeline(bytes, false)
+}
+
+pub fn lower_for_pipeline(bytes: &[u8], icb: bool) -> Result<Vec<u8>, String> {
     match crate::linearize::apply(bytes) {
-        Ok((lin, _why)) => lower_addresses(&lin),
-        Err(_) => lower_addresses(bytes),
+        Ok((lin, _why)) => lower_addresses(&lin, icb),
+        Err(_) => lower_addresses(bytes, icb),
     }
 }
 /// A table the translator declared at TABLE_BINDING that buffer addresses can be read from: a StorageBuffer variable
@@ -132,7 +175,7 @@ fn existing_table(defs: &HashMap<u32, Instruction>, m: &rspirv::dr::Module, tv: 
     }
 }
 
-fn lower_addresses(bytes: &[u8]) -> Result<Vec<u8>, String> {
+fn lower_addresses(bytes: &[u8], icb: bool) -> Result<Vec<u8>, String> {
     let mut m = rspirv::dr::load_bytes(bytes).map_err(|e| e.to_string())?;
     let defs: HashMap<_,_> = m.types_global_values.iter().filter_map(|i| i.result_id.map(|n|(n,i.clone()))).collect();
     let sb_types: HashMap<u32,u32> = defs.iter().filter_map(|(&n,i)| {
@@ -165,7 +208,7 @@ fn lower_addresses(bytes: &[u8]) -> Result<Vec<u8>, String> {
     // bounds-checks with robustBufferAccess; fixed-size blocks still move to addresses.
     let mut value_types = HashMap::new();
     for i in m.all_inst_iter() { if let (Some(n),Some(t)) = (i.result_id,i.result_type) { value_types.insert(n,t); } }
-    let (kept, kept_derived) = kept_roots(&m, &defs, &sb_types, &roots, &value_types);
+    let (kept, kept_derived) = kept_roots(&m, &defs, &sb_types, &roots, &value_types, icb);
     let roots: Vec<(u32,u32,u32)> = roots.into_iter().filter(|r| !kept.contains(&r.0)).collect();
     if roots.is_empty() { return Ok(bytes.to_vec()); }
     for &(n,_,b) in &roots {
@@ -321,6 +364,45 @@ OpFunctionEnd
         let w:Vec<u32>=b.chunks_exact(4).map(|w|u32::from_le_bytes(w.try_into().unwrap())).collect();
         spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2)).validate(&w,None).unwrap();
     }
+    #[test]
+    fn indirect_grid_origin_is_an_index_but_data_dependent_access_stays_robust() {
+        let shader = FIXTURE
+            .replace("\"main\" %buf", "\"main\" %buf %grid")
+            .replace("OpDecorate %arr ArrayStride 4", r#"OpName %grid "metal2vulkan_dispatch_region"
+OpDecorate %region Block
+OpMemberDecorate %region 0 Offset 0
+OpMemberDecorate %region 1 Offset 4
+OpMemberDecorate %region 2 Offset 8
+OpMemberDecorate %region 3 Offset 12
+OpDecorate %arr ArrayStride 4"#)
+            .replace("%fn = OpTypeFunction", r#"%three = OpConstant %uint 3
+%region = OpTypeStruct %uint %uint %uint %uint
+%pg = OpTypePointer PushConstant %region
+%pw = OpTypePointer PushConstant %uint
+%grid = OpVariable %pg PushConstant
+%fn = OpTypeFunction"#)
+            .replace("%p = OpAccessChain %pu %buf %zero %one", r#"%component = OpAccessChain %pw %grid %three
+%origin = OpLoad %uint %component
+%p = OpAccessChain %pu %buf %zero %origin"#);
+        let table = |text: &str, icb| {
+            let input = source(text);
+            validate(&input);
+            let output = lower_for_pipeline(&input, icb).unwrap();
+            validate(&output);
+            let m = rspirv::dr::load_bytes(&output).unwrap();
+            let changed = m.annotations.iter().any(|i| i.operands.ends_with(&[
+                Operand::Decoration(Decoration::Binding), Operand::LiteralBit32(TABLE_BINDING)]));
+            changed
+        };
+        assert!(!table(&shader, false));
+        assert!(table(&shader, true));
+        assert!(!table(&shader.replace("metal2vulkan_dispatch_region", "other"), true));
+        assert!(!table(&shader.replace("%grid %three", "%grid %one"), true));
+        let indirect = shader.replace("OpStore %p %y",
+            "%q = OpAccessChain %pu %buf %zero %x\nOpStore %q %y");
+        assert!(!table(&indirect, true));
+    }
+
     #[test] fn loads_and_stores_use_exact_address_table() {
         let input=source(FIXTURE); validate(&input); let output=lower(&input).unwrap(); validate(&output);
         let m=rspirv::dr::load_bytes(&output).unwrap();

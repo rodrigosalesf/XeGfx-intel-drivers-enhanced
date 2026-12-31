@@ -974,17 +974,8 @@ impl Emitter {
         let Some(raw) = self.raw_offsets.get(arg_name).cloned() else {
             return Ok(None);
         };
-        if self.bda_device_pointers && matches!(raw.addrspace, 1 | 2) && !raw.unmodelable {
-            let mut address_raw = raw.clone();
-            if address_raw.device_addr_base.is_none() {
-                let Some(base) = self.bda_direct_addresses.get(&raw.root).copied() else {
-                    return Ok(None);
-                };
-                address_raw.device_addr_base = Some(base);
-            }
-            return self
-                .materialize_device_address(&address_raw, instructions)
-                .map(Some);
+        if self.bda_device_pointers {
+            return self.buffer_device_address(&raw, instructions);
         }
         if !matches!(raw.addrspace, 1 | 2)
             || !raw.dyn_terms.is_empty()

@@ -1450,6 +1450,21 @@ impl Emitter {
             }
         }
         if let LlValue::Local(src_name) = &src.value {
+            // Indirect command records consume the numerical address. A
+            // symbolic pointer round-trip alone leaves their payload zero.
+            if dst_ty == LlType::Int(64) && self.bda_device_pointers {
+                if let Some(raw) = self.raw_offsets.get(src_name).cloned() {
+                    if let Some(address) = self.buffer_device_address(&raw, instructions)? {
+                        instructions.push(Self::inst(
+                            Op::CopyObject,
+                            Some(self.type_id(&dst_ty)?),
+                            Some(self.result_id(&name, &dst_ty)?),
+                            vec![Operand::IdRef(address)],
+                        ));
+                        return Ok(());
+                    }
+                }
+            }
             if let Some(base) = self.symbolic_buffer_address_for_pointer(src_name) {
                 self.symbolic_buffer_addresses.insert(name.clone(), base);
             }

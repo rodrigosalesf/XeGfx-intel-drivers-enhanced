@@ -225,6 +225,27 @@ impl Emitter {
         Ok(())
     }
 
+    // A pointer loaded from an argument buffer carries its own address.
+    // An entry buffer instead has two address words in the binding table.
+    // Both can have a derived (including lane-dependent) byte offset.
+    pub(in crate::native::emitter) fn buffer_device_address(
+        &mut self,
+        raw: &RawBufferOffset,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<Option<Word>, String> {
+        if !self.bda_device_pointers || !matches!(raw.addrspace, 1 | 2) || raw.unmodelable {
+            return Ok(None);
+        }
+        let mut address_raw = raw.clone();
+        if address_raw.device_addr_base.is_none() {
+            let Some(base) = self.bda_direct_addresses.get(&raw.root).copied() else {
+                return Ok(None);
+            };
+            address_raw.device_addr_base = Some(base);
+        }
+        self.materialize_device_address(&address_raw, instructions).map(Some)
+    }
+
     pub(in crate::native::emitter) fn materialize_device_address(
         &mut self,
         raw: &RawBufferOffset,
