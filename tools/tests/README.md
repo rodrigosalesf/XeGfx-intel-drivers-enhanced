@@ -1,5 +1,14 @@
 # XeGfx regression runner
 
+The jobs `taskq_thread` and `taskq_address` extract the shim's taskqueue
+worker, admission, cancellation and drain functions. A live pthread holds
+one callback while another waits on a pending task. Check cancellation
+before the pending flag, wakeups without unrelated retirements, priority,
+FIFO for ties, and reuse after callback completion. Semantics follow
+FreeBSD d2145e9b96448da34d3cfede24c509af6d830c92 (BSD-2-Clause),
+`sys/kern/subr_taskqueue.c` and `sys/compat/linuxkpi/common/include/linux/kthread.h`.
+This does not test the XNU scheduler or qualify system sleep.
+
 The host jobs `xg_pm_down`, `xg_pm_gates` and `xg_pm_up` exercise suspension,
 concurrent admission and wake. The wake test extracts the driver functions
 and injects clock delays, a missing PCI response and partial engine failures

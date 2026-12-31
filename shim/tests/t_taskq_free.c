@@ -31,6 +31,7 @@ struct taskqueue {
 	struct cv tq_cv, tq_idle;
 	const char *tq_name;
 	struct task *tq_running[XG_TQ_THREADS];
+	int tq_canceling[XG_TQ_THREADS];
 	struct thread *tq_td[XG_TQ_THREADS];
 	int tq_nthreads, tq_alive, tq_exit;
 };

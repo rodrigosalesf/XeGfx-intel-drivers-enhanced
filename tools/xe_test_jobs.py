@@ -50,6 +50,7 @@ class Job:
     steps: list
     requires: tuple = ()
     env: dict = field(default_factory=dict)
+    shim_case: str = ''
 
 
 def jobs(a, out):
@@ -103,6 +104,10 @@ def jobs(a, out):
                          ('colour_writer', 'aci/tests/colour_writer.py')]:
         yield Job(name, 'cpu', [('script', python + [script])])
     for mode in ('address,undefined', 'thread'):
+        name = 'taskq_' + mode.split(',')[0]
+        yield Job(name, 'shim', [('extract-build-run', ['/bin/bash', 'shim/tests/run.sh', 't_taskq_cancel'])],
+                  env={'XG_TEST_OUT': str(out / name), 'PYTHON': sys.executable, 'XG_TEST_SANITIZER': mode},
+                  shim_case='t_taskq_cancel')
         yield Job('feedback_' + mode.split(',')[0], 'cpu', [
             ('script', python + ['aci/tests/feedback_queue.py', '--san', mode])])
         name = 'host_keep_' + mode.split(',')[0]

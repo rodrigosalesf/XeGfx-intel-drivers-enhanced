@@ -33,6 +33,7 @@ struct taskqueue {
 	struct cv tq_idle;		/* a task finished */
 	const char *tq_name;
 	struct task *tq_running[XG_TQ_THREADS];
+	int tq_canceling[XG_TQ_THREADS];
 	struct thread *tq_td[XG_TQ_THREADS];
 	int tq_nthreads;
 	int tq_alive;
@@ -101,6 +102,7 @@ xg_tq_worker(void *arg, int wr)
 		t->ta_func(t->ta_context, pending);
 		mtx_lock(&tq->tq_mutex);
 		tq->tq_running[a.slot] = NULL;
+		tq->tq_canceling[a.slot] = 0;
 		cv_broadcast(&tq->tq_idle);
 	}
 	tq->tq_td[a.slot] = NULL;
@@ -150,7 +152,19 @@ xg_tq_running(struct taskqueue *tq, struct task *t)
 int
 taskqueue_enqueue_flags(struct taskqueue *tq, struct task *t, int flags)
 {
+	struct task *next, *prev = NULL;
+
 	mtx_lock(&tq->tq_mutex);
+	/* kthread_queue_work requests both flags. Cancellation takes
+	 * precedence even if an ordinary caller has requeued the task. */
+	if (flags & TASKQUEUE_FAIL_IF_CANCELING) {
+		for (int i = 0; i < tq->tq_nthreads; i++) {
+			if (tq->tq_running[i] == t && tq->tq_canceling[i]) {
+				mtx_unlock(&tq->tq_mutex);
+				return (ECANCELED);
+			}
+		}
+	}
 	if (t->ta_pending != 0) {
 		if (flags & TASKQUEUE_FAIL_IF_PENDING) {
 			mtx_unlock(&tq->tq_mutex);
@@ -161,10 +175,21 @@ taskqueue_enqueue_flags(struct taskqueue *tq, struct task *t, int flags)
 		mtx_unlock(&tq->tq_mutex);
 		return (0);
 	}
-	if ((flags & TASKQUEUE_FAIL_IF_CANCELING) && xg_tq_running(tq, t)) {
-		/* fine to queue again while running; FreeBSD only refuses while a cancel is in progress */
+	/* Higher priority runs first. Equal priorities retain arrival order.
+	 * Keep the common zero-priority path constant-time. */
+	if (t->ta_priority == 0) {
+		STAILQ_INSERT_TAIL(&tq->tq_queue, t, ta_link);
+	} else {
+		STAILQ_FOREACH(next, &tq->tq_queue, ta_link) {
+			if (next->ta_priority < t->ta_priority)
+				break;
+			prev = next;
+		}
+		if (prev)
+			STAILQ_INSERT_AFTER(&tq->tq_queue, prev, t, ta_link);
+		else
+			STAILQ_INSERT_HEAD(&tq->tq_queue, t, ta_link);
 	}
-	STAILQ_INSERT_TAIL(&tq->tq_queue, t, ta_link);
 	t->ta_pending = 1;
 	cv_signal(&tq->tq_cv);
 	mtx_unlock(&tq->tq_mutex);
@@ -180,15 +205,23 @@ taskqueue_enqueue(struct taskqueue *tq, struct task *t)
 int
 taskqueue_cancel(struct taskqueue *tq, struct task *t, u_int *pendp)
 {
-	int busy;
+	int busy = 0;
 
 	mtx_lock(&tq->tq_mutex);
-	if (t->ta_pending != 0)
-		STAILQ_REMOVE(&tq->tq_queue, t, task, ta_link);
 	if (pendp != NULL)
 		*pendp = t->ta_pending;
-	t->ta_pending = 0;
-	busy = xg_tq_running(tq, t);
+	if (t->ta_pending != 0) {
+		STAILQ_REMOVE(&tq->tq_queue, t, task, ta_link);
+		t->ta_pending = 0;
+		/* A drain can now finish even if no worker returns. */
+		cv_broadcast(&tq->tq_idle);
+	}
+	for (int i = 0; i < tq->tq_nthreads; i++) {
+		if (tq->tq_running[i] == t) {
+			tq->tq_canceling[i] = 1;
+			busy = 1;
+		}
+	}
 	mtx_unlock(&tq->tq_mutex);
 	return (busy ? EBUSY : 0);
 }
