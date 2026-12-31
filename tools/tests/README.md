@@ -128,6 +128,21 @@ checks that a recent import survives eviction ahead of a cold one, and
 observes its later release with weak references. This measures reuse and
 the bound on the cache. Frame rate and energy require separate measurements.
 
+The plugin retains at most 24 host imports and 256 MiB. A zero-size or
+oversize surface can still be used by its caller without entering this keep.
+A dispatch memory warning limits new admissions and renewals to six entries
+and 64 MiB total. Critical pressure pauses both. An alert only changes the
+policy. Existing references age out on the normal timer or fall out on a
+later wrap, without invalidating a caller's live resource. Normal pressure
+restores the full budget. The dispatch source is shared for the life of this
+process. If unavailable, the count, byte and time limits remain in effect.
+
+`host_keep_address` and `host_keep_thread` use the production keep under
+sanitizers with a simulated clock, synthetic byte charges and dispatch events.
+They verify bounds, expiry, callback failure and concurrent use without
+inducing pressure in other applications. The tests follow the memory pressure
+guidance in the macOS SDK's `dispatch/source.h`.
+
 ### Video memory budget
 
 The `video_planes` host cases simulate reuse, import failure, fallback

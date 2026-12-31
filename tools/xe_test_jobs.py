@@ -105,6 +105,13 @@ def jobs(a, out):
     for mode in ('address,undefined', 'thread'):
         yield Job('feedback_' + mode.split(',')[0], 'cpu', [
             ('script', python + ['aci/tests/feedback_queue.py', '--san', mode])])
+        name = 'host_keep_' + mode.split(',')[0]
+        test = out / name / 'check'
+        yield Job(name, 'cpu', [
+            ('compile', ['clang', '-fobjc-arc', '-fblocks', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+                         '-fsanitize=' + mode, '-fno-sanitize-recover=all', '-Iplugin',
+                         'tools/tests/host/host_keep.m', '-framework', 'Foundation', '-o', test]),
+            ('no-observer', [test, '--unavailable']), ('execute', [test])])
     headers = {'XEVIDEO_VK_INC': str(a.vk_include)}
     yield Job('video_planes', 'cpu', [('script', ['/bin/bash', 'tools/tests/host/video/run.sh'])],
               ('vk_include',), headers)
