@@ -1342,6 +1342,21 @@ xegfx_freq_set_sysctl(struct sysctl_oid *, void *arg1, int, struct sysctl_req *r
 	return xg_i915_set_freq((int)(uintptr_t)arg1, (unsigned int)v) ? EINVAL : 0;
 }
 static int
+xegfx_idle_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	char b[192];
+
+	if (gRunning || gStage < 7)
+		return EBUSY;
+	xg_td_in in(XG_TD_MUST);
+	const int err = xg_i915_idle(b, sizeof(b));
+	if (err)
+		return -err;
+	return SYSCTL_OUT(req, b, strlen(b) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_idle, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_idle_sysctl, "A",
+    "sample primary GT RC6, GuC, SLPC and HuC when already awake");
+static int
 xegfx_busy_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
 	char b[224];
@@ -1605,7 +1620,7 @@ static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_eb,
 	&sysctl__debug_xegfx_pages, &sysctl__debug_xegfx_threads, &sysctl__debug_xegfx_vm_chunk, &sysctl__debug_xegfx_vm_pool, &sysctl__debug_xegfx_vm_loose, &sysctl__debug_xegfx_vm_trace, &sysctl__debug_xegfx_vm_trace_bad, &sysctl__debug_xegfx_vm_trace_seen, &sysctl__debug_xegfx_vm_guard, &sysctl__debug_xegfx_aging, &sysctl__debug_xegfx_aging_raised, &sysctl__debug_xegfx_aging_spared, &sysctl__debug_xegfx_vm_kpages, &sysctl__debug_xegfx_hold_block, &sysctl__debug_xegfx_vm_stretch,
 	&sysctl__debug_xegfx_pressure, &sysctl__debug_xegfx_pm, &sysctl__debug_xegfx_pm_test, &sysctl__debug_xegfx_pm_info, &sysctl__debug_xegfx_revive,
-	&sysctl__debug_xegfx_busy, &sysctl__debug_xegfx_freq, &sysctl__debug_xegfx_freq_min, &sysctl__debug_xegfx_freq_max, &sysctl__debug_xegfx_freq_boost,
+	&sysctl__debug_xegfx_idle, &sysctl__debug_xegfx_busy, &sysctl__debug_xegfx_freq, &sysctl__debug_xegfx_freq_min, &sysctl__debug_xegfx_freq_max, &sysctl__debug_xegfx_freq_boost,
 };
 
 /* Linux's struct va_format, the argument of "%pV" */
