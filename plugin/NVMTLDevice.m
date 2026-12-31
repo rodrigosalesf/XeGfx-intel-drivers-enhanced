@@ -1921,9 +1921,10 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     // allocation time only on eligible private targets in the opt-in path.
     // Keep the public Metal usage flags exactly as the application set them.
     const BOOL tileStorage=!wantStex && (d.usage & MTLTextureUsageRenderTarget) &&
-        d.pixelFormat==MTLPixelFormatRGBA8Unorm && d.storageMode==MTLStorageModePrivate &&
+        d.storageMode==MTLStorageModePrivate &&
         d.textureType==MTLTextureType2D && d.mipmapLevelCount==1 && d.sampleCount==1 &&
-        !t->_fbo && nvmtl_tile_on() && nvmtl_vk_tile_rgba_transfer(vkf);
+        !t->_fbo && nvmtl_tile_on() && (d.pixelFormat==MTLPixelFormatRGBA8Unorm ||
+        (d.pixelFormat==MTLPixelFormatBGRA8Unorm && nvmtl_tile_bgra_ready())) && nvmtl_vk_tile_rgba_transfer(vkf);
     if (d.textureType == MTLTextureType2DMultisample || d.textureType == MTLTextureType2DMultisampleArray) {
         if (d.mipmapLevelCount != 1 || d.depth != 1) { nvlog("newTextureWithDescriptor: invalid multisample color descriptor"); return nil; }
         if (wantStex) { static _Atomic unsigned long msw; const unsigned long k = atomic_fetch_add(&msw, 1) + 1;
@@ -3024,15 +3025,19 @@ int nvmtl_tile_on(void) {
     dispatch_once(&once, ^{ const char *e=getenv("NVMTL_TILE_SHADING"); on=e && e[0]=='1'; });
     return on;
 }
-NSString *nvmtl_tile_rewrite(NSString *ll, uint32_t tw, uint32_t th, uint32_t samples, NSString **err);
+NSString *nvmtl_tile_rewrite(NSString *ll, uint32_t tw, uint32_t th, uint32_t samples, uint32_t bgra, NSString **err);
 NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *idx, const uint32_t *sizes, const uint8_t *const *payloads, size_t n, NSString **err);
 // The tile function rewritten for one tile size and built as a compute pipeline (cached on the tile pipeline per size).
-id nvmtl_tile_compute_pipeline(NVMTLRenderPipelineState *tp, uint32_t tw, uint32_t th, NSString **why) {
-    NSNumber *key = @((uint64_t)tp->_tileSamples << 56 | (uint64_t)tw << 28 | th);
+id nvmtl_tile_compute_pipeline(NVMTLRenderPipelineState *tp, uint32_t tw, uint32_t th, uint32_t bgra, NSString **why) {
+    if (!tw || !th || tw>1024 || th>1024 || bgra>255) {
+        if (why) *why=@"Invalid tile shape or color mask";
+        return nil;
+    }
+    NSNumber *key = @((uint64_t)tp->_tileSamples << 56 | (uint64_t)bgra << 48 | (uint64_t)tw << 24 | th);
     @synchronized (tp) {
         id hit = tp->_tileCps[key]; if (hit) return hit == [NSNull null] ? nil : hit;
         NSString *w = nil;
-        NSString *text = nvmtl_tile_rewrite(tp->_tileFn->_air, tw, th, tp->_tileSamples ? tp->_tileSamples : 1u, &w);
+        NSString *text = nvmtl_tile_rewrite(tp->_tileFn->_air, tw, th, tp->_tileSamples ? tp->_tileSamples : 1u, bgra, &w);
         // the function's constant values apply to the rewritten kernel exactly as they would to the original
         NSDictionary *fcs = tp->_tileFn->_fc; const size_t nfc = fcs.count;
         uint32_t *fidx = calloc(nfc ? nfc : 1, sizeof *fidx), *fsz = calloc(nfc ? nfc : 1, sizeof *fsz); uint8_t **fpay = calloc(nfc ? nfc : 1, sizeof *fpay);
@@ -3054,7 +3059,7 @@ id nvmtl_tile_compute_pipeline(NVMTLRenderPipelineState *tp, uint32_t tw, uint32
         if (!tp->_tileCps) tp->_tileCps = [NSMutableDictionary new];
         tp->_tileCps[key] = cps ?: (id)[NSNull null];
         if (!cps && why) *why = w ?: @"tile function translation failed";
-        if (cps) nvlog("tile function %s: compute pipeline for %ux%u tiles built", tp->_tileFn->_fname.UTF8String ?: "?", tw, th);
+        if (cps) nvlog("tile function %s: compute pipeline for %ux%u tiles built (BGRA view mask 0x%x)", tp->_tileFn->_fname.UTF8String ?: "?", tw, th, bgra);
         return cps;
     }
 }
@@ -3072,7 +3077,10 @@ static NSString *nvmtl_tile_refusal(MTLTileRenderPipelineDescriptor *d) {
         tp->_tileSamples = d.rasterSampleCount > 1 ? (uint32_t)d.rasterSampleCount : 1u;
         if (tp->_tileSamples > 1 && !nvmtl_vk_ms_storage_ok()) return nvmtl_fail(err, @"tile render pipeline: REFUSED - a multisampled tile pipeline needs shaderStorageImageMultisample, which this device does not offer");
         NSString *w = nil;   // translate once now (32x32 tiles) so a function that cannot be carried is refused here, with the reason
-        if (!nvmtl_tile_compute_pipeline(tp, 32, 32, &w)) { NSString *why = [NSString stringWithFormat:@"tile render pipeline (%@): REFUSED - %@", tf->_fname, w]; nvlog("%s", why.UTF8String); return nvmtl_fail(err, why); }
+        uint32_t bgra=0;
+        if (tp->_tileSamples==1 && nvmtl_tile_bgra_ready())
+            for (unsigned i=0;i<NVMTL_NCOL;i++) if (tp->_tileFormats[i]==MTLPixelFormatBGRA8Unorm) bgra|=1u<<i;
+        if ((!bgra || !nvmtl_tile_compute_pipeline(tp,32,32,bgra,&w)) && !nvmtl_tile_compute_pipeline(tp,32,32,0,&w)) { NSString *why = [NSString stringWithFormat:@"tile render pipeline (%@): REFUSED - %@", tf->_fname, w]; nvlog("%s", why.UTF8String); return nvmtl_fail(err, why); }
         return tp;
     }
     NSString *why = nvmtl_tile_refusal(d); nvlog("%s", why.UTF8String);

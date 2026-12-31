@@ -2356,6 +2356,24 @@ int nvmtl_vk_format_is_storage(uint32_t vkfmt)
     VkFormatProperties fpz; memset(&fpz, 0, sizeof fpz); fp(g_pdev, (VkFormat)vkfmt, &fpz);
     return (fpz.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
 }
+// The storage view must support both directions. A global "formatless"
+// device feature is insufficient on ANV, where this varies by format.
+int nvmtl_vk_tile_bgra_view_ok(void)
+{
+    if (nvmtl_vk_init()) return 0;
+    VkPhysicalDeviceProperties dev;
+    pvkGetPhysicalDeviceProperties(g_pdev,&dev);
+    if (dev.apiVersion<VK_API_VERSION_1_3) return 0;
+    PFN_vkGetPhysicalDeviceFormatProperties2 props=(PFN_vkGetPhysicalDeviceFormatProperties2)
+        pvkGetInstanceProcAddr(g_inst,"vkGetPhysicalDeviceFormatProperties2");
+    if (!props) return 0;
+    VkFormatProperties3 feats={VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3,NULL,0,0,0};
+    VkFormatProperties2 info={VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,&feats,{0}};
+    props(g_pdev,VK_FORMAT_R8G8B8A8_UNORM,&info);
+    const VkFormatFeatureFlags2 need=VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+        VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT | VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+    return (feats.optimalTilingFeatures & need)==need && nvmtl_vk_format_is_storage(VK_FORMAT_B8G8R8A8_UNORM);
+}
 // A color attachment need not itself be usable as a typed storage image.
 // Probe both transfer directions before recording a BGRA <-> RGBA blit.
 int nvmtl_vk_tile_rgba_transfer(uint32_t fmt)

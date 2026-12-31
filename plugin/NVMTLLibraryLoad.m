@@ -154,6 +154,8 @@ typedef int (*nvmtl_promote_uniform_fn)(const uint8_t *, size_t, uint32_t, uint3
 static nvmtl_promote_uniform_fn xlate_promote_uniform;
 typedef int (*nvmtl_tile_rewrite_fn)(const char *, uint32_t, uint32_t, uint32_t, uint8_t **, size_t *, char *, size_t);
 static nvmtl_tile_rewrite_fn xlate_tile_rewrite;
+typedef int (*nvmtl_tile_bgra_fn)(const char *, uint32_t, uint32_t, uint32_t, uint32_t, uint8_t **, size_t *, char *, size_t);
+static nvmtl_tile_bgra_fn xlate_tile_bgra;
 
 // <wtl> Intel's Gfx12 has no cooperative matrix, so the translator's form of a simdgroup_half8x8 product (OpCooperativeMatrixMulAddKHR)
 // is refused there. The translator has a second form, with shuffles, behind NVMTL_MATRIX8_SHUFFLE. The variable itself would
@@ -217,6 +219,7 @@ static int nvmtl_xlate_symbols(void) {
         if (!xlate_link_rt) nvlog("translate: no nvmtl_link_runtime in this translator - visible function tables cannot be linked");
         xlate_link_ext = (nvmtl_link_ext_fn)dlsym(h, "nvmtl_link_externs");
         xlate_tile_rewrite = (nvmtl_tile_rewrite_fn)dlsym(h, "nvmtl_tile_rewrite");
+        xlate_tile_bgra = (nvmtl_tile_bgra_fn)dlsym(h, "nvmtl_tile_rewrite_bgra");
         if (!xlate_tile_rewrite) nvlog("translate: no nvmtl_tile_rewrite in this translator - tile functions cannot be built");
         xlate_lower_mesh = (nvmtl_lower_mesh_fn)dlsym(h, "nvmtl_lower_mesh");
         if (!xlate_lower_mesh) nvlog("translate: no nvmtl_lower_mesh in this translator - mesh pipelines will be refused");
@@ -2805,11 +2808,24 @@ NSData *nvmtl_translate_variant(NVMTLFunction *fn, NSDictionary *states, NSDicti
     return result;
 }
 
+// Optional translator extension. Older signed translators keep the two
+// transfers and normal tile rewrite. A view must also pass Vulkan checks.
+BOOL nvmtl_tile_bgra_ready(void) {
+    static dispatch_once_t once;
+    static BOOL ready;
+    dispatch_once(&once, ^{
+        ready = nvmtl_xlate_ready() && xlate_tile_bgra && nvmtl_vk_tile_bgra_view_ok();
+    });
+    return ready;
+}
 // A tile function's AIR rewritten into a compute kernel over the colour attachments (tile_rewrite in the translator).
-NSString *nvmtl_tile_rewrite(NSString *ll, uint32_t tw, uint32_t th, uint32_t samples, NSString **err) {
+NSString *nvmtl_tile_rewrite(NSString *ll, uint32_t tw, uint32_t th, uint32_t samples, uint32_t bgra, NSString **err) {
     if (!nvmtl_xlate_ready() || !xlate_tile_rewrite) { if (err) *err = @"this translator cannot rewrite tile functions"; return nil; }
     uint8_t *out = NULL; size_t len = 0; char e[512] = {0};
-    if (xlate_tile_rewrite(ll.UTF8String, tw, th, samples, &out, &len, e, sizeof e)) { if (err) *err = @(e); return nil; }
+    if (bgra && !xlate_tile_bgra) { if (err) *err = @"missing BGRA tile rewrite"; return nil; }
+    int rc = bgra ? xlate_tile_bgra(ll.UTF8String, tw, th, samples, bgra, &out, &len, e, sizeof e)
+                  : xlate_tile_rewrite(ll.UTF8String, tw, th, samples, &out, &len, e, sizeof e);
+    if (rc) { if (err) *err = @(e); return nil; }
     NSString *text = [[NSString alloc] initWithBytes:out length:len encoding:NSUTF8StringEncoding]; xlate_free(out, len);
     return text;
 }

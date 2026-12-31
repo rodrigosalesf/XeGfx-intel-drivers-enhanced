@@ -4289,7 +4289,7 @@ static void nvmtl_tile_ignored(const char *what) { static _Atomic unsigned n; if
 // A temporary belongs to this encoder. Two command queues must never
 // overwrite a shared scratch image. Binding retains it through completion,
 // and a long-lived source texture cannot pin it between frames.
-- (NVMTLTexture *)nvmtlTileColorAt:(unsigned)i {
+- (NVMTLTexture *)nvmtlTileColorAt:(unsigned)i allowView:(BOOL)allow {
     NVMTLTexture *t=_colTex[i];
     if (t->_fmt!=MTLPixelFormatBGRA8Unorm && t->_fmt!=MTLPixelFormatRGBA8Unorm) return t;
     nvk_image *im=[t nvi];
@@ -4298,7 +4298,20 @@ static void nvmtl_tile_ignored(const char *what) { static _Atomic unsigned n; if
         _pass.col_level[i] || _pass.col_layer[i] || _pass.res[i] || _pass.layers>1) return nil;
     if (t->_fmt==MTLPixelFormatRGBA8Unorm && t->_stex) return t;
     NVMTLTexture *image=_tileCopies[@(i)];
-    if (image) return image;
+    if (image && (allow || image->_parent!=t)) return image;
+    // Bind the same memory through an identity RGBA storage view. The
+    // selected AIR variant swaps the red and blue lanes on loads/stores.
+    // Retain the view, which retains its parent, through GPU completion.
+    if (allow && t->_fmt==MTLPixelFormatBGRA8Unorm && t.storageMode==MTLStorageModePrivate &&
+        im->storage==1 && nvmtl_tile_bgra_ready()) {
+        image=(NVMTLTexture *)[t newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
+        if (image && image->_parent==t && image->_ownView && image->_stex) {
+            if (!_tileCopies) _tileCopies=[NSMutableDictionary new];
+            _tileCopies[@(i)]=image;
+            nvmtl_retain_resource(_cb,image);
+            return image;
+        }
+    }
     if (!nvmtl_vk_tile_rgba_transfer(im->fmt)) return nil;
     MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
         width:im->w height:im->h mipmapped:NO];
@@ -4337,9 +4350,7 @@ static int nvmtl_tile_transfer(NVMTLCommandBuffer *cb,NVMTLTexture *from,NVMTLTe
         [self nvmtlTileError:@"Invalid tile dispatch dimensions"]; return;
     }
     NSString *why=nil;
-    id<MTLComputePipelineState> cps=nvmtl_tile_compute_pipeline(tp,tw,th,&why);
-    if (!cps) { [self nvmtlTileError:why ?: @"Failed to build tile kernel"]; return; }
-    uint32_t keep = 0;
+    uint32_t keep=0, bgra=0, copies=0;
     NVMTLTexture *colors[NVMTL_NCOL]={nil};
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
         if (!_colTex[i] && tp->_tileFormats[i]==MTLPixelFormatInvalid) continue;
@@ -4350,10 +4361,24 @@ static int nvmtl_tile_transfer(NVMTLCommandBuffer *cb,NVMTLTexture *from,NVMTLTe
         if (as!=tp->_tileSamples || _colTex[i]->_i.mtl_type!=(as>1 ? 4u : 2u)) {
             [self nvmtlTileError:@"Tile sample count or attachment type is incompatible"]; return;
         }
-        colors[i]=[self nvmtlTileColorAt:i];
+        colors[i]=[self nvmtlTileColorAt:i allowView:YES];
         if (!colors[i]) { [self nvmtlTileError:@"Unsupported tile color attachment"]; return; }
+        if (colors[i]->_parent==_colTex[i]) bgra|=1u<<i;
+        else if (colors[i]!=_colTex[i]) copies|=1u<<i;
         keep |= NVMTL_LOAD_COLOUR(i);
     }
+    id<MTLComputePipelineState> cps=nvmtl_tile_compute_pipeline(tp,tw,th,bgra,&why);
+    if (!cps && bgra) {
+        // A compiler that rejects the view variant can still use ordinary
+        // RGBA storage. Select it before changing the render pass.
+        for (uint32_t i=0;i<NVMTL_NCOL;i++) if (bgra & (1u<<i)) {
+            colors[i]=[self nvmtlTileColorAt:i allowView:NO];
+            if (!colors[i]) { [self nvmtlTileError:@"Missing BGRA conversion storage"]; return; }
+        }
+        copies|=bgra; bgra=0;
+        cps=nvmtl_tile_compute_pipeline(tp,tw,th,0,&why);
+    }
+    if (!cps) { [self nvmtlTileError:why ?: @"Failed to build tile kernel"]; return; }
     if (_pass.ds) keep |= NVMTL_LOAD_DEPTH | (_ps && _ps->_p.has_stencil ? NVMTL_LOAD_STENCIL : 0u);
     if (_begun) {
         BOOL visibility = _visActive || _visPending;
@@ -4373,7 +4398,7 @@ static int nvmtl_tile_transfer(NVMTLCommandBuffer *cb,NVMTLTexture *from,NVMTLTe
         if (rc) { [self nvmtlTileError:@"Failed to initialize the tile render pass"]; return; }
     }
     _pass.load |= keep; _load |= keep;
-    for (uint32_t i=0;i<NVMTL_NCOL;i++) if (colors[i]!=_colTex[i] && nvmtl_tile_transfer(_cb,_colTex[i],colors[i])) {
+    for (uint32_t i=0;i<NVMTL_NCOL;i++) if ((copies & (1u<<i)) && nvmtl_tile_transfer(_cb,_colTex[i],colors[i])) {
         [self nvmtlTileError:@"Tile color transfer failed before dispatch"]; return;
     }
     NVMTLComputeCommandEncoder *ce = (NVMTLComputeCommandEncoder *)[_cb computeCommandEncoder];
@@ -4390,11 +4415,12 @@ static int nvmtl_tile_transfer(NVMTLCommandBuffer *cb,NVMTLTexture *from,NVMTLTe
     for (NSNumber *k in _tileAs) [ce setAccelerationStructure:_tileAs[k] atBufferIndex:k.unsignedLongValue];
     [ce dispatchThreadgroups:MTLSizeMake((w + tw - 1) / tw, (h + th - 1) / th, 1) threadsPerThreadgroup:threadsPerTile];
     [ce endEncoding];
-    for (uint32_t i=0;i<NVMTL_NCOL;i++) if (colors[i]!=_colTex[i] && nvmtl_tile_transfer(_cb,colors[i],_colTex[i])) {
+    for (uint32_t i=0;i<NVMTL_NCOL;i++) if ((copies & (1u<<i)) && nvmtl_tile_transfer(_cb,colors[i],_colTex[i])) {
         [self nvmtlTileError:@"Tile color transfer failed after dispatch"]; return;
     }
     if (_ps) [self setRenderPipelineState:_ps];   // the pass resumes with the attachments loaded
-    nvlog("dispatchThreadsPerTile: %ux%u area, %ux%u tiles, %lu threads per tile", w, h, tw, th, (unsigned long)(threadsPerTile.width * threadsPerTile.height));
+    nvlog("dispatchThreadsPerTile: %ux%u area, %ux%u tiles, %lu threads per tile, views=0x%x copies=0x%x",
+          w, h, tw, th, (unsigned long)(threadsPerTile.width * threadsPerTile.height), bgra, copies);
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index { NVPROF(NVP2_BIND);
     if (!nvmtl_tile_on() || offset) { nvmtl_tile_ignored("setThreadgroupMemoryLength"); return; }

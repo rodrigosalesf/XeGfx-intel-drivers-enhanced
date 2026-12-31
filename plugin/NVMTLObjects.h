@@ -449,8 +449,9 @@ int nvmtl_y422_blit_refused(id tex, const char *what);
 @interface NVMTLRenderPipelineState () { @public NVMTLFunction *_tileFn; NSMutableDictionary *_tileCps; uint32_t _tileSamples; MTLPixelFormat _tileFormats[NVMTL_NCOL]; } @end
 @interface NVMTLRenderCommandEncoder () { @public NVMTLRenderPipelineState *_tilePs; NVMTLTexture *_colTex[NVMTL_NCOL]; NSMutableDictionary *_tileBuf, *_tileByt, *_tileTex, *_tileTg, *_tileCopies; uint32_t _tileW, _tileH; NSMutableDictionary *_tileSmp, *_tileVft, *_tileIft, *_tileAs; } @end
 int nvmtl_tile_on(void);
+BOOL nvmtl_tile_bgra_ready(void);
 #define NVMTL_TILE_TEXTURE_BASE 120u   /* the translator's TILE_TEXTURE_BASE: attachment A is texture 120 + A */
-id nvmtl_tile_compute_pipeline(NVMTLRenderPipelineState *tp, uint32_t tw, uint32_t th, NSString **why);
+id nvmtl_tile_compute_pipeline(NVMTLRenderPipelineState *tp, uint32_t tw, uint32_t th, uint32_t bgra, NSString **why);
 // sparse textures and heaps (NVMTL_SPARSE_TEXTURES=1)
 @interface NVMTLHeap () { @public BOOL _sparse; nvmtl_page_pool _pool; uint64_t *_poolBits; } @end
 @interface NVMTLTexture () { @public NVMTLHeap *_sparseHeap; NSMutableDictionary *_sparseTiles, *_sparseTails; uint32_t _sparseTailPages; } @end

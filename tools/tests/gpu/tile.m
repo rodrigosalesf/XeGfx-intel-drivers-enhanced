@@ -60,6 +60,74 @@ static BOOL pixels(id<MTLDevice> d,id<MTLRenderPipelineState> ps,NSUInteger tile
     return YES;
 }
 
+// Two outputs, just one of them BGRA. Swap which slot requires a view,
+// and include both masked together. A global swizzle corrupts its neighbor.
+static BOOL mixed(id<MTLDevice> d) {
+    NSString *src=@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct Pair { half4 a [[color(0)]]; half4 b [[color(1)]]; };\n"
+        "kernel void blendPair(imageblock<Pair,imageblock_layout_implicit> data,"
+        " ushort2 xy [[thread_position_in_threadgroup]]) {"
+        " Pair p=data.read(xy); half4 x=p.a, y=p.b;"
+        " p.a=half4(y.b,x.g,x.r,y.a); p.b=half4(x.b,y.r,y.g,x.a);"
+        " data.write(p,xy); }\n";
+    NSError *err=nil;
+    id<MTLLibrary> lib=[d newLibraryWithSource:src options:nil error:&err];
+    id<MTLFunction> kernel=[lib newFunctionWithName:@"blendPair"];
+    id<MTLCommandQueue> queue=[d newCommandQueue];
+    if (!kernel || !queue) return NO;
+    enum { W=64, H=32 };
+    const MTLClearColor clear[]={MTLClearColorMake(17/255.,83/255.,151/255.,217/255.),
+                                 MTLClearColorMake(38/255.,104/255.,172/255.,238/255.)};
+    const uint8_t values[][4]={{172,83,17,238},{151,38,104,217}};
+    for (unsigned mask=0;mask<4;mask++) @autoreleasepool {
+        MTLTileRenderPipelineDescriptor *desc=[MTLTileRenderPipelineDescriptor new];
+        desc.tileFunction=kernel; desc.threadgroupSizeMatchesTileSize=YES;
+        MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];
+        rp.tileWidth=rp.tileHeight=16;
+        id<MTLBuffer> dst=[d newBufferWithLength:2*W*H*4 options:MTLResourceStorageModeShared];
+        if (!dst.contents) return NO;
+        memset(dst.contents,0xa5,2*W*H*4);
+        for (unsigned i=0;i<2;i++) {
+            MTLPixelFormat format=(mask & (1u<<i)) ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA8Unorm;
+            desc.colorAttachments[i].pixelFormat=format;
+            MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                width:W height:H mipmapped:NO];
+            td.storageMode=MTLStorageModePrivate; td.usage=MTLTextureUsageRenderTarget;
+            rp.colorAttachments[i].texture=[d newTextureWithDescriptor:td];
+            if (!rp.colorAttachments[i].texture) return NO;
+            rp.colorAttachments[i].loadAction=MTLLoadActionClear;
+            rp.colorAttachments[i].clearColor=clear[i];
+            rp.colorAttachments[i].storeAction=MTLStoreActionStore;
+        }
+        id<MTLRenderPipelineState> ps=[d newRenderPipelineStateWithTileDescriptor:desc options:0 reflection:nil error:&err];
+        if (!ps) { NSLog(@"pair pipeline %@",err); return NO; }
+        id<MTLCommandBuffer> cb=[queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc=[cb renderCommandEncoderWithDescriptor:rp];
+        if (!enc) return NO;
+        [enc setRenderPipelineState:ps];
+        [enc dispatchThreadsPerTile:MTLSizeMake(16,16,1)];
+        [enc endEncoding];
+        id<MTLBlitCommandEncoder> b=[cb blitCommandEncoder];
+        for (unsigned i=0;i<2;i++)
+            [b copyFromTexture:rp.colorAttachments[i].texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                    sourceSize:MTLSizeMake(W,H,1) toBuffer:dst destinationOffset:i*W*H*4
+                    destinationBytesPerRow:W*4 destinationBytesPerImage:W*H*4];
+        [b endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        if (cb.status!=MTLCommandBufferStatusCompleted || cb.error) return NO;
+        const uint8_t *bytes=dst.contents;
+        for (unsigned i=0;i<2;i++) for (unsigned j=0;j<W*H;j++) for (unsigned k=0;k<4;k++) {
+            unsigned c=(mask & (1u<<i)) && (k==0 || k==2) ? 2-k : k;
+            if (bytes[(i*W*H+j)*4+k]!=values[i][c]) {
+                printf("pair mask=%u slot=%u pixel=%u lane=%u got=%u expected=%u\n",
+                       mask,i,j,k,bytes[(i*W*H+j)*4+k],values[i][c]);
+                return NO;
+            }
+        }
+    }
+    return YES;
+}
+
 // A successful no-op hides an unsupported attachment. The command must
 // report an encoding error before binding an incompatible storage image.
 static BOOL refuse(id<MTLDevice> d,id<MTLRenderPipelineState> ps,id<MTLTexture> t,NSUInteger level) {
@@ -215,6 +283,7 @@ int main(int argc,char **argv) { @autoreleasepool {
         check(pixels(d,swap,16,bgra,MTLTextureUsageRenderTarget),"render-only BGRA attachment");
         check(ordered(d,swap),"two queues preserve 2048 pixels after releasing the texture");
         refusedAttachments(d,swap);
+        check(mixed(d),"two attachments preserve 16384 pixels for all four channel masks");
     } else check(!built && error,"default asynchronous tile refusal");
     check(singleProvider(),"only one provider");
     return failed!=0;

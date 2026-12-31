@@ -52,6 +52,9 @@ int main(int argc,char **argv) { @autoreleasepool {
         if (NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious) return 75;
         unsigned r=(37+7*frame)&255, g=(109+5*frame)&255, b=(173+3*frame)&255, a=255-frame;
         rp.colorAttachments[0].clearColor=MTLClearColorMake(r/255.,g/255.,b/255.,a/255.);
+        // Sample allocation deltas in the warmup only. currentAllocatedSize
+        // is the provider's live resource accounting, not process RSS.
+        NSUInteger before=frame<WARM ? d.currentAllocatedSize : 0;
         const uint64_t cpu=clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
         const uint64_t start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         id<MTLCommandBuffer> cb=[q commandBuffer];
@@ -61,6 +64,8 @@ int main(int argc,char **argv) { @autoreleasepool {
         [e dispatchThreadsPerTile:MTLSizeMake(TILE,TILE,1)];
         [e endEncoding];
         const uint64_t encoded=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (frame<WARM) fprintf(stderr,"tile bytes %u %lu %lu\n",frame,
+                                (unsigned long)before,(unsigned long)d.currentAllocatedSize);
         if (!complete(cb)) return problem("tile pass",cb.error);
         const uint64_t end=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         const uint64_t spent=clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)-cpu;

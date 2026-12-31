@@ -420,6 +420,7 @@ int  nvmtl_vk_image_create_ex(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t b
 int  nvmtl_vk_image_create_ex2(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, nvk_image *out);
 int  nvmtl_vk_format_is_storage(uint32_t vkfmt);
 int  nvmtl_vk_tile_rgba_transfer(uint32_t vkfmt);
+int  nvmtl_vk_tile_bgra_view_ok(void);
 int  nvmtl_vk_bind_storage_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view);
 uint32_t nvmtl_vk_bindless_put(void *view);
 void nvmtl_vk_bindless_put_storage(uint32_t slot, void *view);

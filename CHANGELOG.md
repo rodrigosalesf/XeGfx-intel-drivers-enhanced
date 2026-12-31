@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Avoid both color transfers for eligible private BGRA8 tile targets. Use
+  an identity RGBA view and a per-attachment AIR variant when the translator
+  and backend support them. Fall back to GPU transfers when needed.
 - Add an optional AIR tile rewrite for BGRA8 targets accessed as RGBA8.
   Swap red and blue per attachment on loads and stores, while retaining
   the previous translator entry point and its output.

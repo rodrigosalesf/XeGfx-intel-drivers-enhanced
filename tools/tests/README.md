@@ -265,6 +265,10 @@ Specification](https://developer.apple.com/metal/Metal-Shading-Language-Specific
 Run `--require gpu_tileflow` for 96 measured private BGRA8 frames at
 1280 by 720 after 8 warmups. The shader changes all three color channels.
 The client checks all four channels of every pixel after each frame.
+Warmups also report provider allocation bytes before and after recording,
+while the encoder still owns any conversion image. This is neither process
+RSS nor bandwidth. The tile correctness job tests two color attachments
+in all four combinations of RGBA and BGRA, including alpha.
 Times include encoding, submission and completion of one pass. Readback
 and CPU validation are separate. Compare paired runs with the same
 translator and environment. This is offscreen work with no display pacing.
