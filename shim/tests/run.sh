@@ -12,6 +12,11 @@ CXX=${XG_TEST_CXX:-clang++}
 PYTHON=${PYTHON:-$(python3 -c 1 >/dev/null 2>&1 && echo python3 || echo python)}
 out=${XG_TEST_OUT:-$root/out/shim-tests}
 mkdir -p "$out"
+san="${XG_TEST_SANITIZER:-undefined}"
+case "$san" in
+    undefined|address,undefined|thread) ;;
+    *) echo "invalid XG_TEST_SANITIZER" >&2; exit 2 ;;
+esac
 fail=0
 tests=("$@")
 [ ${#tests[@]} -eq 0 ] && tests=($(cd "$here" && ls t_*.c t_*.cpp 2>/dev/null | sed 's/\.c$//; s/\.cpp$//'))
@@ -35,7 +40,7 @@ for t in "${tests[@]}"; do
 		if [ ! -f "$f" ]; then echo "skip $t (set XG_XNU_REF to an XNU source tree)"; continue 2; fi
 		for n in $names; do grep -E "^#define[[:space:]]+$n[[:space:]]" "$f" >> "$out/$t.consts.inc"; done
 	done < <(grep '^// consts: ' "$src")
-	if ! $cc -Wall -Wno-unused-function -fsanitize=undefined -fno-sanitize-recover=undefined \
+	if ! $cc -Wall -Wno-unused-function -fsanitize="$san" -fno-sanitize-recover=all \
 	    -I"$out" -I"$here" -I"$root/shim/include" ${XG_PCIIDS:+-I"$XG_PCIIDS"} -o "$out/$t${EXE:-}" "$src"; then
 		echo "FAIL $t (compile)"; fail=1; continue
 	fi

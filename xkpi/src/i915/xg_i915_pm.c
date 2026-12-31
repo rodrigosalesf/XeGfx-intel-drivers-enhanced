@@ -25,6 +25,7 @@
 #include "gt/intel_gt_pm.h"
 #include "gt/intel_gt_requests.h"
 #include "gt/intel_gtt.h"
+#include "gt/intel_rc6.h"
 #include "gt/intel_reset.h"
 #include "gt/uc/intel_uc.h"
 #include "i915_drv.h"
@@ -128,8 +129,14 @@ xg_exec_enter(void)
 	int err;
 
 	for (;;) {
-		if (likely(xg_exec_try_enter()))
-			return (0);
+		if (likely(xg_exec_try_enter())) {
+			/* A lost PCI function also wakes the waiters. Do not
+			 * enter i915_gem_do_execbuffer() on that device. */
+			if (likely(!READ_ONCE(xg_pm_gone)))
+				return (0);
+			xg_exec_leave();
+			return (-EIO);
+		}
 		err = wait_event_killable(xg_pm_wq, !READ_ONCE(xg_exec_closed));
 		if (err)
 			return (err);
@@ -290,6 +297,54 @@ xg_pm_i915(struct pci_dev **pdevp)
 			return (pdev_to_i915(pdev));
 		}
 	return (NULL);
+}
+
+/* An explicit sample of the primary GT. As in drm-kmod's i915_pmu, never
+ * unpark it for a reading. Unlike a PMU, report the gap instead of filling it
+ * with an estimate. Take the execution gate before the nonblocking GT ref. */
+int
+xg_i915_idle(char *buf, unsigned long len)
+{
+	struct drm_i915_private *i915;
+	struct pci_dev *pdev;
+	struct intel_gt *gt;
+	intel_wakeref_t ref;
+	bool valid;
+	u64 rc6, now;
+	int err = 0;
+
+	if (!xg_exec_try_enter())
+		return (-EBUSY);
+	if (READ_ONCE(xg_pm_gone) || READ_ONCE(xg_pm_is_down)) {
+		err = -EIO;
+		goto leave;
+	}
+	if ((i915 = xg_pm_i915(&pdev)) == NULL) {
+		err = -ENODEV;
+		goto leave;
+	}
+	gt = to_gt(i915);
+	if (intel_gt_is_wedged(gt)) {
+		err = -EIO;
+		goto put;
+	}
+	ref = intel_gt_pm_get_if_awake(gt);
+	if (!ref) {
+		snprintf(buf, len, "gt 0 awake 0");
+		goto put;
+	}
+	valid = gt->rc6.supported && gt->rc6.enabled;
+	rc6 = valid ? intel_rc6_residency_ns(&gt->rc6, INTEL_RC6_RES_RC6) : 0;
+	now = ktime_to_ns(ktime_get());
+	snprintf(buf, len, "gt 0 awake 1 now_ns %llu rc6_valid %d rc6_ns %llu guc_ready %d slpc %d huc %d",
+	    (unsigned long long)now, (int)valid, (unsigned long long)rc6, (int)intel_guc_is_ready(&gt->uc.guc),
+	    (int)intel_uc_uses_guc_slpc(&gt->uc), intel_huc_check_status(&gt->uc.huc));
+	intel_gt_pm_put_async(gt, ref);
+put:
+	pci_dev_put(pdev);
+leave:
+	xg_exec_leave();
+	return (err);
 }
 
 /* One pass from the pressure thread. A closed PM gate takes priority.
@@ -480,6 +535,10 @@ xg_pm_alive(struct drm_i915_private *i915)
 	unsigned int i;
 
 	for (i = 0; i < 1500; i++) {
+		/* A delayed worker can oversleep the requested 2-3 ms.
+		 * Keep both the probe count and the original 4.5 s budget. */
+		if (ktime_ms_delta(ktime_get(), t0) >= 4500)
+			break;
 		if (raw_reg_read(regs, GEN11_GFX_MSTR_IRQ) != ~0u) {
 			xg_pm_st.alive_ms = (unsigned int)ktime_ms_delta(ktime_get(), t0);
 			return (true);
@@ -515,7 +574,7 @@ xg_i915_pm_resume(void)
 		printf("xegfx: sleep: the GPU does not answer after the sleep\n");
 		for_each_gt(gt, i915, id)
 			set_bit(I915_WEDGED, &gt->reset.flags);
-		xg_pm_gone = true;
+		WRITE_ONCE(xg_pm_gone, true);
 		xg_pm_st.lost++;
 		err = -ENXIO;
 		goto up;

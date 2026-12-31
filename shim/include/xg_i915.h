@@ -77,6 +77,7 @@ int xg_i915_pm_resume(void);
 extern int xg_ggtt_full;	/* boot-time choice, set before joining the power tree */
 int xg_i915_pm_down(void);
 int xg_i915_pm_info(char *buf, unsigned long len);
+int xg_i915_idle(char *buf, unsigned long len);
 /* a GPU that i915 gave up on after a failed reset is started again when somebody asks for it: at most this many times in ten
  * minutes (0 = never). wedge: give it up on purpose, for a test; 0 or a negative errno */
 extern int xg_revive_max;

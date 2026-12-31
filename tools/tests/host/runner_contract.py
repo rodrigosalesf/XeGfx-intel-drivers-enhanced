@@ -171,6 +171,8 @@ class Contracts(unittest.TestCase):
             ('rust_missing', 'rust', 'done', 'failed'),
             ('rust_bad', 'rust', 'test result: ok. 1 passed; 1 failed; 0 ignored;', 'failed'),
             ('shim_t_missing', 'shim', 'ok   t_another', 'failed'),
+            ('shim_t_duplicate', 'shim', 'ok   t_duplicate\nok   t_duplicate', 'failed'),
+            ('shim_t_live', 'shim', 'ok   t_live', 'passed'),
             ('llvm_alone', 'shell', 'skipped: library absent', 'skipped'),
             ('lowlat', 'shell', 'SKIP: no encoder', 'skipped'),
             ('lowlat', 'shell', 'first step only', 'failed'),

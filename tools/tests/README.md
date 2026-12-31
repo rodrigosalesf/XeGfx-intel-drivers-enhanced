@@ -1,5 +1,36 @@
 # XeGfx regression runner
 
+The jobs `taskq_thread` and `taskq_address` extract the shim's taskqueue
+worker, admission, cancellation and drain functions. A live pthread holds
+one callback while another waits on a pending task. Check cancellation
+before the pending flag, wakeups without unrelated retirements, priority,
+FIFO for ties, and reuse after callback completion. Semantics follow
+FreeBSD d2145e9b96448da34d3cfede24c509af6d830c92 (BSD-2-Clause),
+`sys/kern/subr_taskqueue.c` and `sys/compat/linuxkpi/common/include/linux/kthread.h`.
+This does not test the XNU scheduler or qualify system sleep.
+
+The host jobs `xg_pm_down`, `xg_pm_gates` and `xg_pm_up` exercise suspension,
+concurrent admission and wake. The wake test extracts the driver functions
+and injects clock delays, a missing PCI response and partial engine failures
+on two model GTs. It never suspends a Mac. The 4.5 s deadline bounds new
+register probes. It cannot bound the scheduler delay of a sleeping worker.
+
+The `xg_idle` sanitized host test exercises ten cases of the optional
+`debug.xegfx_idle` reader. On the new core at stage 7, this read-only
+sysctl obtains the primary GT only when already awake. A parked sample
+contains just `gt 0 awake 0`. A closed gate, lost device or wedge returns
+an error. Do not treat any of those states as zero or full RC6 residency.
+Difference two valid readings of `rc6_ns` and `now_ns` over a short stable
+interval within one boot. Reject a reset, suspend or invalid counter.
+A register read can perturb the interval. GuC readiness, SLPC selection
+and HuC status describe separate properties. HuC 1 is fully authenticated,
+2 is clear media only, 0 is unauthenticated and a negative value is an
+error. A state sample is neither a power reading nor a full sleep test.
+
+Reference for the awake-only access, counter and HuC status semantics
+is FreeBSD drm-kmod (MIT i915 files, c16de0f9fa84f70b9551f69fde837a7f3a73c0e9),
+`i915_pmu.c`, `gt/intel_rc6.c` and `gt/uc/intel_huc.c`.
+
 From the repository root on an Intel Mac with Python 3.9+ and the Apple command
 line tools, start with a short selection. Pick a new path for every run.
 

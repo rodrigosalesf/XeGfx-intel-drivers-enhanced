@@ -10,7 +10,7 @@ SHELL = """
 app_args aviso_boots enc_inside gc6_guard icb_range instalar instalar_mux k5_scaled llvm_alone
 lower_passes lowlat medir_conta provas reader_late reflect_once report_gc6 xe_boost_timer xe_flippause
 xe_live_default xe_residency xe_surface xe_use_list xegfx_mux xg_aging xg_apptile xg_chunk xg_d3 xg_dmar xg_ebtime xg_env
-xg_ggtt xg_gtclock xg_kept xg_kpages xg_loose xg_pm_down xg_pm_gates xg_pool_desk xg_pressure xg_stretch
+xg_ggtt xg_idle xg_gtclock xg_kept xg_kpages xg_loose xg_pm_down xg_pm_gates xg_pm_up xg_pool_desk xg_pressure xg_stretch
 xg_subgroup xg_vmtrace xgthreads xifb_auxbl xifb_hidpi13 xifb_lost xifb_mux xifb_sim
 xifb_ten xifb_tiles xifb_vblank
 """.split()
@@ -50,6 +50,7 @@ class Job:
     steps: list
     requires: tuple = ()
     env: dict = field(default_factory=dict)
+    shim_case: str = ''
 
 
 def jobs(a, out):
@@ -103,6 +104,10 @@ def jobs(a, out):
                          ('colour_writer', 'aci/tests/colour_writer.py')]:
         yield Job(name, 'cpu', [('script', python + [script])])
     for mode in ('address,undefined', 'thread'):
+        name = 'taskq_' + mode.split(',')[0]
+        yield Job(name, 'shim', [('extract-build-run', ['/bin/bash', 'shim/tests/run.sh', 't_taskq_cancel'])],
+                  env={'XG_TEST_OUT': str(out / name), 'PYTHON': sys.executable, 'XG_TEST_SANITIZER': mode},
+                  shim_case='t_taskq_cancel')
         yield Job('feedback_' + mode.split(',')[0], 'cpu', [
             ('script', python + ['aci/tests/feedback_queue.py', '--san', mode])])
         name = 'host_keep_' + mode.split(',')[0]

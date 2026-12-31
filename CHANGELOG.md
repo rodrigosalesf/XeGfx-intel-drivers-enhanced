@@ -4,6 +4,12 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Honor cancellation requests from LinuxKPI kthreads, notify waiters
+  on task removal and restore priority ordering with FIFO for ties.
+- Add a read-only sample of RC6 residency, GuC, SLPC and HuC for
+  an already awake primary GT. Leave a gap if the GT is parked.
+- Stop probing a missing GPU on wake after 1,500 attempts or 4.5 s
+  elapsed. Reject new execbuffers with EIO after permanent device loss.
 - Test a GPU surface round trip through the system Core Image colour
   matrix with the selected Metal producer in a separate process.
 - Preserve hot Metal surface imports when a single image exceeds the keep

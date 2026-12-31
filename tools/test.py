@@ -143,7 +143,9 @@ def run_job(job, output, timeout):
             if result['status'] == 'passed' and (not result['cases']['passed'] or result['cases']['failed']):
                 result.update(status='failed', failed_stage='cargo-summary')
         elif job.kind == 'shim':
-            if result['status'] == 'passed' and not re.search(r'^ok\s+' + job.name[5:] + '$', content, re.M):
+            case = job.shim_case or job.name.removeprefix('shim_')
+            completed = re.findall(r'^ok[ \t]+' + re.escape(case) + '$', content, re.M)
+            if result['status'] == 'passed' and len(completed) != 1:
                 result.update(status='failed', failed_stage='missing-execution')
         else:
             omissions = re.findall(r'^skip(?:ped)?: .*$', content, re.I | re.M)
