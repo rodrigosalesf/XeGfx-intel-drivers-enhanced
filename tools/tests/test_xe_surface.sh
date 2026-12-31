@@ -13,7 +13,7 @@ clang++ -std=c++17 -Wall -Wextra -Werror -O1 -fsanitize=address,undefined -fno-s
 sed -n '/^static const void \*const nvmtl_ws_marks_key/,/^static void nvmtl_surface_finish_writes(/p' \
     plugin/NVMTLEventSync.m | sed '$d' > "$tmp/marks.inc"
 sed -n '/^- (BOOL)commitAndWaitUntilSubmitted {$/,/^}/p' plugin/NVMTLObjects.m > "$tmp/present.inc"
-clang -std=gnu11 -fobjc-arc -fblocks -framework Foundation -O1 -Wall -Wextra -Werror -fsanitize=address,undefined \
+clang -std=gnu11 -fobjc-arc -fblocks -framework Foundation -framework IOSurface -O1 -Wall -Wextra -Werror -fsanitize=address,undefined \
     -fno-sanitize-recover=all -I"$tmp" tools/tests/host/surf.m -o "$tmp/plugin"
 "$tmp/plugin"
 sed -n '/^static pthread_once_t g_xe_mark_protocol_once/,/^uint32_t nvmtl_vk_surface_gpu_mark(/p' \

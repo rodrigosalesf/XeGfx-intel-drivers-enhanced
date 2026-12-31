@@ -2981,7 +2981,11 @@ static int    gIopAsync = 1;
  */
 static int gSurfGpuOn = 1;
 static int gSurfStrict;  // boot-time only, opt in with xegfxsurfsync=1
-static unsigned gSurfAbandoned;
+// A strict wait belongs to the producer of one numeric ID at the time
+// of the sleep. Connection close marks that wait before the ID can be
+// reused. Nodes live on sleeping threads' stacks, only under gSurfPendLock.
+struct NVSurfWaiter { unsigned id; bool canceled; NVSurfWaiter *next; };
+static NVSurfWaiter *gSurfWaiters;
 static SInt64 gCntSurfRefused, gCntSurfCanceled;
 static SInt64 gCntSurfMarks, gCntSurfWaits, gCntSurfTimeouts;
 static int gSurfWaitMaxUs;
@@ -3038,11 +3042,12 @@ static void nvXeSurfClose(bool *owner)
     bool abandoned = false;
     for (auto &slot : gSurfPend) {
         if (slot.owner != owner) continue;
+        for (auto *w=gSurfWaiters; w; w=w->next)
+            if (w->id==slot.id) w->canceled=true;
         slot = {};
         abandoned = true;
     }
     if (abandoned) {
-        ++gSurfAbandoned;
         IOLockWakeup(l, gSurfPend, false);
     }
     IOLockUnlock(l);
@@ -3158,11 +3163,11 @@ static bool nvSurfWaitReady(unsigned int id, unsigned waitMs)
     clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
     bool waited = false, ready = true, canceled = false;
     IOLockLock(l);
-    const unsigned epoch = gSurfAbandoned;
+    NVSurfWaiter waiter={id,false,nullptr};
+    bool linked=false;
     for (;;) {
-        // A disconnected producer did not prove completion. Conservatively
-        // skip the frame if the table was canceled while the lock was out.
-        if (epoch != gSurfAbandoned) { ready = false; canceled = true; break; }
+        // Check cancellation before consulting an ID a new writer may own.
+        if (waiter.canceled) { ready = false; canceled = true; break; }
         unsigned i = 0;
         const unsigned count = sizeof(gSurfPend) / sizeof(gSurfPend[0]);
         while (i < count && gSurfPend[i].id != id) ++i;
@@ -3172,8 +3177,18 @@ static bool nvSurfWaitReady(unsigned int id, unsigned waitMs)
             ready = false;
             break;
         }
+        if (!linked && gSurfPend[i].owner) {
+            waiter.next=gSurfWaiters;
+            gSurfWaiters=&waiter;
+            linked=true;
+        }
         waited = true;
         IOLockSleepDeadline(l, gSurfPend, deadline, THREAD_UNINT);
+    }
+    if (linked) {
+        NVSurfWaiter **link=&gSurfWaiters;
+        while (*link && *link!=&waiter) link=&(*link)->next;
+        if (*link) *link=waiter.next;
     }
     IOLockUnlock(l);
     if (waited) {

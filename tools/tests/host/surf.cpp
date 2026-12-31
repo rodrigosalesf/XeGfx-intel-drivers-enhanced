@@ -35,7 +35,8 @@ static void clock_interval_to_deadline(unsigned n, unsigned scale, uint64_t *out
 static uint64_t mach_absolute_time() { return now; }
 static void absolutetime_to_nanoseconds(uint64_t i, uint64_t *out) { *out = i; }
 static void OSAddAtomic64(int n, SInt64 *p) { *p += n; }
-static void nvXeBoostNote(uint64_t) {}
+static unsigned boosts;
+static void nvXeBoostNote(uint64_t) { ++boosts; }
 #define NMX_XEGFX 1
 #include "surf.inc"
 static bool first, second;
@@ -84,4 +85,41 @@ int main() {
     puts("PASS producer release, foreign client refusal, disable, disconnect and independent owners");
     if (failures) return 1;
     puts("PASS full table preserves 32 active marks, repeated timeouts do not imply ready");
+    // A different queue closing while we sleep cannot cancel our pixels.
+    first=false;
+    assert(!mark(61,true));
+    assert(!mark(62,true,&second));
+    const auto good=gCntSurfWaits, canceled=gCntSurfCanceled;
+    const auto boosted=boosts;
+    callback=[] {
+        nvXeSurfClose(&second);
+        now+=600000;
+        assert(!mark(61,false));
+    };
+    expect(nvSurfWaitReady(61,1),"closing another connection discarded valid pixels");
+    expect(gCntSurfWaits==good+1 && gCntSurfCanceled==canceled && boosts==boosted+1,
+           "boost or completion accounting included the wrong producer");
+    // Cancel and reuse the same numeric ID before the old waiter resumes.
+    second=false;
+    assert(!mark(61,true));
+    callback=[] {
+        nvXeSurfClose(&first);
+        assert(!mark(61,true,&second));
+        assert(!mark(61,false,&second));
+    };
+    expect(!nvSurfWaitReady(61,1),"old waiter consumed reused identifier");
+    expect(nvSurfWaitReady(61,1) && gCntSurfCanceled==canceled+1 && boosts==boosted+1,
+           "cancelled frame boosted or poisoned the replacement");
+    // An unrelated wakeup alone cannot pass a wait that actually timed out.
+    first=false;
+    assert(!mark(63,true));
+    assert(!mark(64,true,&second));
+    const auto timeouts=gCntSurfTimeouts;
+    callback=[] { nvXeSurfClose(&second); };
+    expect(!nvSurfWaitReady(63,1) && gCntSurfTimeouts==timeouts+1 &&
+           gCntSurfCanceled==canceled+1 && boosts==boosted+1,"foreign close hid a timeout");
+    assert(!mark(63,false));
+    assert(!lock);
+    if (failures) return 1;
+    puts("PASS isolated queue close, same-ID reuse, deadline and boost after valid completion only");
 }

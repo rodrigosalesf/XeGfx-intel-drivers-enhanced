@@ -174,7 +174,12 @@ static void nvmtl_ws_defer(NVMTLCommandBuffer *owner, NVMTLTexture *t, BOOL dirt
         if (!waiting) nvmtl_ws_deferred[@(sid)] = waiting = [NSMutableArray new];
         // a texture written again keeps only its latest place in the order: published at its earlier place, a private
         // copy written between the two would be copied out after it and leave the older pixels current
-        for (NSUInteger i = 0; i < waiting.count; i++) if (((NVMTLDeferredPublication *)waiting[i])->texture == t) { [waiting removeObjectAtIndex:i]; break; }
+        // A later writer may still be cancelled. Retain the completed
+        // writer's position until the last holder settles this surface.
+        for (NSUInteger i = 0; i < waiting.count; i++) {
+            NVMTLDeferredPublication *d = waiting[i];
+            if (d->texture == t && d->owner == owner) { [waiting removeObjectAtIndex:i]; break; }
+        }
         NVMTLDeferredPublication *d = [NVMTLDeferredPublication new];
         d->texture = t; d->dirtied = dirtied; d->owner = owner;
         [waiting addObject:d];
@@ -193,7 +198,17 @@ static void nvmtl_ws_release(NVMTLSurfaceHolds *holds, uint32_t sid, NSMutableAr
             [nvmtl_ws_kernel_marks removeObject:n];
         }
         NSArray *waiting = nvmtl_ws_deferred[n];
-        if (waiting) { [settled addObjectsFromArray:waiting]; [nvmtl_ws_deferred removeObjectForKey:n]; }
+        if (waiting) {
+            // Only the latest successful write to the same texture needs
+            // publication. Distinct wrappers and planes retain their order.
+            for (NSUInteger i = 0; i < waiting.count; i++) {
+                NVMTLDeferredPublication *d = waiting[i];
+                NSUInteger j = i+1;
+                while (j < waiting.count && ((NVMTLDeferredPublication *)waiting[j])->texture != d->texture) ++j;
+                if (j == waiting.count) [settled addObject:d];
+            }
+            [nvmtl_ws_deferred removeObjectForKey:n];
+        }
     }
 }
 // Publishes what was waiting, after the marks are released. Returns NO when one of cb's own textures could not be
@@ -292,34 +307,54 @@ static BOOL nvmtl_ws_execution_ready(NVMTLCommandBuffer *cb, NSTimeInterval time
 // part's write still in flight.
 static NSArray *nvmtl_ws_part_landed(NVMTLCommandBuffer *cb, NSUInteger index, NSMutableArray *settled) {
     NVMTLSubmissionPart *part = cb->_parts[index];
-    NVMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
     NSMutableArray *publish = [NSMutableArray new];
-    if (!holds || !holds->early) { for (NVMTLTexture *t in part->surfaces) [publish addObject:t]; return publish; }
-    NSMutableArray *last = [NSMutableArray new];
-    for (NVMTLTexture *t in part->surfaces) {
-        if (!t->_surf) { [publish addObject:t]; continue; }
-        const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf);
-        // deferred before the release below, so the release that turns out to be the last one publishes it
-        nvmtl_ws_defer(cb, t, [holds->dirtied containsObject:t], sid);
-        BOOL later = NO;
-        for (NSUInteger i = index + 1; i < cb->_parts.count && !later; i++) {
-            NVMTLSubmissionPart *next = cb->_parts[i];
-            if (![next isKindOfClass:[NVMTLSubmissionPart class]]) continue;
-            for (NVMTLTexture *other in next->surfaces) if (other->_surf && (uint32_t)IOSurfaceGetID(other->_surf) == sid) { later = YES; break; }
-        }
-        if (!later) [last addObject:@(sid)];
+    if (!__atomic_load_n(&cb->_wsHandoff, __ATOMIC_ACQUIRE)) {
+        for (NVMTLTexture *t in part->surfaces) [publish addObject:t];
+        return publish;
     }
-    for (NSNumber *n in last) nvmtl_ws_release(holds, n.unsignedIntValue, settled);
+    @synchronized (nvmtl_ws_lock()) {
+        NVMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
+        if (!holds || !holds->early) {
+            // A late callback after retirement must not publish into a
+            // reused ID. Non-surface work needs no kernel handoff.
+            for (NVMTLTexture *t in part->surfaces) if (holds || !t->_surf) [publish addObject:t];
+            return publish;
+        }
+        NSMutableArray *last = [NSMutableArray new];
+        for (NVMTLTexture *t in part->surfaces) {
+            if (!t->_surf) { [publish addObject:t]; continue; }
+            const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf);
+            if (![holds->ids containsObject:@(sid)]) continue;
+            // deferred before the release below, so the release that turns out to be the last one publishes it
+            nvmtl_ws_defer(cb, t, [holds->dirtied containsObject:t], sid);
+            BOOL later = NO;
+            for (NSUInteger i = index + 1; i < cb->_parts.count && !later; i++) {
+                NVMTLSubmissionPart *next = cb->_parts[i];
+                if (![next isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+                for (NVMTLTexture *other in next->surfaces) if (other->_surf && (uint32_t)IOSurfaceGetID(other->_surf) == sid) { later = YES; break; }
+            }
+            if (!later) [last addObject:@(sid)];
+        }
+        for (NSNumber *n in last) nvmtl_ws_release(holds, n.unsignedIntValue, settled);
+    }
     return publish;
 }
-// The command buffer has finished (or failed): every hold it still has is released, and what was waiting is published.
 static void nvmtl_ws_mark_ready(NVMTLCommandBuffer *cb) {
-    NVMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
-    if (!holds) return;
-    NSArray *ids; @synchronized (nvmtl_ws_lock()) { ids = holds->ids.allObjects; }
+    if (!__atomic_load_n(&cb->_wsHandoff, __ATOMIC_ACQUIRE)) return;
     NSMutableArray *settled = [NSMutableArray new];
-    for (NSNumber *n in ids) nvmtl_ws_release(holds, n.unsignedIntValue, settled);
-    objc_setAssociatedObject(cb, nvmtl_ws_marks_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    @synchronized (nvmtl_ws_lock()) {
+        NVMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
+        if (!holds) return;
+        for (NSNumber *n in holds->ids.allObjects) {
+            // In early mode an ID still held here never reached its last
+            // submission part. Preserve completed work from other buffers.
+            NSMutableArray<NVMTLDeferredPublication *> *waiting = nvmtl_ws_deferred[n];
+            for (NSUInteger i = waiting.count; i > 0; --i)
+                if (waiting[i-1]->owner == cb) [waiting removeObjectAtIndex:i-1];
+            nvmtl_ws_release(holds, n.unsignedIntValue, settled);
+        }
+        objc_setAssociatedObject(cb, nvmtl_ws_marks_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     (void)nvmtl_ws_publish_settled(settled, nil);
 }
 static void nvmtl_surface_finish_writes(NVMTLCommandBuffer *cb) {
