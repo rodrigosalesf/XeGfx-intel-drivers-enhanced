@@ -273,6 +273,27 @@ Times include encoding, submission and completion of one pass. Readback
 and CPU validation are separate. Compare paired runs with the same
 translator and environment. This is offscreen work with no display pacing.
 
+Run `--require mesh_grid` on the host to exercise object and mesh limits
+under ASan and UBSan. `--require gpu_mesh` runs one signed Metal client
+with a single compiler worker. It needs a provider and translator with
+bounded object support (lowering mode 3). The client checks that the
+pipeline actually selected that path before submitting any object draw.
+An older provider can compile a pipeline but cannot pass that check.
+The previous GPU-generated object dispatch and indirect draw lost the
+Vulkan device in an isolated Intel test. Do not use them as a benchmark.
+
+The job tests a direct mesh, passing data from an object stage, reusing
+buffer index 0 independently in the two stages, and a zero-size mesh
+grid. It checks the full BGRA output and a separate counter updated by the
+mesh function. Inactive groups must have no side effects. The asynchronous
+handler must survive immediate descriptor reuse and a nested request.
+These are compute and vertex stages. This test cannot demonstrate native
+Vulkan mesh or task shaders. The [Metal specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
+defines the interface. See also the syntax examples in
+[metal2vulkan](https://github.com/steelbrain/metal2vulkan/tree/ca0787012b3afa603bcf5f75b08907e6dd84abf9/crates/metal2vulkan-validation/fixtures/public)
+under LGPL-3.0-or-later or GPL-2.0-or-later. The client uses its own
+shader, inputs and reference values.
+
 Run `--require gpu_async` to test asynchronous library creation and function
 specialization by name and descriptor. The client immediately reuses the
 source, options, names, constants and descriptor, runs all 12 resulting

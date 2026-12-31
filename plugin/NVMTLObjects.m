@@ -3557,6 +3557,12 @@ static uint64_t nvmtl_resid_pipe(id o, uint64_t *slot) {
 
 #pragma mark - pipeline state
 @implementation NVMTLRenderPipelineState
+// The isolated hardware client checks this before submitting object work
+// so it cannot exercise the old indirect path with an arbitrary provider.
+- (NSUInteger)nvmtlBoundedObjectCapacity {
+    NVMTLMeshInfo *mi=objc_getAssociatedObject(self,&kNVMTLMeshInfo);
+    return mi && mi->_bounded ? mi->_cap : 0;
+}
 @dynamic allocatedSize, maxTotalThreadgroupsPerMeshGrid, maxTotalThreadsPerMeshThreadgroup, maxTotalThreadsPerObjectThreadgroup, meshThreadExecutionWidth, objectThreadExecutionWidth, reflection;
 - (void)dealloc { nvmtl_vk_pipeline_destroy(&_p); }
 - (id<MTLDevice>)device { return (id<MTLDevice>)gNVMTLMainDevice; }
@@ -5913,6 +5919,7 @@ static uint8_t nvmtl_cov_pipeline(NVMTLRenderPipelineState *p) {
 - (void)setFragmentIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> [])ts withBufferRange:(NSRange)r { NVPROF(NVP2_BIND);
     for (NSUInteger k = 0; k < r.length; k++) [self setFragmentIntersectionFunctionTable:ts[k] atBufferIndex:r.location + k];
 }
+#include "nvmtl_mesh_grid.h"
 // mesh shaders (formerly the B42Mesh category in NVMTLLibraryLoad.m)
 static NSMutableDictionary *nvmtl_mesh_table(NVMTLRenderCommandEncoder *e, BOOL object) {
     NVMTLMeshBinds *mb = objc_getAssociatedObject(e, &kNVMTLMeshBinds);
@@ -5966,6 +5973,11 @@ NVMTL_MESH_BINDERS(Object, YES, NO)
 - (void)setObjectThreadgroupMemoryLength:(NSUInteger)l atIndex:(NSUInteger)i { NVPROF(NVP2_BIND);
     static int told; if (told++ < 4) nvlog("mesh: setObjectThreadgroupMemoryLength:%lu atIndex:%lu is NOT carried - an object reading that threadgroup memory reads its static size", (unsigned long)l, (unsigned long)i);
 }
+- (void)nvmtlMeshError:(NSString *)reason {
+    _refused=YES;
+    [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
+        code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:reason}]];
+}
 - (NVMTLBuffer *)nvmtlMeshScratch:(uint64_t)bytes header:(const uint32_t *)h {
     NVMTLBuffer *sb = (NVMTLBuffer *)[(id<MTLDevice>)gNVMTLMainDevice newBufferWithLength:(NSUInteger)bytes options:MTLResourceStorageModePrivate];
     if (!sb) { nvlog("mesh: %llu B scratch buffer allocation FAILED - NOT drawn", bytes); return nil; }
@@ -5977,30 +5989,48 @@ NVMTL_MESH_BINDERS(Object, YES, NO)
     [_cb->_resources addObject:sb]; [_cb->_scratch addObject:hb];
     nvmtl_vk_cmd_end_render(&_cb->_c);
     nvmtl_vk_cmd_barrier(&_cb->_c);
-    if (nvmtl_vk_cmd_fill_buffer(&_cb->_c, &sb->_b, 0, (size_t)bytes, 0)) nvlog("mesh: scratch clear FAILED - counts may be stale");
+    _begun=NO;
+    if (nvmtl_vk_cmd_fill_buffer(&_cb->_c, &sb->_b, 0, (size_t)bytes, 0)) return nil;
     nvmtl_vk_cmd_barrier(&_cb->_c);
-    if (nvmtl_vk_cmd_copy_buffer(&_cb->_c, &hb->_b, 0, &sb->_b, 0, 32)) nvlog("mesh: header copy FAILED - the draw reads zero args");
+    if (nvmtl_vk_cmd_copy_buffer(&_cb->_c, &hb->_b, 0, &sb->_b, 0, 32)) return nil;
     nvmtl_vk_cmd_barrier(&_cb->_c);
     return sb;
 }
 - (BOOL)nvmtlMeshResume {
     if (![self nvmtlBeginPassLoad:NVMTL_LOAD_ALL]) {
-        _begun = NO; nvlog("mesh: render pass could not RESUME after the mesh stage - the rest of this encoder is not drawn"); return NO; }
+        _begun=NO; [self nvmtlMeshError:@"Cannot resume render pass after mesh processing"]; return NO;
+    }
+    _begun=YES;
     nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
     if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
     if (_hasSC) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
     [self nvmtlApplyDepthStencil];
     return YES;
 }
+static BOOL nvmtl_mesh_matches(MTLSize v, MTLSize required) {
+    return !required.width || (v.width==required.width && v.height==required.height && v.depth==required.depth);
+}
 - (void)nvmtlMeshObjectDraw:(MTLSize)g object:(MTLSize)ot mesh:(MTLSize)mt info:(NVMTLMeshInfo *)mi {
-    uint64_t nobj = (uint64_t)g.width * g.height * g.depth;
-    if (!nobj || !ot.width || !ot.height || !ot.depth || !mt.width || !mt.height || !mt.depth) return;
-    uint32_t tr = mi->_lay[7], rs = mi->_lay[8], block = mi->_lay[6];
-    uint64_t bytes = tr + nobj * rs + nobj * (uint64_t)mi->_cap * block;
-    if (bytes > 0x7fffffffull) { nvlog("mesh: %llu objects x (%u rec + %u x %u B) = %llu B scratch does not fit - NOT drawn", nobj, rs, mi->_cap, block, bytes); return; }
-    uint32_t h[8] = { 0, (uint32_t)nobj, 1, 0,   0, (uint32_t)nobj, 0, 0 };
+    if (!g.width || !g.height || !g.depth) return;
+    uint64_t grid[3]={g.width,g.height,g.depth}, object[3]={ot.width,ot.height,ot.depth}, mesh[3]={mt.width,mt.height,mt.depth};
+    uint32_t axes[3], maxThreads;
+    uint64_t maxStorage;
+    nvmtl_vk_limits(NULL,NULL,axes,&maxThreads,NULL);
+    nvmtl_vk_pubcaps(NULL,NULL,&maxStorage,NULL);
+    nvmtl_mesh_plan plan;
+    if (!nvmtl_mesh_plan_for_grid(grid,object,mesh,axes,maxThreads,mi->_cap,mi->_lay,maxStorage,&plan) ||
+        (mi->_tgObj && ot.width*ot.height*ot.depth>mi->_tgObj) ||
+        (mi->_tgMesh && mt.width*mt.height*mt.depth>mi->_tgMesh) ||
+        !nvmtl_mesh_matches(ot,_ps->_reqObj) ||
+        !nvmtl_mesh_matches(mt,_ps->_reqMesh)) {
+        [self nvmtlMeshError:@"Object or mesh grid exceeds the pipeline, device or scratch limit"]; return;
+    }
+    const uint64_t nobj=plan.objects, bytes=plan.bytes;
+    // Mode 3 treats the two header counts as constants. Unused blocks stay
+    // zero and the vertex stage clips them before rasterization.
+    uint32_t h[8]={mi->_bounded ? mi->_cap : 0,plan.objects,1,0,0,plan.objects,0,0};
     NVMTLBuffer *sb = [self nvmtlMeshScratch:bytes header:h];
-    if (!sb) return;
+    if (!sb) { [self nvmtlMeshError:@"Cannot initialize object mesh storage"]; return; }
     [_cb->_resources addObject:mi->_k]; [_cb->_resources addObject:mi->_o]; [_cb->_resources addObject:_ps];
     NVMTLMeshBinds *mb = objc_getAssociatedObject(self, &kNVMTLMeshBinds);
     nvmtl_mesh_replay(self, mb ? mb->_obj : nil);
@@ -6008,21 +6038,26 @@ NVMTL_MESH_BINDERS(Object, YES, NO)
     nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 30, &sb->_b, 0);
     nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX, mi->_o->_function, _vbufAt, _vbufOff);
     uint32_t ol[3] = { (uint32_t)ot.width, (uint32_t)ot.height, (uint32_t)ot.depth };
-    uint32_t tt[3] = { (uint32_t)(g.width * ot.width), (uint32_t)(g.height * ot.height), (uint32_t)(g.depth * ot.depth) };
-    nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &mi->_o->_p, tt, ol);
+    nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &mi->_o->_p, plan.object_threads, ol);
     nvmtl_vk_cmd_barrier(&_cb->_c);
     nvmtl_mesh_replay(self, mb ? mb->_mesh : nil);
     nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 29, &sb->_b, 0);
     nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 30, &sb->_b, 0);
     nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX, mi->_k->_function, _vbufAt, _vbufOff);
     uint32_t ml[3] = { (uint32_t)mt.width, (uint32_t)mt.height, (uint32_t)mt.depth };
-    nvmtl_vk_cmd_dispatch_indirect_tg(&_cb->_c, &mi->_k->_p, &sb->_b, 0, ml);
+    if (mi->_bounded)
+        nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &mi->_k->_p, plan.mesh_threads, ml);
+    else
+        nvmtl_vk_cmd_dispatch_indirect_tg(&_cb->_c, &mi->_k->_p, &sb->_b, 0, ml);
     nvmtl_vk_cmd_barrier(&_cb->_c);
     if (![self nvmtlMeshResume]) return;
     MTLPrimitiveType pt = mi->_lay[2] == 3 ? MTLPrimitiveTypeTriangle : mi->_lay[2] == 2 ? MTLPrimitiveTypeLine : MTLPrimitiveTypePoint;
     static int told; if (told++ < 4) nvlog("mesh: \"%s\" %llu object threadgroup(s) x %ux%ux%u, mesh %ux%ux%u, cap %u -> %llu B scratch", mi->_name.UTF8String,
                                              nobj, ol[0], ol[1], ol[2], ml[0], ml[1], ml[2], mi->_cap, bytes);
-    [self drawPrimitives:pt indirectBuffer:(id<MTLBuffer>)sb indirectBufferOffset:16];
+    if (mi->_bounded)
+        [self drawPrimitives:pt vertexStart:0 vertexCount:plan.vertices instanceCount:plan.objects baseInstance:0];
+    else
+        [self drawPrimitives:pt indirectBuffer:(id<MTLBuffer>)sb indirectBufferOffset:16];
 }
 - (void)drawMeshThreadgroups:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)ot threadsPerMeshThreadgroup:(MTLSize)mt { NVPROF(NVP2_DRAW);
     if (!_begun || !_ps) { nvlog("mesh: draw with no pipeline set"); return; }
@@ -6079,7 +6114,7 @@ NVMTL_MESH_BINDERS(Object, YES, NO)
     nvmtl_buffer_sync_in(ab);
     nvmtl_retain_resource(_cb, ab);
     NVMTLBuffer *sb = [self nvmtlMeshScratch:bytes header:h];
-    if (!sb) return;
+    if (!sb) { [self nvmtlMeshError:@"Cannot initialize indirect mesh storage"]; return; }
     if (nvmtl_vk_cmd_copy_buffer(&_cb->_c, &ab->_b, off, &sb->_b, tr, 12)) nvlog("mesh: indirect grid copy FAILED - the kernel reads a zero grid");
     nvmtl_vk_cmd_barrier(&_cb->_c);
     [_cb->_resources addObject:mi->_ki]; [_cb->_resources addObject:mi->_psi];

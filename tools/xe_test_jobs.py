@@ -34,6 +34,7 @@ HDMI_CASES = {
 }
 HOST = {
     'sparse_tiles': 'tools/tests/host/sparse_tiles.c',
+    'mesh_grid': 'tools/tests/host/mesh_grid.c',
     'display_ids': 'tools/tests/host/display_ids.cpp',
     'panel_depth': 'tools/tests/host/panel_depth.cpp',
     'visual_reference': 'tools/test_xifb_visual.cpp',
@@ -168,7 +169,7 @@ def jobs(a, out):
     yield Job('gpu_archive_cross', 'gpu', [('roundtrip', python + ['tools/tests/gpu/archive.py',
               '--provider', a.provider, '--translator', a.translator, '--peer-translator', a.peer_translator,
               '--output', out / 'gpu_archive_cross/run'])], require + ('peer_translator',))
-    for suite in ('events', 'residency', 'surface', 'air', 'icb', 'sparse', 'stream', 'async', 'cadence', 'tile', 'tileflow'):
+    for suite in ('events', 'residency', 'surface', 'air', 'icb', 'sparse', 'stream', 'async', 'cadence', 'tile', 'tileflow', 'mesh'):
         name = 'gpu_' + suite
         yield Job(name, 'gpu', [('client', python + ['tools/tests/gpu/metal.py',
                   '--suite', suite, '--provider', a.provider, '--translator', a.translator,

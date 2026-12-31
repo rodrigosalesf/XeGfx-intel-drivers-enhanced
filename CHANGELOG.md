@@ -4,6 +4,10 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Bound object-to-mesh work on Intel by the pipeline capacity. Use direct
+  compute and draw calls and skip empty groups before shader side effects.
+  A translator without this mode rejects the object pipeline. Move mesh
+  pipeline completion requests onto the bounded compiler queue.
 - Avoid both color transfers for eligible private BGRA8 tile targets. Use
   an identity RGBA view and a per-attachment AIR variant when the translator
   and backend support them. Fall back to GPU transfers when needed.

@@ -3815,13 +3815,13 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
     mode:(uint32_t)mode cap:(uint32_t)cap layout:(uint32_t *)lay kernel:(NVMTLComputePipelineState **)kout object:(NVMTLComputePipelineState **)oout why:(NSString **)why {
     uint8_t *oo = NULL, *ko = NULL, *vo = NULL; size_t on = 0, kn = 0, vn = 0; char e[1024] = {0};
     if (xlate_lower_mesh2(of ? of->_air.UTF8String : NULL, of ? of->_fname.UTF8String : NULL, mf->_air.UTF8String, mf->_fname.UTF8String,
-                          mode, cap, &oo, &on, &ko, &kn, &vo, &vn, lay, e, sizeof e) != 0 || !ko || !vo || (mode == 1 && !oo)) {
+                          mode, cap, &oo, &on, &ko, &kn, &vo, &vn, lay, e, sizeof e) != 0 || !ko || !vo || (of && !oo)) {
         if (oo) xlate_free(oo, on); if (ko) xlate_free(ko, kn); if (vo) xlate_free(vo, vn);
         *why = [NSString stringWithFormat:@"\"%@\"%@ did not lower (mode %u): %s", mf->_fname, of ? [NSString stringWithFormat:@" behind \"%@\"", of->_fname] : @"", mode, e[0] ? e : "no reason given"];
         return nil;
     }
     NSString *oll = nvmtl_mesh_text(oo, on), *kll = nvmtl_mesh_text(ko, kn), *vll = nvmtl_mesh_text(vo, vn);
-    if (!kll || !vll || (mode == 1 && !oll)) { *why = @"lowered AIR is not UTF-8"; return nil; }
+    if (!kll || !vll || (of && !oll)) { *why = @"lowered AIR is not UTF-8"; return nil; }
     if (getenv("NVMTL_MESH_DUMP")) {
         NSString *dir = @(getenv("NVMTL_MESH_DUMP"));
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
@@ -3830,7 +3830,7 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
         if (oll) [oll writeToFile:[dir stringByAppendingFormat:@"/%@.object.ll", of->_fname] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     }
     NSString *w = nil; NSError *pe = nil;
-    if (mode == 1) {
+    if (of) {
         NSData *ospv = nvmtl_mesh_translate_fc(oll, @"kernel", of->_fc, &w);
         if (!ospv) { *why = [NSString stringWithFormat:@"object \"%@\" lowered kernel did not translate: %@", of->_fname, w]; return nil; }
         NVMTLFunction *okf = [NVMTLFunction new];
@@ -3892,10 +3892,17 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
       if (tw) return nvmtl_fail(err, tw); }
     if (!nvmtl_xlate_ready() || !xlate_lower_mesh2)
         return nvmtl_mesh_fail(err, @"REFUSED - this translator has no nvmtl_lower_mesh2 (rebuild nvmtl_translate-merge with patch_xl_mesh2.py)");
+    if (of && md.maxTotalThreadgroupsPerMeshGrid>UINT32_MAX)
+        return nvmtl_mesh_fail(err, @"Object mesh capacity exceeds the grid ABI");
     uint32_t cap = of ? (uint32_t)(md.maxTotalThreadgroupsPerMeshGrid ?: 1024) : 0;
     NVMTLMeshInfo *mi = [NVMTLMeshInfo new]; mi->_name = mf->_fname; mi->_cap = cap;
     NSString *why = nil; NVMTLComputePipelineState *kp = nil, *op = nil;
-    NVMTLRenderPipelineState *ps = [self nvmtlMeshVariant:mf object:of fragment:ffn desc:md mode:(of ? 1 : 0) cap:cap layout:mi->_lay kernel:&kp object:&op why:&why];
+    // On Intel, dispatching and drawing indirectly from the same freshly
+    // written scratch buffer lost the device. Only use a bounded direct
+    // grid, never fall back to that sequence on an older translator.
+    mi->_bounded = of && nvmtl_vk_vendor()==0x8086;
+    const uint32_t mode = mi->_bounded ? 3u : of ? 1u : 0u;
+    NVMTLRenderPipelineState *ps = [self nvmtlMeshVariant:mf object:of fragment:ffn desc:md mode:mode cap:cap layout:mi->_lay kernel:&kp object:&op why:&why];
     if (!ps) return nvmtl_mesh_fail(err, why);
     mi->_k = kp; mi->_o = op;
     mi->_tgMesh = nvmtl_air_max_tg(mf) ?: md.maxTotalThreadsPerMeshThreadgroup;
@@ -3926,9 +3933,13 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
 }
 - (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)md options:(MTLPipelineOption)o
     completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)h {
-    NSError *e = nil; MTLRenderPipelineReflection *rf = nil;
-    id<MTLRenderPipelineState> ps = [self newRenderPipelineStateWithMeshDescriptor:md options:o reflection:&rf error:&e];
-    if (h) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ h(ps, rf, e); });
+    MTLMeshRenderPipelineDescriptor *snapshot=[md copy];
+    [nvmtl_pipeline_compile_queue() addOperationWithBlock:^{ @autoreleasepool {
+        NSError *e=nil; MTLRenderPipelineReflection *rf=nil;
+        id<MTLRenderPipelineState> ps=[self newRenderPipelineStateWithMeshDescriptor:snapshot options:o
+                                                                        reflection:&rf error:&e];
+        if (h) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ h(ps,rf,e); });
+    }}];
 }
 @end
 

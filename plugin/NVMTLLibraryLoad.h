@@ -8,7 +8,7 @@
 @interface NVMTLIntersectionFunctionTable : NSObject <MTLIntersectionFunctionTable> { @public id<MTLBuffer> _buf; NSUInteger _n; } @end
 @interface NVMTLMeshInfo : NSObject { @public NVMTLComputePipelineState *_k, *_o, *_ki; NVMTLRenderPipelineState *_psi;
     uint32_t _lay[9], _layi[9], _cap, _capi; NSString *_name, *_indWhy;
-    NSUInteger _tgMesh, _tgObj, _gridAsk;
+    NSUInteger _tgMesh, _tgObj, _gridAsk; BOOL _bounded;
 } @end
 @interface NVMTLMeshBinds : NSObject { @public NSMutableDictionary *_obj, *_mesh; } @end
 // the translator entry points the mesh pipeline calls, resolved at load in NVMTLLibraryLoad.m
