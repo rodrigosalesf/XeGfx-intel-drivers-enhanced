@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Add an optional AIR tile rewrite for BGRA8 targets accessed as RGBA8.
+  Swap red and blue per attachment on loads and stores, while retaining
+  the previous translator entry point and its output.
 - Keep private render commits with an outstanding event wait from blocking
   a later signal on a second queue. Preserve surface and presentation waits.
 - Handle private BGRA8 and render-only RGBA8 color in the opt-in tile path.

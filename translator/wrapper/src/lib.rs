@@ -1298,13 +1298,22 @@ attributes #0 = { nounwind }
 pub unsafe extern "C" fn nvmtl_tile_rewrite(
     ll: *const c_char, tile_w: u32, tile_h: u32, samples: u32,
     out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
+) -> i32 {
+    nvmtl_tile_rewrite_bgra(ll, tile_w, tile_h, samples, 0, out, out_len, err, err_len)
+}
+
+// Optional ABI extension. Keep the original entry point for older clients.
+#[no_mangle]
+pub unsafe extern "C" fn nvmtl_tile_rewrite_bgra(
+    ll: *const c_char, tile_w: u32, tile_h: u32, samples: u32, bgra_mask: u32,
+    out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
 ) -> i32 { guarded!(-1, err, err_len, {
     let result = (|| -> Result<String, String> {
         if ll.is_null() || out.is_null() || out_len.is_null() { return Err("null tile argument".into()) }
         if tile_w == 0 || tile_h == 0 || tile_w > 1024 || tile_h > 1024 { return Err(format!("tile {tile_w}x{tile_h} is outside 1..1024")) }
         let ll = CStr::from_ptr(ll).to_str().map_err(|e| e.to_string())?;
         if !matches!(samples, 1 | 2 | 4 | 8) { return Err(format!("{samples} samples is not a Metal sample count")) }
-        metal2vulkan::rewrite_tile_kernel(ll, [tile_w, tile_h], samples)
+        metal2vulkan::rewrite_tile_kernel_bgra(ll, [tile_w, tile_h], samples, bgra_mask)
     })();
     match result {
         Ok(text) => { let mut b = text.into_bytes().into_boxed_slice(); *out = b.as_mut_ptr(); *out_len = b.len(); std::mem::forget(b); 0 }
@@ -1361,6 +1370,39 @@ define internal void @_GLOBAL__sub_I_fc.metal() #3 section "air.static_init" {
         let rc = nvmtl_translate_fc(ll.as_ptr(), stage.as_ptr(), idx.as_ptr(), size.as_ptr(), payloads.as_ptr(), n, &mut out, &mut len, err.as_mut_ptr(), err.len());
         if rc != 0 { return Err(unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned()); }
         let w = words(unsafe { std::slice::from_raw_parts(out, len) }); nvmtl_translate_free(out, len); Ok(w)
+    }
+
+    #[test]
+    fn bgra_ffi_keeps_the_legacy_abi_and_specialization() {
+        let rewrite = |mask: Option<u32>| {
+            let ll = std::ffi::CString::new(TILE_FC).unwrap();
+            let (mut out, mut len) = (std::ptr::null_mut(), 0usize);
+            let mut err = [0 as c_char; 256];
+            let status = unsafe {
+                match mask {
+                    Some(m) => nvmtl_tile_rewrite_bgra(ll.as_ptr(), 16, 16, 1, m, &mut out, &mut len, err.as_mut_ptr(), err.len()),
+                    None => nvmtl_tile_rewrite(ll.as_ptr(), 16, 16, 1, &mut out, &mut len, err.as_mut_ptr(), err.len()),
+                }
+            };
+            if status != 0 {
+                assert!(out.is_null() && len == 0);
+                return Err(unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned());
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
+            nvmtl_translate_free(out, len);
+            Ok(String::from_utf8(bytes).unwrap())
+        };
+        let old = rewrite(None).unwrap();
+        assert_eq!(old, rewrite(Some(0)).unwrap());
+        assert!(rewrite(Some(0x100)).unwrap_err().contains("BGRA"));
+        let text = rewrite(Some(1)).unwrap();
+        assert_ne!(old, text);
+        let on = translate(&text, Some(1)).unwrap();
+        let off = translate(&text, Some(0)).unwrap();
+        assert_ne!(on, off);
+        for words in [&on, &off] {
+            spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2)).validate(words, None).unwrap();
+        }
     }
 
     #[test]

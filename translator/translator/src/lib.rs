@@ -90,6 +90,10 @@ pub fn translate_sanitized_native(
 pub fn rewrite_tile_kernel(san_ll: &str, tile: [u32; 2], samples: u32) -> Result<String, String> {
     native::tile_imageblock::rewrite(san_ll, tile, samples)
 }
+/// Rewrite with selected single-sample BGRA8 targets bound via RGBA8 storage views.
+pub fn rewrite_tile_kernel_bgra(san_ll: &str, tile: [u32; 2], samples: u32, mask: u32) -> Result<String, String> {
+    native::tile_imageblock::rewrite_with_bgra(san_ll, tile, samples, mask)
+}
 pub const TILE_TEXTURE_BASE: u32 = native::tile_imageblock::TILE_TEXTURE_BASE;
 
 fn lower_air_text_if_enabled(san_ll: &str) -> Cow<'_, str> {

@@ -42,6 +42,16 @@ fn node_refs(body: &str) -> Vec<u32> {
 }
 
 pub(crate) fn rewrite(ll: &str, tile: [u32; 2], samples: u32) -> Result<String, String> {
+    rewrite_with_bgra(ll, tile, samples, 0)
+}
+
+/// Each set bit names a BGRA8 attachment bound through an identity RGBA8
+/// storage view. Vulkan storage images cannot use component swizzles.
+/// Reorder the full texel before narrowing a read and after widening a write.
+pub(crate) fn rewrite_with_bgra(ll: &str, tile: [u32; 2], samples: u32, bgra: u32) -> Result<String, String> {
+    if bgra & !0xff != 0 || (bgra != 0 && samples != 1) {
+        return Err("BGRA aliases require a single sample and color indices 0..7".into());
+    }
     let ms = samples > 1;
     if !ll.contains("implicit_imageblock") { return Err("the function has no implicit imageblock access to rewrite".into()); }
     for banned in ["air.imageblock_data", "air.get_imageblock_width", "air.get_imageblock_height", "explicit_imageblock", "threadgroup_imageblock"] {
@@ -125,6 +135,10 @@ pub(crate) fn rewrite(ll: &str, tile: [u32; 2], samples: u32) -> Result<String, 
             out.push(format!("{indent}{} = mul <2 x i32> %tile.tg, <i32 {tw}, i32 {th}>", p("o")));
             out.push(format!("{indent}{} = add <2 x i32> {}, {}", p("p"), p("o"), p("c")));
             let t4 = format!("<4 x {}>", e.ty);
+            let swap = bgra & (1 << a) != 0;
+            let permute = |dst: &str, src: &str| format!(
+                "{indent}{dst} = shufflevector {t4} {src}, {t4} poison, <4 x i32> <i32 2, i32 1, i32 0, i32 3>"
+            );
             let tex = format!("ptr addrspace(1) %tile.tex{a}");
             let smp = if ms {
                 let idx = args[if store { 4 } else { 3 }].rsplit(' ').next().unwrap().to_string();
@@ -138,6 +152,10 @@ pub(crate) fn rewrite(ll: &str, tile: [u32; 2], samples: u32) -> Result<String, 
                     let idx = (0..4).map(|i| format!("i32 {i}")).collect::<Vec<_>>().join(", ");
                     out.push(format!("{indent}{} = shufflevector {} {v}, {} zeroinitializer, <4 x i32> <{idx}>", p("v4"), vec_ty(lanes, e), vec_ty(lanes, e))); p("v4")
                 };
+                let v4 = if swap {
+                    out.push(permute(&p("bgra"), &v4));
+                    p("bgra")
+                } else { v4 };
                 if ms { out.push(format!("{indent}call void @air.write_texture_2d_ms.v4{}({tex}, <2 x i32> {}, i32 {smp}, {t4} {v4}, i32 0, i32 3)", e.name, p("p"))); }
                 else { out.push(format!("{indent}call void @air.write_texture_2d.v4{}({tex}, <2 x i32> {}, {t4} {v4}, i32 0, i32 3)", e.name, p("p"))); }
             } else {
@@ -145,7 +163,9 @@ pub(crate) fn rewrite(ll: &str, tile: [u32; 2], samples: u32) -> Result<String, 
                 out.push(format!("{indent}{} = call ptr addrspace(2) @air.get_read_sampler()", p("s")));
                 if ms { out.push(format!("{indent}{} = call {{ {t4}, i8 }} @air.read_texture_2d_ms.v4{}({tex}, ptr addrspace(2) {}, <2 x i32> {}, i32 {smp}, i32 1)", p("r"), e.name, p("s"), p("p"))); }
                 else { out.push(format!("{indent}{} = call {{ {t4}, i8 }} @air.read_texture_2d.v4{}({tex}, ptr addrspace(2) {}, <2 x i32> {}, <2 x i32> zeroinitializer, i32 0, i32 3)", p("r"), e.name, p("s"), p("p"))); }
-                out.push(format!("{indent}{} = extractvalue {{ {t4}, i8 }} {}, 0", p("t"), p("r")));
+                let raw = if swap { p("raw") } else { p("t") };
+                out.push(format!("{indent}{raw} = extractvalue {{ {t4}, i8 }} {}, 0", p("r")));
+                if swap { out.push(permute(&p("t"), &raw)); }
                 if lanes == 4 { out.push(format!("{indent}{result} = bitcast {t4} {} to {t4}", p("t"))); }
                 else if lanes == 1 { out.push(format!("{indent}{result} = extractelement {t4} {}, i32 0", p("t"))); }
                 else {
@@ -249,6 +269,26 @@ declare void @air.store.implicit_imageblock.f32(float, i32, <2 x i16>, i32, i16)
         assert!(out.contains("!15 = !{i32 1, !\"air.buffer\""), "{out}");
         assert!(out.contains("mul <2 x i32> %tile.tg, <i32 32, i32 32>"), "the tile origin is threadgroup * tile");
         assert!(out.contains("@air.read_texture_2d.v4f16(") && out.contains("@air.write_texture_2d.v4f32("));
+    }
+
+    #[test]
+    fn bgra_views_swap_only_masked_reads_and_writes() {
+        assert_eq!(rewrite_with_bgra(TILE, [16, 16], 1, 0), rewrite(TILE, [16, 16], 1));
+        assert!(rewrite_with_bgra(TILE, [16, 16], 1, 256).is_err());
+        assert!(rewrite_with_bgra(TILE, [16, 16], 4, 1).is_err());
+        let tmp = std::env::temp_dir().join(format!("tile_bgra_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        for mask in [1u32, 2, 3, 128] {
+            let text = rewrite_with_bgra(TILE, [16, 16], 1, mask).unwrap();
+            let swaps: Vec<_> = text.lines().filter(|l| l.contains("<i32 2, i32 1, i32 0, i32 3>")).collect();
+            for (bit, ty) in [(1, "half"), (2, "float")] {
+                let count = swaps.iter().filter(|l| l.contains(ty)).count();
+                assert_eq!(count, if mask & bit != 0 { 2 } else { 0 }, "{text}");
+            }
+            let bytes = crate::translate_sanitized_native(&text, crate::passes::Stage::Kernel, &tmp).unwrap();
+            crate::tools::spirv_val_bytes(&bytes, &tmp).expect("spirv-val");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
