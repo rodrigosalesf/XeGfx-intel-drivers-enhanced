@@ -253,10 +253,13 @@ int main(int argc,char **argv) { @autoreleasepool {
     desc.tileFunction=f;
     desc.threadgroupSizeMatchesTileSize=YES;
     desc.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
+    BOOL enabled=!!getenv("NVMTL_TILE_SHADING");
+    // The driver records the first eight pipeline builds per call site.
+    // Run the four paired color combinations first to preserve every mask.
+    if (enabled) check(mixed(d),"two attachments preserve 16384 pixels for all four channel masks");
     id<MTLRenderPipelineState> sync=[d newRenderPipelineStateWithTileDescriptor:desc options:0 reflection:nil error:&err];
     MTLTextureUsage writable=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;
     MTLPixelFormat rgba=MTLPixelFormatRGBA8Unorm, bgra=MTLPixelFormatBGRA8Unorm;
-    BOOL enabled=!!getenv("NVMTL_TILE_SHADING");
     if (enabled && !sync) return problem("synchronous tile pipeline",err);
     if (enabled) check(pixels(d,sync,16,rgba,writable),"synchronous tile pipeline pixels");
     else check(!sync && err,"default tile refusal");
@@ -283,7 +286,6 @@ int main(int argc,char **argv) { @autoreleasepool {
         check(pixels(d,swap,16,bgra,MTLTextureUsageRenderTarget),"render-only BGRA attachment");
         check(ordered(d,swap),"two queues preserve 2048 pixels after releasing the texture");
         refusedAttachments(d,swap);
-        check(mixed(d),"two attachments preserve 16384 pixels for all four channel masks");
     } else check(!built && error,"default asynchronous tile refusal");
     check(singleProvider(),"only one provider");
     return failed!=0;
