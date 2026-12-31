@@ -3002,11 +3002,8 @@ static NSOperationQueue *nvmtl_pipeline_compile_queue(void) {
     });
     return queue;
 }
-// Tile shading (a tile function run over the pixels of a tile, with the colour attachments as the imageblock) needs the
-// translator to lower imageblock access to the attachments and the render pass to be split around a compute dispatch;
-// neither exists here. The pipeline is refused with a reason an application can show, instead of an unrecognised
-// selector taking the process down. What does work: a fragment function that reads [[color(n)]] (framebuffer fetch) and
-// a compute kernel that uses imageblock memory (MPS).
+// Opt-in tile shading lowers implicit imageblocks to color attachments
+// and splits the pass around a compute dispatch. Keep refusal by default.
 int nvmtl_tile_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_TILE_SHADING"); on = e && e[0] == '1'; } return on; }
 NSString *nvmtl_tile_rewrite(NSString *ll, uint32_t tw, uint32_t th, uint32_t samples, NSString **err);
 NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *idx, const uint32_t *sizes, const uint8_t *const *payloads, size_t n, NSString **err);
@@ -3063,8 +3060,13 @@ static NSString *nvmtl_tile_refusal(MTLTileRenderPipelineDescriptor *d) {
 }
 - (void)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)d options:(MTLPipelineOption)o
                                 completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)h {
-    NSError *e = nil; (void)[self newRenderPipelineStateWithTileDescriptor:d options:o reflection:NULL error:&e];
-    if (h) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ h(nil, nil, e); });
+    MTLTileRenderPipelineDescriptor *snapshot=[d copy];
+    [nvmtl_pipeline_compile_queue() addOperationWithBlock:^{ @autoreleasepool {
+        NSError *e=nil; MTLRenderPipelineReflection *reflection=nil;
+        id<MTLRenderPipelineState> ps=[self newRenderPipelineStateWithTileDescriptor:snapshot options:o
+                                                                        reflection:&reflection error:&e];
+        if (h) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ h(ps,reflection,e); });
+    }}];
 }
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d completionHandler:(MTLNewRenderPipelineStateCompletionHandler)h {
     MTLRenderPipelineDescriptor *snapshot = [d copy];

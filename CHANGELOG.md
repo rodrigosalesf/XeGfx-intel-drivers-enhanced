@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Return the actual asynchronous tile pipeline, initialize the first color
+  attachment before its first imageblock read, and preserve it on later
+  dispatches. Tile shading remains experimental and disabled by default.
 - Move asynchronous source-library compilation and function specialization
   off the application thread. Snapshot the inputs and deliver completions
   outside the bounded compiler pool, including failed requests.

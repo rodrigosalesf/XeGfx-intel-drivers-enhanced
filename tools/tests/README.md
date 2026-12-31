@@ -250,6 +250,15 @@ A third process with the other translator must reject that unmodified
 archive before consuming modules or importing Vulkan data. The driver
 bytes stay identical for all six processes. No installed file is replaced.
 
+`--require gpu_tile` covers the opt-in `NVMTL_TILE_SHADING=1` path and
+the default refusal. It builds a tile pipeline synchronously and via its
+completion handler. An implicit RGBA8 imageblock must see the initial
+red clear, a later load and two dispatches in a single pass. Check every
+pixel after 16 by 16 and 32 by 32 tile execution. The implementation
+uses compute between render segments, without native tile memory.
+The interface is specified in Apple's [Metal Shading Language
+Specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf).
+
 Run `--require gpu_async` to test asynchronous library creation and function
 specialization by name and descriptor. The client immediately reuses the
 source, options, names, constants and descriptor, runs all 12 resulting

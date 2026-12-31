@@ -19,7 +19,7 @@ def main():
     cli.add_argument('--provider', type=Path, required=True)
     cli.add_argument('--translator', type=Path, required=True)
     cli.add_argument('--output', type=Path, required=True)
-    cli.add_argument('--suite', choices=['events', 'residency', 'surface', 'air', 'icb', 'sparse', 'stream', 'async', 'cadence'], required=True)
+    cli.add_argument('--suite', choices=['events', 'residency', 'surface', 'air', 'icb', 'sparse', 'stream', 'async', 'cadence', 'tile'], required=True)
     args = cli.parse_args()
     out = args.output.resolve()
     out.mkdir(mode=0o700)
@@ -64,6 +64,10 @@ def main():
             (home / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
             print('summary', json.dumps(summary, sort_keys=True))
 
+    if args.suite == 'tile':
+        run('enabled', NVMTL_TILE_SHADING='1')
+        run('default')
+        return
     if args.suite == 'async':
         run('serial', NVMTL_PIPELINE_THREADS='1')
         run('default')

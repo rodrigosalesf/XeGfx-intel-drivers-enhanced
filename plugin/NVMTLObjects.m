@@ -4221,8 +4221,7 @@ static nvk_cmdbuf *nvmtl_hz_blit_open(NVMTLCommandBuffer *cb, id src, id dst) {
 }
 - (NSUInteger)tileWidth { return _tileW ? _tileW : 32; }
 - (NSUInteger)tileHeight { return _tileH ? _tileH : 32; }
-// The tile entry points. No tile pipeline can exist (the device refuses to make one), so a call here is an application
-// error; each is logged and ignored rather than raising an unrecognised-selector exception.
+// The experimental imageblock path is disabled unless explicitly requested.
 static void nvmtl_tile_ignored(const char *what) { static _Atomic unsigned n; if (atomic_fetch_add(&n, 1) < 8) nvlog("render encoder %s: tile shading is not carried - ignored", what); }
 - (void)setTileBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index { NVPROF(NVP2_BIND);
     if (!nvmtl_tile_on()) { nvmtl_tile_ignored("setTileBytes"); return; }
@@ -4312,8 +4311,23 @@ static void nvmtl_tile_ignored(const char *what) { static _Atomic unsigned n; if
         [self nvmtlCloseVisibility];
         nvmtl_vk_cmd_end_render(&_cb->_c);
         _begun = NO; _visPending = visibility;
-    } else if (nvmtl_vk_pass_kind(&_pass) == 2) {   // no draw yet: the pass's clears have to happen before the tile function reads the attachments
-        if (nvmtl_vk_cmd_empty_pass(&_cb->_c, &_pass)) nvlog("dispatchThreadsPerTile: the pass's clears FAILED");
+    } else {
+        // A tile dispatch can be the first consumer. The single-color
+        // fast path (kind 0) also needs its clear before the storage read.
+        // Once materialized, keep the result across subsequent dispatches.
+        const int kind=nvmtl_vk_pass_kind(&_pass);
+        int rc=0;
+        if (kind==0 && !(_pass.load & NVMTL_LOAD_COLOUR(0)))
+            rc=nvmtl_vk_cmd_clear_image(&_cb->_c,_pass.col[0],_pass.clear[0]);
+        else if (kind==2)
+            rc=nvmtl_vk_cmd_empty_pass(&_cb->_c,&_pass);
+        if (rc) {
+            _refused=YES;
+            [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
+                code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:
+                @"Failed to initialize the tile render pass"}]];
+            return;
+        }
     }
     _pass.load |= keep; _load |= keep;
     NVMTLComputeCommandEncoder *ce = (NVMTLComputeCommandEncoder *)[_cb computeCommandEncoder];
