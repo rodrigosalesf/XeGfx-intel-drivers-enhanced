@@ -116,7 +116,8 @@ def conta(am, nomes=('A', 'B'), curto=False):
         for k, nome, d in MOSTRA + [('#' + x, x, 1) for x in NUM]:
             c = compara_ab(t, k, pq)
             if not c or (not c['a'] and not c['b']): continue
-            principal = principal or c; pc = f' ({n(100 * c["m"] / c["a"], 1, True)}%)' if c['a'] else ''
+            if k == 'W': principal = c
+            pc = f' ({n(100 * c["m"] / c["a"], 1, True)}%)' if c['a'] else ''
             fim = 'ensaio, nao vale' if curto else ('B MENOR' if c['m'] < 0 else 'B MAIOR') if c['certo'] else 'sem diferenca clara'
             r.append(f'   {nome:<22} A {n(c["a"], d):>7}  B {n(c["b"], d):>7}   B-A {n(c["m"], d, True)}{pc}, 95%: {n(c["lo"], d, True)} a {n(c["hi"], d, True)}   {fim}')
         if principal:
@@ -180,10 +181,46 @@ def parcelas(a, b, seg, grupo, apps):
 def nomes_usb(t):      # so os nomes: numero de serie nao entra no arquivo
     return ', '.join(sorted(m[1].strip() for m in re.finditer(r'\+-o (.+?)@[0-9a-f]+', t) if not re.match(r'(Apple\w*)?(XHCI|EHCI|.*Root Hub)', m[1]))) or 'nada'
 def usb(): return nomes_usb(roda('ioreg', '-p', 'IOUSB', '-w0').stdout)
-def bateria():
-    t = roda('ioreg', '-r', '-c', 'AppleSmartBattery', '-w0', '-d1').stdout; g = lambda c: (re.search(r'"%s" = (\S+)' % c, t) or [0, ''])[1]
-    if g('ExternalConnected') != 'No': return None, 'tomada'
-    a = int(g('InstantAmperage') or 0); a -= 1 << 64 if a >> 63 else 0; return abs(a) * int(g('Voltage') or 0) / 1e6, 'bateria'
+def bateria(inicio=None):
+    """Descarga do notebook em W. Descartar o valor em cache de uma leitura anterior."""
+    proc = roda('ioreg', '-r', '-c', 'AppleSmartBattery', '-w0', '-d1')
+    if proc.returncode: return None, 'desconhecida'
+    campos = dict(re.findall(r'^\s*"(\w+)"\s*=\s*(\S+)', proc.stdout, re.MULTILINE))
+    if campos.get('ExternalConnected') == 'Yes': return None, 'tomada'
+    if campos.get('ExternalConnected') != 'No' or campos.get('BatteryInstalled') != 'Yes':
+        return None, 'desconhecida'
+    invalida = (None, 'bateria')
+    if campos.get('IsCharging') != 'No': return invalida
+    try:
+        if inicio is not None and not inicio < int(campos['UpdateTime']) <= time.time(): return invalida
+        ma, mv = int(campos['InstantAmperage']), int(campos['Voltage'])
+    except (KeyError, ValueError):
+        return invalida
+    if 1 << 63 <= ma < 1 << 64: ma -= 1 << 64
+    if not -(1 << 31) <= ma < 0 or not 0 < mv < 1 << 32: return invalida
+    return -ma * mv / 1e6, 'bateria'
+
+def contadores_pkgc(saida, codigo):
+    """O pacote e obrigatorio. Uma linha ausente nao significa consumo ou residencia zero."""
+    valores = {}
+    if codigo: raise RuntimeError('pkgc falhou, medida interrompida')
+    for linha in saida.splitlines():
+        if not linha.startswith('msr '): continue
+        campos = linha.split()
+        if len(campos) < 3: continue
+        chave, valor = campos[-2:]
+        try:
+            v = float(valor)
+        except ValueError:
+            continue
+        if 0 <= v < float('inf'): valores[chave] = v
+    if 'MSR_IA32_PKG_ENERGY_STATUS' not in valores:
+        raise RuntimeError('energia do pacote ausente ou invalida, medida interrompida')
+    def converte(nome, escala):
+        return valores[nome] / escala / SEG if nome in valores else None
+    return (lambda x: converte(f'MSR_IA32_{x}_ENERGY_STATUS', 16384),
+            lambda x: converte(f'MSR_IA32_PKG_C{x}_RESIDENCY', 2.6112e7))
+
 class Carga:
     """O programa do teste: roda no seu proprio grupo, recomeca quando acaba, e entrega os numeros que imprime."""
     def __init__(s, linha, numeros): s.linha, s.re, s.v, s.p, s.fim, s.voltas = linha, [(x.partition('=')[0], re.compile(x.partition('=')[2])) for x in numeros or []], [], None, False, 0; threading.Thread(target=s.corre, daemon=True).start()
@@ -222,9 +259,9 @@ class Medida:
         p0, c0, q0, t0 = processos(), uso_total(), sysctl('debug.xeaccel_iop_ok') or 0, time.time(); k = subprocess.Popen([PKGC, str(SEG)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, env=AMB); mhz = []
         while time.time() - t0 < SEG - .3:
             f = (sysctl('debug.xegfx_freq', str) or '').split(); mhz += [float(f[1])] if len(f) > 1 and f[1].isdigit() else []; time.sleep(.5)
-        e = dict((l.split()[-2], float(l.split()[-1])) for l in k.communicate()[0].split('\n') if l.startswith('msr ')); dt = time.time() - t0; p1 = processos(); q1 = sysctl('debug.xeaccel_iop_ok') or 0
-        ws, teste, outros, fundo = parcelas(p0, p1, dt, s.carga.grupo() if s.carga else -1, s.apps); w = lambda x: e.get(f'MSR_IA32_{x}_ENERGY_STATUS', 0) / 16384 / SEG; c = lambda x: e.get(f'MSR_IA32_PKG_C{x}_RESIDENCY', 0) / 2.6112e7 / SEG
-        bat, fonte = bateria(); fa = sysctl('debug.xeaccel_iop_fail') or 0; num = [x for x in (s.carga.v if s.carga else []) if x[0] >= t0]
+        w, c = contadores_pkgc(k.communicate()[0], k.returncode); dt = time.time() - t0; p1 = processos(); q1 = sysctl('debug.xeaccel_iop_ok') or 0
+        ws, teste, outros, fundo = parcelas(p0, p1, dt, s.carga.grupo() if s.carga else -1, s.apps)
+        bat, fonte = bateria(t0); fa = sysctl('debug.xeaccel_iop_fail') or 0; num = [x for x in (s.carga.v if s.carga else []) if x[0] >= t0]
         a = dict(t=time.time(), hz=hz, lado=lado, bloco=bloco, vale=float(vale), W=w('PKG'), nucleos=w('PP0'), uhd=w('PP1'), C2=c(2), C6=c(6), C8=c(8), C10=c(10), ws=ws, teste=teste, outros=outros, total=100 * (uso_total() - c0) / dt,
                  quadros=((q1 - q0) & 0xffffffff) / dt, mhz=mean(mhz) if mhz else None, bateria=bat, tela=s.tela(), fonte=fonte, falhas=float(fa - s.falhas), fundo=fundo, nums='; '.join(f'{x}={v:g}' for _, x, v in num), num={})
         for _, x, v in num: a['num'].setdefault(x, []).append(v)
@@ -326,6 +363,7 @@ def main():
         else: o.carga = carga
         m = Medida(o)
         try: m.roda()
+        except RuntimeError as erro: sys.exit(str(erro))
         except KeyboardInterrupt: print('\nparado'); break
         finally: m.fim(); os.path.exists(MARCA) and os.unlink(MARCA)
 if __name__ == '__main__': main()

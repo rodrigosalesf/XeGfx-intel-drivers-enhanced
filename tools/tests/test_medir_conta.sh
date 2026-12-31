@@ -8,6 +8,57 @@ sp = importlib.util.spec_from_file_location('medir', sys.argv[1]); M = importlib
 erros = 0
 def ok(c, t):
     global erros; print(('ok   ' if c else 'FAIL ') + t); erros += not c
+# Feed the real ioreg consumer. Do not query the host, change a sysctl or start a workload.
+from types import SimpleNamespace
+def battery(start=None, **values):
+    row = dict(ExternalConnected='No', IsCharging='No', BatteryInstalled='Yes',
+               Voltage=15000, InstantAmperage=-1200, UpdateTime=500)
+    row.update(values)
+    body = '\n'.join(f'    "{key}" = {v}' for key, v in row.items() if v is not None)
+    original = M.roda
+    M.roda = lambda *args, **kw: SimpleNamespace(stdout=body, returncode=0)
+    try:
+        return M.bateria() if start is None else M.bateria(start)
+    except (TypeError, ValueError, OverflowError):
+        return 'invalid'
+    finally:
+        M.roda = original
+ok(battery() == (18.0, 'bateria'), 'negative signed current is already signed')
+ok(battery(InstantAmperage=2**64-1200) == (18.0, 'bateria'), 'unsigned ioreg current is sign extended once')
+ok(battery(ExternalConnected='Yes') == (None, 'tomada'), 'AC input is not battery discharge')
+ok(battery(InstantAmperage=1200)[0] is None and battery(IsCharging='Yes')[0] is None, 'charging is not discharge')
+ok(battery(BatteryInstalled='No')[0] is None and battery(ExternalConnected=None)[0] is None, 'missing source or battery')
+for key in ('InstantAmperage', 'Voltage'):
+    for v in (None, 0, 'n/a', 2**65):
+        ok(battery(**{key:v}) == (None, 'bateria'), f'no invented power for {key}={v}')
+ok(battery(499.5) == (18.0, 'bateria'), 'new reading within the sampling interval')
+for stamp in (None, 499, 500, 'bad', 2**63):
+    ok(battery(500.0, UpdateTime=stamp) == (None, 'bateria'), f'exclude stale, missing or future update {stamp}')
+# The package is mandatory. PP1 and the individual residency counters are optional.
+def power(text, rc=0):
+    original = M.subprocess.Popen, M.processos, M.uso_total, M.sysctl, M.bateria, M.time
+    class Timer:
+        def __init__(self): self.t = 100
+        def time(self): return self.t
+        def sleep(self, n): self.t += n
+    runs = SimpleNamespace(communicate=lambda:(text, ''), returncode=rc)
+    M.subprocess.Popen = lambda *a, **k:runs
+    M.processos, M.uso_total, M.sysctl = lambda:{}, lambda:0, lambda *args:0
+    M.bateria = lambda *a:(None, 'tomada')
+    M.time = Timer()
+    m = M.Medida.__new__(M.Medida)
+    m.carga, m.apps, m.falhas, m.am, m.tsv, m.tela = None, [], 0, [], io.StringIO(), lambda:60
+    try:
+        return m.leitura(60, 'A', 0, True)
+    except RuntimeError:
+        return {}
+    finally:
+        M.subprocess.Popen, M.processos, M.uso_total, M.sysctl, M.bateria, M.time = original
+line = 'msr MSR_IA32_PKG_ENERGY_STATUS 163840'
+x = power(line + '\nmsr MSR_IA32_PP0_ENERGY_STATUS 0')
+ok(x.get('W') == 2.0 and x.get('nucleos') == 0 and x.get('uhd') is None and x.get('C6') is None,
+   'a measured zero and an absent domain remain distinct')
+ok(not power('') and not power(line, 1), 'the meter stops on missing package data or a failed collector')
 def inventa(r, dif, pares=10, fundo=.08, escondido=.02, so_b=0.0, leituras=0, deriva=.5):
     """One run: slow drift, noise of each reading (0.25 W; the G15 showed 0.06 to 0.28), background programs that wake up for a while and cost power
     (16% of the time), and spikes nobody owns. leituras=0: the block goes on until it has its good readings, as the meter does."""
@@ -57,6 +108,9 @@ ok(M.parcelas(a, b, 5, 7, ['safari']) == (20.0, 15.0, 10.0, 'mds 10.0'), 'each p
 ok(M.nomes_usb('+-o Root  <a>\n  +-o XHCI@14000000  <b>\n    +-o USB Receiver@14a00000  <c>\n    +-o AW-ELC@14700000  <d>\n') == 'AW-ELC, USB Receiver' and M.nomes_usb('+-o Root\n') == 'nada', 'the USB devices are listed by name')
 q = lambda *a: M.assentar(*a)[0]
 ok((q(60, None), q(700, None), q(900, 60), q(120, 30), q(5000, 4000)) == (540, 0, 120, 480, 0), 'just started: waits for 10 minutes of uptime; just woken: 3 minutes; otherwise not at all')
+am = inventa(r, -.5, fundo=0, escondido=0)
+for x in am: x['W'] = None
+ok('os W dariam' not in '\n'.join(M.conta(am)), 'unavailable package energy cannot turn CPU time into watts')
 class Rel:      # a pretended clock: the wait runs whole without waiting
     t = 1000.0
     def time(s): return s.t
