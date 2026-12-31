@@ -4,6 +4,12 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Bound each continuous composite boost by the configured time limit and
+  preserve requests during clock restoration. Skip expired raises and
+  minimums that cannot be restored. The defaults are unchanged.
+- Exclude stale battery samples, reject missing package energy and keep
+  unavailable domains blank in the measurement tool.
+
 - Add an opt-in, one-shot EDID diagnostic for the Acer 46A3. Check native
   VBT wiring, HPD and display ownership, re-read the complete sink data
   and evaluate a 1080p60 clock and buffer layout without moving the panel.

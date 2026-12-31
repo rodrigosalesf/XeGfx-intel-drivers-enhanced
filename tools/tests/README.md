@@ -94,6 +94,15 @@ compositor or a mixed driver installation.
 
 ### Power and memory pressure
 
+Run `--fixtures --only xe_boost --require xe_boost --require xe_boost_timer --require medir_conta`.
+The timer test compiles the real boost worker with a simulated clock,
+thread call, lock and GT bridge. It covers expiration, concurrent arrivals
+during restoration and refused operations. The meter fixture substitutes
+`ioreg` and `pkgc`. Package energy must be present. Optional missing
+counters stay blank, as does battery discharge when the battery has
+no new reading in the interval. A slow battery may supply too few
+readings for a verdict. The fixture performs no live power adjustments.
+
 Run `--only xg_ggtt --require xg_ggtt --require 'xg_pm_*' --require xg_pressure --require xg_loose` to exercise
 the two suspend gates, refusal and rollback, monitor transitions, reclaim
 admission and cached page release. The [pressure guide](../../docs/xg_pressure.md)
