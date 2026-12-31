@@ -13,20 +13,29 @@ def distribution(samples):
 
 
 def summarize(stdout):
+    return _timings(stdout, 'frame map_ns render_ns total_ns cpu_ns checked',
+                    ['PASS stream heap returned to zero', 'PASS stream used one provider'],
+                    1024**2)
+
+
+def summarize_tileflow(stdout):
+    return _timings(stdout, 'frame encode_ns submit_ns total_ns cpu_ns checked',
+                    ['PASS tile stream used one provider'], 1280 * 720)
+
+
+def _timings(stdout, header, footer, count):
     lines = stdout.splitlines()
-    if (len(lines) != 99 or lines[0] != 'frame map_ns render_ns total_ns cpu_ns checked' or
-            lines[-2:] != ['PASS stream heap returned to zero', 'PASS stream used one provider']):
+    if (len(lines) != 97 + len(footer) or lines[0] != header or lines[-len(footer):] != footer):
         raise ValueError('incomplete or unexpected viewport output')
     rows = []
-    for i, line in enumerate(lines[1:-2]):
-        index, mapping, render, total, cpu, pixels = map(int, line.split())
-        if (i != index or min(mapping, render, cpu) <= 0 or total != mapping + render or
-                pixels != 1024**2):
+    for i, line in enumerate(lines[1:-len(footer)]):
+        index, first, second, total, cpu, pixels = map(int, line.split())
+        if (i != index or min(first, second, cpu) <= 0 or total != first + second or
+                pixels != count):
             raise ValueError(f'invalid sample {i}')
-        rows.append((mapping, render, total, cpu))
-    result = {key: distribution(col) for key, col in zip(
-        ('map_ns', 'render_ns', 'total_ns', 'cpu_ns'), zip(*rows))}
-    return dict(frames=len(rows), checked_pixels=len(rows) * 1024**2,
+        rows.append((first, second, total, cpu))
+    result = {key: distribution(col) for key, col in zip(header.split()[1:-1], zip(*rows))}
+    return dict(frames=len(rows), checked_pixels=len(rows) * count,
                 over_60hz_budget=sum(r[2] * 60 > 10**9 for r in rows), **result)
 
 

@@ -19,7 +19,7 @@ def main():
     cli.add_argument('--provider', type=Path, required=True)
     cli.add_argument('--translator', type=Path, required=True)
     cli.add_argument('--output', type=Path, required=True)
-    cli.add_argument('--suite', choices=['events', 'residency', 'surface', 'air', 'icb', 'sparse', 'stream', 'async', 'cadence', 'tile'], required=True)
+    cli.add_argument('--suite', choices=['events', 'residency', 'surface', 'air', 'icb', 'sparse', 'stream', 'async', 'cadence', 'tile', 'tileflow'], required=True)
     args = cli.parse_args()
     out = args.output.resolve()
     out.mkdir(mode=0o700)
@@ -47,7 +47,7 @@ def main():
                    NVMTL_NO_FAILED_AIR='1', MESA_SHADER_CACHE_DIR=str(home / 'mesa'),
                    CLANG_MODULE_CACHE_PATH=str(home / 'clang'), **options)
         print('RUN', name, flush=True)
-        timed = args.suite in ('stream', 'cadence')
+        timed = args.suite in ('stream', 'cadence', 'tileflow')
         process = subprocess.run([app, provider], cwd=home, env=env, timeout=60,
                                  stdout=subprocess.PIPE if timed else None, text=True)
         if timed:
@@ -58,12 +58,16 @@ def main():
         if process.returncode:
             raise SystemExit(f'{args.suite}/{name} failed with status {process.returncode}')
         if timed:
-            from stream_check import summarize, summarize_cadence
-            parse = summarize if args.suite == 'stream' else summarize_cadence
+            from stream_check import summarize, summarize_cadence, summarize_tileflow
+            parse = {'stream': summarize, 'cadence': summarize_cadence,
+                     'tileflow': summarize_tileflow}[args.suite]
             summary = parse(process.stdout)
             (home / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
             print('summary', json.dumps(summary, sort_keys=True))
 
+    if args.suite == 'tileflow':
+        run('bgra', NVMTL_TILE_SHADING='1')
+        return
     if args.suite == 'tile':
         run('enabled', NVMTL_TILE_SHADING='1')
         run('default')

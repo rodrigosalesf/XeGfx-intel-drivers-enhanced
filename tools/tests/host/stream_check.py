@@ -6,7 +6,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'gpu'))
-from stream_check import summarize, summarize_cadence
+from stream_check import summarize, summarize_cadence, summarize_tileflow
 
 
 class Stream(unittest.TestCase):
@@ -24,6 +24,21 @@ class Stream(unittest.TestCase):
         self.assertEqual(s['total_ns']['p95'], 93000000)
         self.assertEqual(s['total_ns']['p99'], 97000000)
         self.assertEqual(s['over_60hz_budget'], 81)
+
+    def test_tileflow(self):
+        lines = ['frame encode_ns submit_ns total_ns cpu_ns checked']
+        lines.extend(f'{i} 100 200 300 100 921600' for i in range(96))
+        lines.append('PASS tile stream used one provider')
+        data = summarize_tileflow('\n'.join(lines))
+        self.assertEqual(data['checked_pixels'], 88473600)
+        self.assertEqual(data['encode_ns']['median'], 100)
+        self.assertEqual(data['submit_ns']['p95'], 200)
+        for index, bad in [(0, self.lines[0]), (1, lines[2]), (1, '0 100 200 300 1 921599'),
+                           (1, '0 1 2 4 5 921600'), (-1, 'FAIL')]:
+            rows = lines[:]
+            rows[index] = bad
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                summarize_tileflow('\n'.join(rows))
 
     def test_cadence(self):
         frames = [f'frame {i} 1 5 20000000 {int(i % 6 == 0)} 262144' for i in range(96)]

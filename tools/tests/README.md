@@ -262,6 +262,13 @@ This path uses compute between render segments, without native tile memory.
 The interface is specified in Apple's [Metal Shading Language
 Specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf).
 
+Run `--require gpu_tileflow` for 96 measured private BGRA8 frames at
+1280 by 720 after 8 warmups. The shader changes all three color channels.
+The client checks all four channels of every pixel after each frame.
+Times include encoding, submission and completion of one pass. Readback
+and CPU validation are separate. Compare paired runs with the same
+translator and environment. This is offscreen work with no display pacing.
+
 Run `--require gpu_async` to test asynchronous library creation and function
 specialization by name and descriptor. The client immediately reuses the
 source, options, names, constants and descriptor, runs all 12 resulting

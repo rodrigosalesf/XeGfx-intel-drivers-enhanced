@@ -168,7 +168,7 @@ def jobs(a, out):
     yield Job('gpu_archive_cross', 'gpu', [('roundtrip', python + ['tools/tests/gpu/archive.py',
               '--provider', a.provider, '--translator', a.translator, '--peer-translator', a.peer_translator,
               '--output', out / 'gpu_archive_cross/run'])], require + ('peer_translator',))
-    for suite in ('events', 'residency', 'surface', 'air', 'icb', 'sparse', 'stream', 'async', 'cadence', 'tile'):
+    for suite in ('events', 'residency', 'surface', 'air', 'icb', 'sparse', 'stream', 'async', 'cadence', 'tile', 'tileflow'):
         name = 'gpu_' + suite
         yield Job(name, 'gpu', [('client', python + ['tools/tests/gpu/metal.py',
                   '--suite', suite, '--provider', a.provider, '--translator', a.translator,
