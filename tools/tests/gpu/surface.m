@@ -29,6 +29,63 @@ static unsigned mismatch(IOSurfaceRef surface, unsigned seed) {
     return IOSurfaceUnlock(surface,kIOSurfaceLockReadOnly,NULL) ? ~0u : diff;
 }
 
+// Check bounded host import reuse through a second IOSurfaceRef. Pool churn
+// should evict the least recently used import, even if the most recent
+// reference to the hot surface came from another Mach port lookup.
+static IOSurfaceRef smallSurface(void) {
+    NSDictionary *dict=@{(__bridge id)kIOSurfaceWidth:@32,(__bridge id)kIOSurfaceHeight:@16,
+        (__bridge id)kIOSurfaceBytesPerElement:@4,(__bridge id)kIOSurfaceBytesPerRow:@128,
+        (__bridge id)kIOSurfacePixelFormat:@(0x42475241)};
+    return IOSurfaceCreate((__bridge CFDictionaryRef)dict);
+}
+
+static BOOL wrap(id<MTLDevice> d,IOSurfaceRef s,id<MTLTexture> __weak *observed) {
+    @autoreleasepool {
+        if (!s) return NO;
+        MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                         width:32 height:16 mipmapped:NO];
+        desc.storageMode=MTLStorageModeShared;
+        desc.usage=MTLTextureUsageShaderRead;
+        id<MTLTexture> t=[d newTextureWithDescriptor:desc iosurface:s plane:0];
+        if (observed) *observed=t;
+        return t && t.iosurface && IOSurfaceGetID(t.iosurface)==IOSurfaceGetID(s);
+    }
+}
+
+static BOOL churn(id<MTLDevice> d,int count,id<MTLTexture> __weak *oldest) {
+    for (int i=0;i<count;i++) @autoreleasepool {
+        IOSurfaceRef s=smallSurface();
+        BOOL ok=wrap(d,s,i ? NULL : oldest);
+        if (s) CFRelease(s);
+        if (!ok) return NO;
+    }
+    return YES;
+}
+
+static void hostKeep(id<MTLDevice> d) {
+    const char *flag=getenv("NVMTL_HOST_KEEP");
+    const BOOL keep=!flag || flag[0]!='0';
+    IOSurfaceRef s=smallSurface();
+    if (!s) { check(NO,"surface cache allocation"); return; }
+    mach_port_t port=IOSurfaceCreateMachPort(s);
+    IOSurfaceRef other=port ? IOSurfaceLookupFromMachPort(port) : NULL;
+    if (port) mach_port_deallocate(mach_task_self(),port);
+    check(other && s!=other && IOSurfaceGetID(s)==IOSurfaceGetID(other),"distinct references to one live surface");
+    __weak id<MTLTexture> hot=nil,cold=nil;
+    BOOL made=wrap(d,s,&hot) && churn(d,23,&cold);
+    @autoreleasepool {
+        check(made && (hot!=nil)==keep && (cold!=nil)==keep,"24 imports follow retention policy");
+    }
+    made=made && wrap(d,other,NULL) && churn(d,1,NULL);
+    @autoreleasepool {
+        printf("keep=%u hot=%u cold=%u\n",keep,hot!=nil,cold!=nil);
+        check(made && (hot!=nil)==keep && !cold,"evict the cold entry after a Mach port rewrap");
+    }
+    check(churn(d,24,NULL) && !hot,"later churn releases the hot import too");
+    if (other) CFRelease(other);
+    CFRelease(s);
+}
+
 static int exercise(id<MTLDevice> d) {
     NSDictionary *config=@{(__bridge id)kIOSurfaceWidth:@(W),(__bridge id)kIOSurfaceHeight:@(H),
         (__bridge id)kIOSurfaceBytesPerElement:@4,(__bridge id)kIOSurfaceBytesPerRow:@(Pitch),
@@ -106,6 +163,7 @@ int main(int argc,char **argv) { @autoreleasepool {
     if (NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious) return 75;
     id<MTLDevice> d=provider(argv[1],NULL);
     if (!d || !singleProvider()) return problem("provider identity",nil);
+    hostKeep(d);
     const int result=exercise(d);
     check(singleProvider(),"only the selected XeGfx provider ran");
     return result ? result : failed!=0;

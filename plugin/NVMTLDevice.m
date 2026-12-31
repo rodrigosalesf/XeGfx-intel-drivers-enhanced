@@ -2106,7 +2106,6 @@ static NSMutableArray *nvmtl_hkeep_touch(NVMTLTexture *t);
 static void nvmtl_hkeep_arm(void)
 {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NVMTL_HKEEP_NS), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        __atomic_store_n(&g_hkeep_timer, 0, __ATOMIC_RELEASE);
         NSMutableArray *drop = nvmtl_hkeep_touch(nil);   // arms again while anything is kept
         (void)drop;                                       // released here, outside the lock
     });
@@ -2115,12 +2114,19 @@ static void nvmtl_hkeep_arm(void)
 // keep, for the caller to release once it holds no lock (a texture's dealloc destroys Vulkan objects).
 static NSMutableArray *nvmtl_hkeep_touch(NVMTLTexture *t)
 {
-    static int env = -1; if (env < 0) { const char *e = getenv("NVMTL_HOST_KEEP"); env = !e ? 2 : e[0] == '1'; }   // this process only: 1 on, 0 off
+    static int env;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("NVMTL_HOST_KEEP"); env = !e ? 2 : e[0] == '1';
+    });
     const BOOL on = env == 2 ? nvmtl_xe_on() : env;
-    if (!on && !__atomic_load_n(&g_hkeep_n, __ATOMIC_ACQUIRE)) return nil;
-    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (t && !on && !__atomic_load_n(&g_hkeep_n, __ATOMIC_ACQUIRE)) return nil;
     NSMutableArray *out = nil; BOOL arm = NO; uint64_t wraps = 0;
     os_unfair_lock_lock(&g_hkeep_lock);
+    // Order expiry with touches. Sampling before taking the lock can make
+    // a new entry look billions of seconds old in the unsigned subtraction.
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!t) g_hkeep_timer = 0;
     if (t && on) {
         if (!g_hkeep) g_hkeep = [NSMutableArray new];
         const NSUInteger i = [g_hkeep indexOfObjectIdenticalTo:t];
@@ -2148,7 +2154,7 @@ static NSMutableArray *nvmtl_hkeep_touch(NVMTLTexture *t)
 // </wtl>
 static char nvmtl_surface_cache_key;
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane { NVPROF(NVP2_WRAP);
-    NSMutableArray *drop = nil;   // <wtl> host keep: released after the lock, when this method returns </wtl>
+    __attribute__((objc_precise_lifetime)) NSMutableArray *drop = nil;   // destroy GPU resources outside @synchronized
     @synchronized(self) {
         NSMapTable *cache = objc_getAssociatedObject(self, &nvmtl_surface_cache_key);
         if (!cache) { cache = [NSMapTable strongToWeakObjectsMapTable];
@@ -2157,7 +2163,12 @@ static char nvmtl_surface_cache_key;
         // <wtl> the texture laid over the surface's pages: the new one itself, or the one a new view was made of
         if (surf && [(id)made isKindOfClass:[NVMTLTexture class]]) {
             NVMTLTexture *b = ((NVMTLTexture *)made)->_parent ?: (NVMTLTexture *)made;
-            if (b->_hostImg && b->_surf == surf) drop = nvmtl_hkeep_touch(b);
+            // Mach port lookups can return different wrappers of the same
+            // surface. Match the cache key. The backing retains its IOSurface
+            // for the whole comparison, so the ID cannot have been recycled.
+            if (b->_hostImg && b->_surf && b->_plane == plane &&
+                (b->_surf == surf || IOSurfaceGetID(b->_surf) == IOSurfaceGetID(surf)))
+                drop = nvmtl_hkeep_touch(b);
         }
         // </wtl>
         return made;

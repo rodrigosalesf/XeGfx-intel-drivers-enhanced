@@ -4,6 +4,10 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Keep recently used host images hot when a client reopens the same
+  IOSurface through a Mach port. Serialize cache aging with touches and
+  release evicted imports after leaving the device lock. The retention
+  time, memory budget and opt-out are unchanged.
 - Add an opt-in Acer 46A3 DDI B transmitter for manual 1080p60 colour
   bars and CPU-copied BGRA mirroring. Keep firmware, clock, panel and
   resource checks at admission and stop on loss of ownership. Tested on

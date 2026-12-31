@@ -73,6 +73,12 @@ every active pixel and padding byte after each completion. Run it serially
 on a stable system with the selected plugin. It does not replace the plugin
 in WindowServer or qualify a kernel wait path.
 
+The same client tests the 24-entry host image cache with its XeGfx default
+and with NVMTL_HOST_KEEP=0. It reopens a live surface through a Mach port,
+checks that a recent import survives eviction ahead of a cold one, and
+observes its later release with weak references. This measures reuse and
+the bound on the cache. Frame rate and energy require separate measurements.
+
 ### WindowServer surface ordering
 
 `--only xe_surface --require xe_surface` tests producer admission, repeated
