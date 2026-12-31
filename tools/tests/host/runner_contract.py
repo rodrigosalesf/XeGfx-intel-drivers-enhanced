@@ -78,6 +78,30 @@ class Contracts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 images.check_translator(ident, self.out, log)
 
+    def test_coreimage_handoff(self):
+        sys.path.insert(0, str(TOOLS / 'tests/gpu'))
+        self.addCleanup(sys.path.pop, 0)
+        from coreimage import evidence
+        log = 'pair 67 89\n' + ''.join(
+            f'frame={i} wrong=0 views=0 padding=0 control={int(i==8)}\n' for i in range(9))
+        log += ('PASS single producer\nCore Image frames=8 pixels=245760 padding=65536 intentional=1\n'
+                'PASS single system consumer\n')
+        direct = ''.join(f"surface {i} 240x128 pitch 1024 plane 0/0 at +0 -> an image in the surface's own pages\n"
+                         for i in [67, 89])
+        staged = ''.join(f'surface {i} 240x128 plane 0 -> a private image\n' for i in [67, 89])
+        ci = direct + 'pipeline key: kernel ci_colormatrix\n'
+        self.assertEqual(evidence(log, direct, ci, False)['pixels'], 245760)
+        self.assertTrue(evidence(log, staged, ci, True)['producer_private'])
+        for bad in (log.replace('control=1', 'control=0'), log.replace('views=0', 'views=3'),
+                    log.replace('frame=0', 'frame=1'), log.replace('89', '67'),
+                    log + 'is implemented in both', log + 'frame=9 wrong=123\n'):
+            with self.assertRaises(RuntimeError):
+                evidence(bad, direct, ci, False)
+        for writer, reader in [(direct, direct), (direct + staged, ci), (staged, ci),
+                               (direct.replace('67', '49'), ci), (direct, ci.replace('89', '1'))]:
+            with self.assertRaises(RuntimeError):
+                evidence(log, writer, reader, False)
+
     def test_hdmi_inventory_and_missing_execution(self):
         inventory = json.loads(self.cli('--list', '--only', 'xifb_hdmi', '--require', 'xifb_hdmi'))
         selected = [j for j in inventory['jobs'] if j['selected']]

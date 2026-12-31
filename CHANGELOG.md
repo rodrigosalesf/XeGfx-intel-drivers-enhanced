@@ -4,6 +4,8 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Test a GPU surface round trip through the system Core Image colour
+  matrix with the selected Metal producer in a separate process.
 - Preserve hot Metal surface imports when a single image exceeds the keep
   budget. Limit new retention under memory warnings and pause it under
   critical pressure until the system reports recovery.

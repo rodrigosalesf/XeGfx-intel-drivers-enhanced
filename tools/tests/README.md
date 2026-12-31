@@ -143,6 +143,26 @@ They verify bounds, expiry, callback failure and concurrent use without
 inducing pressure in other applications. The tests follow the memory pressure
 guidance in the macOS SDK's `dispatch/source.h`.
 
+### Core Image handoff
+
+`gpu_coreimage` runs a GPU writer and a Core Image consumer in separate
+processes. The writer uses `--provider` and `--translator`. The consumer
+requires the signed system XeGfx pair and obtains its device through
+`MTLCreateSystemDefaultDevice`. This split matters because creating a
+CIContext may also load the installed Metal plugin, duplicating Objective-C
+classes if the process already opened a different version explicitly.
+
+A private Mach channel carries two retained BGRA surfaces. After a compute
+write completes, Core Image swaps red and blue in sRGB and signals completion
+before the producer samples the returned texture on the GPU. The CPU then
+checks both views, an independent expected value and the row padding. The
+last frame includes a deliberate one-component change. Logs must establish
+the exact providers, translators and surface paths. The test covers host and
+private images on the producer, with a host import on the system side.
+This offscreen round trip uses explicit completion boundaries. It does not
+establish WindowServer composition, refresh rate or the installed behavior
+of a staged plugin.
+
 ### Video memory budget
 
 The `video_planes` host cases simulate reuse, import failure, fallback

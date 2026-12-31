@@ -145,6 +145,8 @@ def jobs(a, out):
         '-framework', 'CoreVideo', '-framework', 'CoreFoundation', '-framework', 'IOSurface',
         '-o', importer]), ('readback', [importer])], ('gpu', 'vk_include'))
     require = ('gpu', 'provider', 'translator')
+    yield Job('gpu_coreimage', 'gpu', [('pair', python + ['tools/tests/gpu/coreimage.py',
+              '--provider', a.provider, '--translator', a.translator, '--output', out / 'gpu_coreimage/run'])], require)
     yield Job('gpu_archive', 'gpu', [('roundtrip', python + ['tools/tests/gpu/archive.py',
               '--provider', a.provider, '--translator', a.translator, '--output', out / 'gpu_archive/run'])], require)
     for suite in ('events', 'residency', 'surface', 'air', 'icb'):
