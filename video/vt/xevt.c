@@ -160,6 +160,9 @@ static OSStatus output_picture(DState *s, int slot, int w, int h, CVPixelBufferR
 {
     const OSStatus failure=kVTVideoDecoderMalfunctionErr;
     if (w<=0 || h<=0 || w>4096 || h>4096) return kVTVideoDecoderBadDataErr;
+    // Seek preroll must update the codec reference pictures, but it needs
+    // no client buffer, import, readback, conversion or colour attachments.
+    if (!out) return noErr;
     CVPixelBufferRef pb=NULL;
     if (w!=s->w || h!=s->h) {
         // Reference scaling can change size without a new session.
@@ -441,7 +444,8 @@ static bool next_lenpfx(const uint8_t *p, size_t len, int nl, size_t *pos, const
 
 static OSStatus d_decodeFrame(VTVideoDecoderRef o, VTVideoDecoderFrame frame, CMSampleBufferRef sb, VTDecodeFrameFlags flags, VTDecodeInfoFlags *info)
 {
-    (void)flags;
+    // VTErrors.h: kVTDecodeFrame_DoNotOutputFrame requests a NULL image.
+    // Keep decoding and emitting completion (including failures) normally.
     DState *s = dstate(o);
     if (info) *info = 0;
     const double tA = nowms();
@@ -454,11 +458,12 @@ static OSStatus d_decodeFrame(VTVideoDecoderRef o, VTVideoDecoderFrame frame, CM
         if (s->tmpCap < len) { free(s->tmp); s->tmp = malloc(len); s->tmpCap = s->tmp ? len : 0; }
         if (!s->tmp || CMBlockBufferCopyDataBytes(bb, 0, len, s->tmp)) res = kVTVideoDecoderBadDataErr; else p = (char *)s->tmp;
     }
+    CVPixelBufferRef *target = flags & kVTDecodeFrame_DoNotOutputFrame ? NULL : &pb;
     int r = 0, got = 0;
     if (!res && (s->codec == kCMVideoCodecType_VP9 || is_hevc(s->codec) || is_av1(s->codec))) {
-        if (s->codec == kCMVideoCodecType_VP9) res = v9_decodeFrame(s, frame, (const uint8_t *)p, len, &pb, &got);
-        else if (is_av1(s->codec)) res = av_decodeFrame(s, (const uint8_t *)p, len, &pb, &got);
-        else res = hv_decodeFrame(s, (const uint8_t *)p, len, &pb, &got);
+        if (s->codec == kCMVideoCodecType_VP9) res = v9_decodeFrame(s, frame, (const uint8_t *)p, len, target, &got);
+        else if (is_av1(s->codec)) res = av_decodeFrame(s, (const uint8_t *)p, len, target, &got);
+        else res = hv_decodeFrame(s, (const uint8_t *)p, len, target, &got);
         if (got) s->frames++;
         if (!res && got) VTDecoderSessionEmitDecodedFrame(s->session, frame, res, 0, pb);
         else VTDecoderSessionEmitDecodedFrame(s->session, frame, res, !res ? kVTDecodeInfo_FrameDropped : 0, NULL);
@@ -481,7 +486,7 @@ static OSStatus d_decodeFrame(VTVideoDecoderRef o, VTVideoDecoderFrame frame, CM
         // completed pictures: normally one; only the newest is emitted
         while (xeh264dec_pop(&s->dec)) { if (got) xeh264dec_release(&s->dec, got - 1); got = s->dec.cur_surf + 1; }
     }
-    if (!res && got) res=output_picture(s,got-1,s->dec.cur_w,s->dec.cur_h,&pb);
+    if (!res && got) res=output_picture(s,got-1,s->dec.cur_w,s->dec.cur_h,target);
     if (got) { xeh264dec_release(&s->dec,got-1); s->frames++; }
     VTDecoderSessionEmitDecodedFrame(s->session,frame,res,!res && !got ? kVTDecodeInfo_FrameDropped : 0,res ? NULL : pb);
     if (pb) CVPixelBufferRelease(pb);

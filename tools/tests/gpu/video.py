@@ -107,6 +107,28 @@ def main():
             passed(name, f'{frames} IOSurface, {frames * direct} direct, ' + (
                 f"PQ/BT.2020, {frames} PTS, {len(summary['sampled_frames'])} P010 matches" if hdr else 'bit-exact'))
 
+        def preroll(name, tool, src, ref, frames, direct):
+            # Zero-based decode indices. No B frames in these fixtures.
+            rows = (root / ref).read_text().splitlines()
+            visible = rows[5:9] + rows[10:14] + rows[17:]
+            n = frames - 9
+            require(len(visible) == n, name + ' preroll reference')
+            expected = name + '.md5'
+            (root / expected).write_text('\n'.join(visible) + '\n')
+            txt = run(name, [exe / tool, src, expected], XEVIDEO_DIRECT=str(direct), XEVT_PREROLL='1')
+            require('xevt: decoder image ' + str(lib) + '\n' in txt and
+                    'preroll 9 empty callbacks\n' in txt, name + ' delivery')
+            if tool == 'xevtvp9dylib':
+                require(f'output {n} IOSurface' in txt and
+                        f'hw yes, {frames} samples, {n} pictures, {n} of {n} MD5 match, 0 errors' in txt, name)
+            else:
+                require('decoder: XeGfx registered, hardware yes' in txt and
+                        f'output {n} pictures, {n} IOSurface, 0 HDR10, 0 errors' in txt and
+                        f'{frames} samples, {n} pictures (reference {n}), {n} bit-exact, 0 different, 0 errors' in txt, name)
+            counts = re.findall(r'(\d+) frames, (\d+) errors; (\d+) direct copies in the process', txt)
+            require(counts == [(str(frames), '0', str(n * direct))], name + ' preroll copies: ' + str(counts))
+            passed(name, f'{frames} decoded, 9 hidden, {n} bit-exact, {n * direct} direct')
+
         def testsrc(size, count, fmt):
             return ['-f', 'lavfi', '-i', 'testsrc2=size=' + size + ':rate=30', '-frames:v', str(count), '-pix_fmt', fmt]
 
@@ -130,6 +152,7 @@ def main():
                 (root / (key + '.md5')).write_text('\n'.join(rows) + '\n')
                 for direct in (0, 1):
                     decode(f'{key}-{direct}', 'xevtvp9dylib', key + '.ivf', key + '.md5', 30, direct)
+                    preroll(f'preroll-{key}-{direct}', 'xevtvp9dylib', key + '.ivf', key + '.md5', 30, direct)
 
         ffmpeg('input', testsrc('1920x1080', 60, 'nv12') + ['-f', 'rawvideo', 'frame.nv12'])
         for codec, tag in [('h264', 'avc'), ('hevc', 'hevc')]:
@@ -146,6 +169,7 @@ def main():
             require('decoder: Apple, hardware no' in txt and '60 samples, 60 pictures, 0 errors' in txt, codec + ' reference')
             for direct in (0, 1):
                 decode(f'{codec}-{direct}', 'xevtmovdylib', codec + '.mp4', codec + '.md5', 60, direct)
+                preroll(f'preroll-{codec}-{direct}', 'xevtmovdylib', codec + '.mp4', codec + '.md5', 60, direct)
 
         hevc10('3840x2160', 12, 'pool.mp4')
         txt = run('hdr-pool', [exe / 'xevtmovdylib', 'pool.mp4', 'check'], XEVT_REQUIRE_HDR10='1',

@@ -156,6 +156,16 @@ limit is per decoder. The reported allocation sizes do not measure total
 wired memory or process footprint. The client retains all twelve pictures
 until it finishes decoding, regardless of decoder cache eviction.
 
+The media matrix also exercises seek preroll with
+`kVTDecodeFrame_DoNotOutputFrame` on H.264, HEVC, VP9 and AV1. Each client
+requests five hidden pictures, one hidden picture with an additional hint
+and a gap of three around a GOP boundary in the IVF fixtures. All nine must
+complete without an image or a drop. The remaining pixels must match an
+independently trimmed reference. The direct branch checks the exact number
+of transfers. The decoder must still consume every sample to preserve the
+reference pictures needed for inter prediction. This case checks preroll
+and resumption within a session, not a player's random-access behavior.
+
 The two synthetic HDR checks have no B frames and start at timestamp zero.
 The movie client checks every output timestamp against the exact 30 Hz clock.
 `gpu_video` compares all twelve visible P010 pictures to FFmpeg.

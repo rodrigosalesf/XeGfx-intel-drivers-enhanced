@@ -12,6 +12,8 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 - Recheck outstanding memory pressure after the power-management gate
   refuses reclaim. Limit retries to three and cancel if pressure clears.
   Only the experimental `xegfxreclaim=2` mode acts on pressure.
+- Skip output allocation and transfers for VideoToolbox pictures marked
+  `kVTDecodeFrame_DoNotOutputFrame` while preserving decoder reference state.
 - Reuse the video decoder's direct import when distinct Mach wrappers
   refer to the same live IOSurface at the same address and extent. Refresh
   its eviction order without charging the allocation more than once.

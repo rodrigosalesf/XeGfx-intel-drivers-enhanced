@@ -9,6 +9,7 @@
 #import <AVFoundation/AVFoundation.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <VideoToolbox/VideoToolbox.h>
+#include "xepreroll.h"
 #include <IOSurface/IOSurface.h>
 #include <dlfcn.h>
 #include <stdio.h>
@@ -47,8 +48,13 @@ static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &
 
 static void out_cb(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, CVImageBufferRef img, CMTime pts, CMTime dur)
 {
-    (void)ref; (void)src; (void)dur;
+    (void)ref; (void)dur;
     if (st) { gErrs++; fprintf(stderr, "frame error %d at %.3f\n", (int)st, CMTimeGetSeconds(pts)); return; }
+    if (src == &hiddenPicture) {
+        if (img || (fl & kVTDecodeInfo_FrameDropped)) ++gErrs;
+        ++hiddenCount;
+        return;
+    }
     if (!img) { if (!(fl & kVTDecodeInfo_FrameDropped)) gErrs++; return; }
     ++gN;
     const OSType pf = CVPixelBufferGetPixelFormatType(img);
@@ -142,13 +148,15 @@ int main(int argc, char **argv)
         VTSessionCopyProperty(ses, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &hw);
         printf("decoder: %s, hardware %s\n", mkref ? "Apple" : "XeGfx registered", hw == kCFBooleanTrue ? "yes" : "no");
         const bool hardware = hw == kCFBooleanTrue; if (hw) CFRelease(hw);
+        const bool preroll = getenv("XEVT_PREROLL") != NULL;
         int samples = 0; const double t0 = now_ms();
         const int limit = getenv("LIMIT") ? atoi(getenv("LIMIT")) : 0; const double c0 = cpu_ms();
         while (!limit || samples < limit) @autoreleasepool {
             CMSampleBufferRef sb = [out copyNextSampleBuffer];
             if (!sb) break;
             if (CMSampleBufferGetNumSamples(sb)) {
-                st = VTDecompressionSessionDecodeFrame(ses, sb, 0, NULL, NULL);
+                VTDecodeFrameFlags flags = preroll ? prerollFlags(samples) : 0;
+                st = VTDecompressionSessionDecodeFrame(ses, sb, flags, flags ? &hiddenPicture : NULL, NULL);
                 if (st) { fprintf(stderr, "DecodeFrame = %d at sample %d\n", (int)st, samples); gErrs++; }
                 samples++;
             }
@@ -157,6 +165,10 @@ int main(int argc, char **argv)
         if (rd.status==AVAssetReaderStatusFailed) ++gErrs;
         if (VTDecompressionSessionFinishDelayedFrames(ses)) ++gErrs;
         if (VTDecompressionSessionWaitForAsynchronousFrames(ses)) ++gErrs;
+        if (preroll) {
+            printf("preroll %d empty callbacks\n", hiddenCount);
+            if (hiddenCount != 9) ++gErrs;
+        }
         const double ms = now_ms() - t0, cpu = cpu_ms() - c0;
         if (holdPictures) {
             size_t bytes=0;

@@ -5,6 +5,7 @@
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
 #include <VideoToolbox/VideoToolbox.h>
+#include "xepreroll.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,8 +27,13 @@ static unsigned rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | 
 
 static void out_cb(void *ref, void *fref, OSStatus st, VTDecodeInfoFlags fl, CVImageBufferRef pb, CMTime pts, CMTime dur)
 {
-    (void)ref; (void)fref; (void)pts; (void)dur;
+    (void)ref; (void)pts; (void)dur;
     if (st) { ERRS++; return; }
+    if (fref == &hiddenPicture) {
+        if (pb || (fl & kVTDecodeInfo_FrameDropped)) ++ERRS;
+        ++hiddenCount;
+        return;
+    }
     if (!pb || (fl & kVTDecodeInfo_FrameDropped)) return;
     if (!CVPixelBufferIsPlanar(pb) || CVPixelBufferGetPlaneCount(pb) != 2 ||
         CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
@@ -115,6 +121,7 @@ int main(int argc, char **argv)
     OSStatus st = VTDecompressionSessionCreate(NULL, fmt, spec, NULL, &cb, &ses);
     if (st) { fprintf(stderr, "VTDecompressionSessionCreate = %d\n", (int)st); return 1; }
     CFBooleanRef hw = NULL; VTSessionCopyProperty(ses, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &hw);
+    const bool preroll = getenv("XEVT_PREROLL") != NULL;
     int samples = 0;
     for (size_t o = 32; o + 12 <= n; ) {
         const size_t sz = rd32(ivf + o); o += 12;
@@ -125,13 +132,18 @@ int main(int argc, char **argv)
         CMSampleTimingInfo ti = { CMTimeMake(1, 30), CMTimeMake(samples, 30), kCMTimeInvalid };
         CMSampleBufferCreateReady(NULL, bb, fmt, 1, 1, &ti, 1, &ssz, &sb);
         VTDecodeInfoFlags fl = 0;
-        st = VTDecompressionSessionDecodeFrame(ses, sb, 0, NULL, &fl);
+        VTDecodeFrameFlags flags = preroll ? prerollFlags(samples) : 0;
+        st = VTDecompressionSessionDecodeFrame(ses, sb, flags, flags ? &hiddenPicture : NULL, &fl);
         if (st) ERRS++;
         CFRelease(sb); CFRelease(bb);
         o += sz; samples++;
     }
     if (VTDecompressionSessionFinishDelayedFrames(ses)) ERRS++;
     if (VTDecompressionSessionWaitForAsynchronousFrames(ses)) ERRS++;
+    if (preroll) {
+        printf("preroll %d empty callbacks\n", hiddenCount);
+        if (hiddenCount != 9) ++ERRS;
+    }
     printf("output %d IOSurface\n", SURFACES);
     printf("%s: hw %s, %d samples, %d pictures, %d of %d MD5 match, %d errors\n", argv[1], hw == kCFBooleanTrue ? "yes" : "no",
            samples, SHOWN, SHOWN - BAD, NWANT, ERRS);
