@@ -252,10 +252,13 @@ bytes stay identical for all six processes. No installed file is replaced.
 
 `--require gpu_tile` covers the opt-in `NVMTL_TILE_SHADING=1` path and
 the default refusal. It builds a tile pipeline synchronously and via its
-completion handler. An implicit RGBA8 imageblock must see the initial
-red clear, a later load and two dispatches in a single pass. Check every
-pixel after 16 by 16 and 32 by 32 tile execution. The implementation
-uses compute between render segments, without native tile memory.
+completion handler. An implicit imageblock must see a red clear, a
+later load and two dispatches in one pass. Check RGBA8 and BGRA8 pixels
+with and without public shader write usage, 16 and 32 wide RGBA tiles,
+and two queues sharing a private BGRA texture. The consumer commit must
+return before the producer signals. Check rejection of texture views,
+mip levels, sample and format mismatches and IOSurface attachments.
+This path uses compute between render segments, without native tile memory.
 The interface is specified in Apple's [Metal Shading Language
 Specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf).
 

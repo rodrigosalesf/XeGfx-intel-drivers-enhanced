@@ -4286,23 +4286,72 @@ static void nvmtl_tile_ignored(const char *what) { static _Atomic unsigned n; if
     if (!_tileAs) _tileAs = [NSMutableDictionary new];
     if (a) _tileAs[@(i)] = a; else [_tileAs removeObjectForKey:@(i)];
 }
+// A temporary belongs to this encoder. Two command queues must never
+// overwrite a shared scratch image. Binding retains it through completion,
+// and a long-lived source texture cannot pin it between frames.
+- (NVMTLTexture *)nvmtlTileColorAt:(unsigned)i {
+    NVMTLTexture *t=_colTex[i];
+    if (t->_fmt!=MTLPixelFormatBGRA8Unorm && t->_fmt!=MTLPixelFormatRGBA8Unorm) return t;
+    nvk_image *im=[t nvi];
+    if (!im || !im->img || t->_parent || im->mtl_type!=2 || im->layers>1 || im->mips>1 ||
+        im->samples>1 || im->sparse || t->_surf || im->sysmem || t->_fbo ||
+        _pass.col_level[i] || _pass.col_layer[i] || _pass.res[i] || _pass.layers>1) return nil;
+    if (t->_fmt==MTLPixelFormatRGBA8Unorm && t->_stex) return t;
+    NVMTLTexture *image=_tileCopies[@(i)];
+    if (image) return image;
+    if (!nvmtl_vk_tile_rgba_transfer(im->fmt)) return nil;
+    MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        width:im->w height:im->h mipmapped:NO];
+    d.storageMode=MTLStorageModePrivate;
+    d.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;
+    image=(NVMTLTexture *)[(id<MTLDevice>)gNVMTLMainDevice newTextureWithDescriptor:d];
+    if (!image || !image->_stex) return nil;
+    if (!_tileCopies) _tileCopies=[NSMutableDictionary new];
+    _tileCopies[@(i)]=image;
+    nvmtl_retain_resource(_cb,image);
+    nvmtl_retain_resource(_cb,t);
+    return image;
+}
+static int nvmtl_tile_transfer(NVMTLCommandBuffer *cb,NVMTLTexture *from,NVMTLTexture *to) {
+    nvk_image *a=[from nvi], *b=[to nvi];
+    return a->fmt==b->fmt ? nvmtl_vk_cmd_copy_image_sub(&cb->_c,a,0,0,0,0,b,0,0,0,0,a->w,a->h)
+                          : nvmtl_vk_cmd_blit_image_2d(&cb->_c,a,b,a->w,a->h);
+}
+- (void)nvmtlTileError:(NSString *)message {
+    _refused=YES;
+    [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
+        code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:message}]];
+}
 // A tile function runs as a compute kernel between two render-pass segments (translator/src/native/tile_imageblock.rs): the pass so far
 // is ended with every attachment kept, one threadgroup per tile runs over the render area with the colour attachments bound as storage
 // images (the compute encoder's storage twins copy them in and out), and the pass resumes with those attachments loaded.
 - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
     if (!nvmtl_tile_on()) { nvmtl_tile_ignored("dispatchThreadsPerTile"); return; }
     NVMTLRenderPipelineState *tp = _tilePs;
-    if (!tp) { nvmtl_tile_ignored("dispatchThreadsPerTile with no tile pipeline set"); return; }
+    if (_refused || !_cb) return;
+    if (!tp) { [self nvmtlTileError:@"Tile dispatch requires a tile pipeline"]; return; }
     const uint32_t tw = _tileW ? _tileW : 32, th = _tileH ? _tileH : 32, w = _pass.w, h = _pass.h;
-    if (!w || !h || threadsPerTile.width * threadsPerTile.height * threadsPerTile.depth > 1024) { nvlog("dispatchThreadsPerTile: %ux%u area / %lu threads per tile - REFUSED", w, h, (unsigned long)(threadsPerTile.width * threadsPerTile.height * threadsPerTile.depth)); return; }
-    NSString *why = nil; id<MTLComputePipelineState> cps = nvmtl_tile_compute_pipeline(tp, tw, th, &why);   // for the sample count the pipeline was made with
-    if (!cps) { nvlog("dispatchThreadsPerTile: %s", why.UTF8String); return; }
+    if (!w || !h || !threadsPerTile.width || !threadsPerTile.height || !threadsPerTile.depth ||
+        threadsPerTile.width>1024 || threadsPerTile.height>1024 || threadsPerTile.depth>1024 ||
+        threadsPerTile.width*threadsPerTile.height*threadsPerTile.depth>1024) {
+        [self nvmtlTileError:@"Invalid tile dispatch dimensions"]; return;
+    }
+    NSString *why=nil;
+    id<MTLComputePipelineState> cps=nvmtl_tile_compute_pipeline(tp,tw,th,&why);
+    if (!cps) { [self nvmtlTileError:why ?: @"Failed to build tile kernel"]; return; }
     uint32_t keep = 0;
+    NVMTLTexture *colors[NVMTL_NCOL]={nil};
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
-        if (!_colTex[i]) continue;
-        const uint32_t as = _colTex[i]->_i.samples > 1 ? _colTex[i]->_i.samples : 1u;
-        if (as != tp->_tileSamples || (as > 1 ? _colTex[i]->_i.mtl_type != 4 : _colTex[i]->_i.mtl_type != 2)) {
-            nvlog("dispatchThreadsPerTile: attachment %u has %u sample(s) and the tile pipeline was made for %u, or it is not a plain 2D texture - REFUSED", i, as, tp->_tileSamples); return; }
+        if (!_colTex[i] && tp->_tileFormats[i]==MTLPixelFormatInvalid) continue;
+        if (!_colTex[i] || tp->_tileFormats[i]!=_colTex[i]->_fmt || _colTex[i]->_parent) {
+            [self nvmtlTileError:@"Tile attachment format or view is incompatible"]; return;
+        }
+        const uint32_t as=_colTex[i]->_i.samples ?: 1u;
+        if (as!=tp->_tileSamples || _colTex[i]->_i.mtl_type!=(as>1 ? 4u : 2u)) {
+            [self nvmtlTileError:@"Tile sample count or attachment type is incompatible"]; return;
+        }
+        colors[i]=[self nvmtlTileColorAt:i];
+        if (!colors[i]) { [self nvmtlTileError:@"Unsupported tile color attachment"]; return; }
         keep |= NVMTL_LOAD_COLOUR(i);
     }
     if (_pass.ds) keep |= NVMTL_LOAD_DEPTH | (_ps && _ps->_p.has_stencil ? NVMTL_LOAD_STENCIL : 0u);
@@ -4321,18 +4370,16 @@ static void nvmtl_tile_ignored(const char *what) { static _Atomic unsigned n; if
             rc=nvmtl_vk_cmd_clear_image(&_cb->_c,_pass.col[0],_pass.clear[0]);
         else if (kind==2)
             rc=nvmtl_vk_cmd_empty_pass(&_cb->_c,&_pass);
-        if (rc) {
-            _refused=YES;
-            [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
-                code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:
-                @"Failed to initialize the tile render pass"}]];
-            return;
-        }
+        if (rc) { [self nvmtlTileError:@"Failed to initialize the tile render pass"]; return; }
     }
     _pass.load |= keep; _load |= keep;
+    for (uint32_t i=0;i<NVMTL_NCOL;i++) if (colors[i]!=_colTex[i] && nvmtl_tile_transfer(_cb,_colTex[i],colors[i])) {
+        [self nvmtlTileError:@"Tile color transfer failed before dispatch"]; return;
+    }
     NVMTLComputeCommandEncoder *ce = (NVMTLComputeCommandEncoder *)[_cb computeCommandEncoder];
+    if (!ce) { [self nvmtlTileError:@"Missing tile compute encoder"]; return; }
     [ce setComputePipelineState:cps];
-    for (uint32_t i = 0; i < NVMTL_NCOL; i++) if (_colTex[i]) [ce setTexture:_colTex[i] atIndex:NVMTL_TILE_TEXTURE_BASE + i];
+    for (uint32_t i = 0; i < NVMTL_NCOL; i++) if (colors[i]) [ce setTexture:colors[i] atIndex:NVMTL_TILE_TEXTURE_BASE + i];
     for (NSNumber *k in _tileByt) { NSData *d = _tileByt[k]; [ce setBytes:d.bytes length:d.length atIndex:k.unsignedLongValue]; }
     for (NSNumber *k in _tileBuf) { NSArray *e = _tileBuf[k]; [ce setBuffer:e[0] offset:[e[1] unsignedLongValue] atIndex:k.unsignedLongValue]; }
     for (NSNumber *k in _tileTex) [ce setTexture:_tileTex[k] atIndex:k.unsignedLongValue];
@@ -4343,6 +4390,9 @@ static void nvmtl_tile_ignored(const char *what) { static _Atomic unsigned n; if
     for (NSNumber *k in _tileAs) [ce setAccelerationStructure:_tileAs[k] atBufferIndex:k.unsignedLongValue];
     [ce dispatchThreadgroups:MTLSizeMake((w + tw - 1) / tw, (h + th - 1) / th, 1) threadsPerThreadgroup:threadsPerTile];
     [ce endEncoding];
+    for (uint32_t i=0;i<NVMTL_NCOL;i++) if (colors[i]!=_colTex[i] && nvmtl_tile_transfer(_cb,colors[i],_colTex[i])) {
+        [self nvmtlTileError:@"Tile color transfer failed after dispatch"]; return;
+    }
     if (_ps) [self setRenderPipelineState:_ps];   // the pass resumes with the attachments loaded
     nvlog("dispatchThreadsPerTile: %ux%u area, %ux%u tiles, %lu threads per tile", w, h, tw, th, (unsigned long)(threadsPerTile.width * threadsPerTile.height));
 }
@@ -8648,6 +8698,17 @@ static void nvmtl_ca_periodic_count(uint64_t ns) {
     if (nvmtl_cbt_on() && !_cbtCommit) _cbtCommit = nvmtl_cbt_now();
     const BOOL readBack = nvmtl_ws_read_back(self);   // before the submit: completion clears the parts
     const BOOL bare = !surf && !_sawSurf && !_present && !_presentations.count && nvmtl_xe_app_wait();   // <wtl/>
+    // A private render pass can wait for a signal that the caller will
+    // submit on another queue after commit returns. Keep the event in the
+    // worker's ordering, but do not block that caller on GPU completion.
+    // Check before submission can retire the parts. Surface, presentation
+    // and WindowServer handoffs still use their existing waits.
+    BOOL deferred = NO;
+    if (bare && (_xeKinds & 4)) for (NVMTLSubmissionPart *p in _parts) {
+        if (![p isKindOfClass:[NVMTLSubmissionPart class]] || !p->waitEvent) continue;
+        if ([p->waitEvent respondsToSelector:@selector(signaledValue)] &&
+            [(id<MTLSharedEvent>)p->waitEvent signaledValue] < p->value) { deferred = YES; break; }
+    }
     if (nvmtl_xe_app_wait()) atomic_fetch_add(&gCommits, 1);   // <wtl/>
     nvmtl_rw_wait(self); const BOOL left = nvmtl_rw_leave(self);   // <wtl> WindowServer may wait for this app's window instead (xg_readerwait.h) </wtl>
     [self nvmtlSubmitWithEvents];
@@ -8655,7 +8716,7 @@ static void nvmtl_ca_periodic_count(uint64_t ns) {
         (void)nvmtl_ws_execution_ready(self, .1);
     if (nvmtl_xe_app_wait() && !left && (surf || (_xeKinds & 4)))
           { if (!bare) [self nvmtlWaitExecuted];   // <wtl>
-            else if (nvmtl_bare_nowait()) nvmtl_bare_count(0);
+            else if (deferred || nvmtl_bare_nowait()) nvmtl_bare_count(0);
             else { const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); [self nvmtlWaitExecuted]; nvmtl_bare_count(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0); } }   // </wtl> not waitUntilCompleted: an app may hold a lock around commit that its own handler takes (Roblox, issue 33)
     // NVMTL_DEBUG_WAIT_EACH=1: every command buffer is waited for and its completion traced, so a GPU hang is pinned to
     // the command buffer (and the debug groups traced before it) that never finished. A diagnostic: it serialises the app.

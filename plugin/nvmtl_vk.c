@@ -2356,6 +2356,22 @@ int nvmtl_vk_format_is_storage(uint32_t vkfmt)
     VkFormatProperties fpz; memset(&fpz, 0, sizeof fpz); fp(g_pdev, (VkFormat)vkfmt, &fpz);
     return (fpz.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
 }
+// A color attachment need not itself be usable as a typed storage image.
+// Probe both transfer directions before recording a BGRA <-> RGBA blit.
+int nvmtl_vk_tile_rgba_transfer(uint32_t fmt)
+{
+    if (nvmtl_vk_init() || (fmt!=VK_FORMAT_R8G8B8A8_UNORM && fmt!=VK_FORMAT_B8G8R8A8_UNORM)) return 0;
+    PFN_vkGetPhysicalDeviceFormatProperties props=(PFN_vkGetPhysicalDeviceFormatProperties)
+        pvkGetInstanceProcAddr(g_inst,"vkGetPhysicalDeviceFormatProperties");
+    if (!props) return 0;
+    VkFormatProperties rgba={0}, src={0};
+    props(g_pdev,VK_FORMAT_R8G8B8A8_UNORM,&rgba);
+    if (!(rgba.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) return 0;
+    if (fmt==VK_FORMAT_R8G8B8A8_UNORM) return 1;
+    props(g_pdev,(VkFormat)fmt,&src);
+    const VkFormatFeatureFlags both=VK_FORMAT_FEATURE_BLIT_SRC_BIT|VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    return (src.optimalTilingFeatures & rgba.optimalTilingFeatures & both)==both;
+}
 static int nvmtl_vk_cube_compat(uint32_t mtl_type, uint32_t w, uint32_t h, uint32_t layers)
 { return mtl_type == 3 && w == h && w <= 0x8000 && layers >= 6; }
 static uint32_t nvmtl_vk_srgb_pair(uint32_t f)

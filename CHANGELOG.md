@@ -4,6 +4,11 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Keep private render commits with an outstanding event wait from blocking
+  a later signal on a second queue. Preserve surface and presentation waits.
+- Handle private BGRA8 and render-only RGBA8 color in the opt-in tile path.
+  Confine conversion storage to one encoder, keep it through completion and
+  report unsupported attachment combinations on the command buffer.
 - Return the actual asynchronous tile pipeline, initialize the first color
   attachment before its first imageblock read, and preserve it on later
   dispatches. Tile shading remains experimental and disabled by default.

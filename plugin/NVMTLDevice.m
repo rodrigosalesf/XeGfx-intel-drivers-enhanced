@@ -1917,13 +1917,28 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
     const BOOL rbSwap = nvmtl_bgr10_storage_remap(d, &vkf);
     int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
+    // Tile kernels use a storage image internally. Ask for that usage at
+    // allocation time only on eligible private targets in the opt-in path.
+    // Keep the public Metal usage flags exactly as the application set them.
+    const BOOL tileStorage=!wantStex && (d.usage & MTLTextureUsageRenderTarget) &&
+        d.pixelFormat==MTLPixelFormatRGBA8Unorm && d.storageMode==MTLStorageModePrivate &&
+        d.textureType==MTLTextureType2D && d.mipmapLevelCount==1 && d.sampleCount==1 &&
+        !t->_fbo && nvmtl_tile_on() && nvmtl_vk_tile_rgba_transfer(vkf);
     if (d.textureType == MTLTextureType2DMultisample || d.textureType == MTLTextureType2DMultisampleArray) {
         if (d.mipmapLevelCount != 1 || d.depth != 1) { nvlog("newTextureWithDescriptor: invalid multisample color descriptor"); return nil; }
         if (wantStex) { static _Atomic unsigned long msw; const unsigned long k = atomic_fetch_add(&msw, 1) + 1;
             if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: %lu multisample texture(s) asked for ShaderWrite - created like Apple (M1/D300 create them); no storage view", k); }
         if (nvmtl_vk_image_create_ms_full((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)d.sampleCount, (uint32_t)d.textureType, (uint32_t)d.arrayLength, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
     } else
-    if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
+    {
+        const uint32_t layers=nvmtl_vk_layers_for_desc((uint32_t)d.textureType,(uint32_t)d.arrayLength,(uint32_t)d.depth);
+        const int rc=nvmtl_vk_image_create_typed((uint32_t)d.width,(uint32_t)d.height,vkf,bpp,a8,
+            (uint32_t)d.mipmapLevelCount,wantStex || tileStorage,(uint32_t)d.textureType,layers,&t->_i);
+        if (rc && (!tileStorage || nvmtl_vk_image_create_typed((uint32_t)d.width,(uint32_t)d.height,
+            vkf,bpp,a8,1,0,MTLTextureType2D,1,&t->_i))) {
+            nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil;
+        }
+    }
     nvmtl_alloc_ok();
     t->_q = nvmtl_device_queue();
     t->_stex = t->_i.storage == 1;
@@ -3004,7 +3019,11 @@ static NSOperationQueue *nvmtl_pipeline_compile_queue(void) {
 }
 // Opt-in tile shading lowers implicit imageblocks to color attachments
 // and splits the pass around a compute dispatch. Keep refusal by default.
-int nvmtl_tile_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_TILE_SHADING"); on = e && e[0] == '1'; } return on; }
+int nvmtl_tile_on(void) {
+    static int on; static dispatch_once_t once;
+    dispatch_once(&once, ^{ const char *e=getenv("NVMTL_TILE_SHADING"); on=e && e[0]=='1'; });
+    return on;
+}
 NSString *nvmtl_tile_rewrite(NSString *ll, uint32_t tw, uint32_t th, uint32_t samples, NSString **err);
 NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *idx, const uint32_t *sizes, const uint8_t *const *payloads, size_t n, NSString **err);
 // The tile function rewritten for one tile size and built as a compute pipeline (cached on the tile pipeline per size).
@@ -3049,6 +3068,7 @@ static NSString *nvmtl_tile_refusal(MTLTileRenderPipelineDescriptor *d) {
     if (nvmtl_tile_on() && [(id)d.tileFunction isKindOfClass:[NVMTLFunction class]] && ((NVMTLFunction *)d.tileFunction)->_air.length) {
         NVMTLFunction *tf = (NVMTLFunction *)d.tileFunction;
         NVMTLRenderPipelineState *tp = [NVMTLRenderPipelineState new]; tp->_tileFn = tf;
+        for (unsigned i=0;i<NVMTL_NCOL;i++) tp->_tileFormats[i]=d.colorAttachments[i].pixelFormat;
         tp->_tileSamples = d.rasterSampleCount > 1 ? (uint32_t)d.rasterSampleCount : 1u;
         if (tp->_tileSamples > 1 && !nvmtl_vk_ms_storage_ok()) return nvmtl_fail(err, @"tile render pipeline: REFUSED - a multisampled tile pipeline needs shaderStorageImageMultisample, which this device does not offer");
         NSString *w = nil;   // translate once now (32x32 tiles) so a function that cannot be carried is refused here, with the reason
