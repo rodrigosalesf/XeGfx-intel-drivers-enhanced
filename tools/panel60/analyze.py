@@ -13,6 +13,13 @@ def require(condition, reason):
         raise ValueError(reason)
 
 
+def timestamp_ns(s):
+    # pace prints seconds to nine decimal places. A float subtraction at
+    # long uptimes can turn an exact 16.670000 ms into an over-budget gap.
+    require(re.fullmatch(r'(?:0|[0-9]+[.][0-9]{9})', s), 'bad timestamp')
+    return int(s.replace('.', ''))
+
+
 def stats(values):
     if not values:
         return None
@@ -57,28 +64,30 @@ def parse(text):
     require(active == '1' and 0 < int(checks)*.95 <= int(visible) <= int(checks), 'not sufficiently visible')
     frames = [r for r in rows if r[0] == 'frame']
     require(len(frames) == warm+count, 'truncated run')
-    last_tick = 0
+    last_tick = last_request = 0
     for i, row in enumerate(frames):
         require(len(row) == 10 and int(row[1]) == i and int(row[2]) > last_tick, 'frame index/tick')
         require(0 <= int(row[4]) <= int(row[5]) and row[6] in ('0','1','2') and
-                int(row[7]) >= 0 and all(math.isfinite(float(x)) and float(x) >= 0 for x in row[8:]), 'bad sample')
-        require(int(row[3]) >= 0 and float(row[9]) > 0 and
-                (not i or float(row[9]) > float(frames[i-1][9])), 'request order')
-        require((int(row[7]) > 0 or not float(row[8])) and
-                (not float(row[8]) or float(row[8]) >= float(row[9])), 'presentation clock')
+                int(row[7]) >= 0 and int(row[3]) >= 0, 'bad sample')
+        row[8], row[9] = timestamp_ns(row[8]), timestamp_ns(row[9])
+        require(row[9] > last_request, 'request order')
+        require((int(row[7]) > 0 or not row[8]) and
+                (not row[8] or row[8] >= row[9]), 'presentation clock')
+        last_request = row[9]
         last_tick = int(row[2])
 
     def valid(row):
-        return row[7] == '1' and float(row[8]) > 0
+        return row[7] == '1' and row[8] > 0
 
     observed = frames[warm:]
-    shown = [float(r[8]) for r in observed if valid(r)]
+    shown = [r[8] for r in observed if valid(r)]
     completed = sum(r[6] == '1' for r in observed)
     require(one('measured', 6) == ['measured',str(count),'completed',str(completed),'presented',str(len(shown))],
             'summary mismatch')
     # Span zero callbacks rather than silently turning them into t=0.
     # A gap including a skipped drawable is counted just once.
-    gaps = [1000*(b-a) for a, b in zip(shown, shown[1:])]
+    gaps_ns = [b-a for a, b in zip(shown, shown[1:])]
+    gaps = [n / 1e6 for n in gaps_ns]
     require(gaps and min(gaps) > 0, 'no monotonic presentation series')
     missed = [v > period*1.5 for v in gaps]
     streak = longest = 0
@@ -104,16 +113,17 @@ def parse(text):
                 visible_checks=int(visible), checks=int(checks), period_ms=round(period,6),
                 warm=warm, warm_unconfirmed=sum(not valid(r) for r in frames[:warm]),
                 requested=count, completed=completed, presented=len(shown), intervals=len(gaps),
-                unconfirmed=count-len(shown), fps=round(1000*len(gaps)/sum(gaps),4),
+                unconfirmed=count-len(shown), fps=round(1e9*len(gaps_ns)/sum(gaps_ns),4),
                 skipped_ticks=int(observed[-1][2])-int(observed[0][2])-count+1,
-                pacing_ms=stats(gaps), over_16_67=sum(x>16.67 for x in gaps),
+                pacing_ms=stats(gaps), over_16_67=sum(n > 16_670_000 for n in gaps_ns),
+                exact_16_67=sum(n == 16_670_000 for n in gaps_ns),
                 within_10pc=sum(.9*period<=x<=1.1*period for x in gaps),
                 under_half=sum(x<.5*period for x in gaps), long_gaps=sum(missed),
                 longest_streak=longest, two_cycles=sum(1.5*period < x <= 2.5*period for x in gaps),
                 three_plus=sum(x>2.5*period for x in gaps),
                 acquire_ms=stats([int(r[4])/1e6 for r in observed]),
                 through_commit_ms=stats([int(r[5])/1e6 for r in observed]),
-                request_to_screen_ms=stats([(float(r[8])-float(r[9]))*1000 for r in observed if valid(r)]),
+                request_to_screen_ms=stats([(r[8]-r[9])/1e6 for r in observed if valid(r)]),
                 desktop=desktop, composition=composition)
 
 

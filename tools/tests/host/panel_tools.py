@@ -91,8 +91,34 @@ class PanelTests(unittest.TestCase):
                 analyze.parse(src.replace(expected,bad))
         material = src.replace('glassresize','resize').replace('composition glass','composition material')
         self.assertEqual(analyze.parse(material)['composition']['effect'], 'material')
-        still = src.replace('glassresize','glass').replace('resize 1','resize 0').replace('280','0')
-        self.assertFalse(analyze.parse(still.replace('544','640'))['composition']['resize'])
+        still = src.replace('glassresize','glass').replace('resize 1','resize 0').replace('changes 280','changes 0')
+        self.assertFalse(analyze.parse(still.replace('width_min 544','width_min 640'))['composition']['resize'])
+
+    def test_exact_deadline_at_long_uptime(self):
+        def stamp(ns):
+            return f'{ns // 10**9}.{ns % 10**9:09d}'
+
+        # Exact 16.670000 ms, using a plausible monotonic clock far from zero.
+        lines = fixture().splitlines()
+        for i in range(270):
+            when = 12_000 * 10**9 + i * 16_670_000
+            row = lines[5+i].split()
+            row[8:] = [stamp(when), stamp(when - 10_000_000)]
+            lines[5+i] = ' '.join(row)
+        result = analyze.parse('\n'.join(lines))
+        self.assertEqual(result['over_16_67'], 0)
+        self.assertEqual(result['exact_16_67'], 239)
+        self.assertEqual(result['request_to_screen_ms']['max'], 10)
+        row[8] = stamp(when + 1)
+        lines[-3] = ' '.join(row)
+        result = analyze.parse('\n'.join(lines))
+        self.assertEqual(result['over_16_67'], 1)
+        self.assertEqual(result['exact_16_67'], 238)
+        self.assertEqual(result['pacing_ms']['max'], 16.670001)
+        row[8] += '1'
+        lines[-3] = ' '.join(row)
+        with self.assertRaises(ValueError):
+            analyze.parse('\n'.join(lines))
 
     def test_one_missed_period(self):
         r=analyze.parse(fixture())
