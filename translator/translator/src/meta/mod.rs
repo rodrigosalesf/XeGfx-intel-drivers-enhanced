@@ -1305,6 +1305,23 @@ fn marker_operands(body: &str, marker: &str) -> Vec<Option<LocationOperand>> {
         .collect()
 }
 
+// A shared SPIR-V module cannot change its descriptor layout or output
+// locations when its constants are patched. Use concrete AIR variants.
+pub(crate) fn has_variant_interface(ll: &str) -> bool {
+    ll.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with('!')
+            && (line.contains("!\"air.function_constant\"")
+                || (line.contains('@')
+                    && ["air.location_index", "air.render_target"].iter().any(|marker| {
+                        marker_operands(line, marker)
+                            .iter()
+                            .take(2)
+                            .any(|op| matches!(op, Some(LocationOperand::Global(_))))
+                    })))
+    })
+}
+
 pub(crate) fn location_operands(body: &str) -> Option<LocationOperands> {
     let mut operands = marker_operands(body, "air.location_index").into_iter();
     Some(LocationOperands {

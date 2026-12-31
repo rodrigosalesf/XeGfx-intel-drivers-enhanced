@@ -730,7 +730,13 @@ pub extern "C" fn nvmtl_translate_spec(
         Ok(v) => v,
         Err(e) => { set_err(&format!("visible function reference: {e}")); return -1; }
     };
-    let spv = match translate_one(closed.as_str(), st) { Ok(v) => v, Err(e) => { set_err(&e); return -1; } };
+    let result = on_large_stack(TRANSLATE_STACK_BYTES, || {
+        metal2vulkan::with_symbolic_function_constants(&closed, || translate_one_here(&closed, st))
+    });
+    let spv = match result {
+        Ok(Ok(v)) => v,
+        Err(e) | Ok(Err(e)) => { set_err(&e); return -1; }
+    };
     let (spv, entries) = match metal2vulkan::specialize_function_constants_as_spec_ids(&spv) {
         Ok(v) => v,
         Err(e) => { set_err(&e); return -1; }

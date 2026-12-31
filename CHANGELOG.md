@@ -4,6 +4,10 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Keep the values of function constants live until specialization in
+  the optional shared-module path. Fall back to individual variants
+  for interfaces controlled by function constants. Verify a second
+  process can specialize the shared modules from disk.
 - Lower Apple AIR integer texture atomics with a spatial offset and a
   separate array layer. Exercise signed and unsigned images on Metal,
   including atomics, function constants and subgroup arithmetic.

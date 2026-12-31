@@ -42,9 +42,11 @@ python3 -IB tools/test.py --cargo --only 'rust_*' --require 'rust_*'
 ```
 
 Add `--require gpu_air` to verify integer texture and buffer atomics, SIMD
-and quad operations, and two function-constant values on the selected
-provider. The client checks per-lane values and unordered atomic tickets
-on the GPU. The runner checks each shader cache footer, validates the
+and quad operations, and five sets of function constants on the selected
+provider. Repeat the scalar, vector and optional boolean cases with
+`NVMTL_FC_SPEC=1` and in a fresh process given only the two unspecialized
+modules on disk. Fail on fallback, a rebuild or incorrect values. The client
+checks per-lane values and unordered atomic tickets on the GPU. The runner checks each shader cache footer, validates the
 compute modules with `spirv-val --target-env vulkan1.3`, and checks the
 operations with `spirv-dis`. Both utilities must be on PATH.
 

@@ -1924,6 +1924,34 @@ pub(crate) fn raw_buffers_first_on() -> bool {
     RAW_BUFFERS_FIRST.with(|c| c.get())
 }
 
+thread_local! {
+    static SYMBOLIC_FC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Translate a module whose function constants will be patched *after* emission.
+/// Enter on the translation thread, outside the per-translation parse cache.
+/// A cached parse already includes the static initializer's foldable values.
+pub fn with_symbolic_function_constants<T>(
+    ll: &str,
+    translate: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    if native::ir::parse_cache::is_active() || SYMBOLIC_FC.with(|flag| flag.get()) {
+        return Err("a symbolic translation requires its own parse scope".into());
+    }
+    if meta::has_variant_interface(ll) {
+        return Err("function constants affect the shader interface; translate each variant".into());
+    }
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SYMBOLIC_FC.with(|flag| flag.set(false));
+        }
+    }
+    let _restore = Restore;
+    SYMBOLIC_FC.with(|flag| flag.set(true));
+    translate()
+}
+
 /// Runs one translation `f` with a parse cache: each text it parses more than once (the module as written, then again by
 /// every construction tier and by reflection) is parsed once on this thread and handed out as a clone. Emptied when `f`
 /// returns, so nothing parsed in one translation reaches the next.

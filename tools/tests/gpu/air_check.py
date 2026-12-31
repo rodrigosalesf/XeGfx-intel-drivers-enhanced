@@ -30,7 +30,17 @@ def unpack(path):
     return data, table // 20
 
 
-def validate_air(home):
+def seed_specialization(source, destination):
+    # Supply only the unspecialized modules to a new process. A cached
+    # concrete shader could hide a broken table or disk reload.
+    cache = destination / 'spvcache'
+    cache.mkdir(mode=0o700)
+    for path in (source / 'spvcache').glob('*.kernel.*.c3.spv'):
+        if unpack(path)[1]:
+            (cache / path.name).write_bytes(path.read_bytes())
+
+
+def validate_air(home, *, builds=None):
     cache = home / 'spvcache'
     modules = []
     ops = set()
@@ -54,7 +64,19 @@ def validate_air(home):
     if expected - ops:
         raise ValueError('missing instructions: ' + ', '.join(sorted(expected - ops)))
     spec = [m for m in modules if m['constants']]
-    if spec or len([m for m in modules if m['stage'] == 'fc1']) != 2:
-        raise ValueError('expected two function-constant variants')
+    variants = [m for m in modules if m['stage'] == 'fc1']
+    if len(variants) != 5 or len({m['sha256'] for m in variants}) != 5:
+        raise ValueError('expected five distinct function-constant variants')
+    if builds is None:
+        if spec:
+            raise ValueError('unexpected shared specialization module')
+    else:
+        if sorted(m['constants'] for m in spec) != [1, 4] or any(
+                'OpSpecConstant' not in m['instructions'] for m in spec):
+            raise ValueError('missing scalar, vector or optional function constant')
+        log = (home / 'driver.log').read_text(errors='replace')
+        if ('NVMTL_FC_SPEC=1' not in log or 'one-module path declined' in log or
+                log.count('fc spec: made the one module') != builds):
+            raise ValueError('unexpected specialization build, fallback or cache miss')
     (home / 'modules.json').write_text(json.dumps(modules, sort_keys=True, indent=2) + '\n')
-    print('PASS spirv-val Vulkan 1.3', len(modules), 'modules', flush=True)
+    print('PASS spirv-val Vulkan 1.3', len(modules), 'modules,', len(spec), 'shared', flush=True)

@@ -30,11 +30,13 @@ def main():
             '-fobjc-arc', '-fblocks', '-framework', 'Foundation', '-framework', 'Metal',
             '-framework', 'IOKit', '-framework', 'IOSurface', HERE / (args.suite + '.m'), '-o', app)
 
-    def run(name, **options):
+    def run(name, *, seed=None, **options):
         home = out / name
         home.mkdir(mode=0o700)
         for directory in ('tmp', 'air', 'mesa'):
             (home / directory).mkdir(mode=0o700)
+        if seed:
+            seed(home)
         log = home / 'driver.log'
         env = dict(PATH='/usr/bin:/usr/sbin:/bin:/sbin', HOME=str(home), LC_ALL='C',
                    TMPDIR=str(home / 'tmp') + '/', NVMTL_PROCESS_ENV='1',
@@ -53,8 +55,13 @@ def main():
         run('cache-off', NVMTL_HOST_KEEP='0')
     run('default')
     if args.suite == 'air':
-        from air_check import validate_air
+        from air_check import seed_specialization, validate_air
         validate_air(out / 'default')
+        run('specialized', NVMTL_FC_SPEC='1')
+        validate_air(out / 'specialized', builds=2)
+        run('reload', seed=lambda home: seed_specialization(out / 'specialized', home),
+            NVMTL_FC_SPEC='1')
+        validate_air(out / 'reload', builds=0)
     if args.suite == 'residency':
         run('check', NVMTL_USE_LIST='2')
         run('lists', NVMTL_USE_LIST='1')

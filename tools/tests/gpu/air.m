@@ -168,6 +168,46 @@ static int signedArray(id<MTLDevice> d,id<MTLCommandQueue> q) {
     return 0;
 }
 
+static NSString *const variantProgram=
+    @"#include <metal_stdlib>\nusing namespace metal;\n"
+    @"constant uint2 pairFC [[function_constant(2)]];\n"
+    @"constant bool flipFC [[function_constant(11)]];\n"
+    @"constant bool reverseFC=is_function_constant_defined(flipFC) ? flipFC : true;\n"
+    @"kernel void variant(device uint* dst [[buffer(0)]], uint i [[thread_position_in_grid]]) {"
+    @" uint2 v=reverseFC ? pairFC.yx : pairFC.xy;"
+    @" dst[i]=v.x*i+v.y; }\n";
+
+static int variant(id<MTLDevice> d,id<MTLCommandQueue> q,id<MTLLibrary> lib,int choice) {
+    NSError *err=nil;
+    uint32_t pair[2]={(unsigned)(300+choice*41),(unsigned)(7+choice*3)};
+    bool flip=choice!=0;
+    MTLFunctionConstantValues *args=[MTLFunctionConstantValues new];
+    [args setConstantValue:pair type:MTLDataTypeUInt2 atIndex:2];
+    if (choice>=0) [args setConstantValue:&flip type:MTLDataTypeBool atIndex:11];
+    id<MTLFunction> f=[lib newFunctionWithName:@"variant" constantValues:args error:&err];
+    if (!f) return problem("variant specialization",err);
+    id<MTLComputePipelineState> p=[d newComputePipelineStateWithFunction:f error:&err];
+    if (!p) return problem("variant pipeline",err);
+    id<MTLBuffer> b=[d newBufferWithLength:Width*4 options:MTLResourceStorageModeShared];
+    if (!b.contents) return problem("variant buffer",nil);
+    memset(b.contents,0xff,b.length);
+    id<MTLCommandBuffer> cb=[q commandBuffer];
+    id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
+    if (!e) return problem("variant encoder",nil);
+    [e setComputePipelineState:p];
+    [e setBuffer:b offset:0 atIndex:0];
+    [e dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(Width,1,1)];
+    [e endEncoding];
+    [cb commit]; [cb waitUntilCompleted];
+    if (cb.status!=MTLCommandBufferStatusCompleted || cb.error) return problem("variant execution",cb.error);
+    uint32_t *result=b.contents;
+    unsigned bad=0;
+    for (unsigned i=0;i<Width;i++) bad+=result[i]!=pair[flip]*i+pair[!flip];
+    printf("pair choice=%d checks=%d mismatches=%u first=%u expected=%u\n",choice,Width,bad,result[0],pair[!flip]);
+    check(!bad,"vector and optional boolean constants");
+    return 0;
+}
+
 int main(int argc,char **argv) { @autoreleasepool {
     if (argc!=2 || geteuid()==0) return 64;
     if (NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious) return 75;
@@ -181,6 +221,9 @@ int main(int argc,char **argv) { @autoreleasepool {
         rc|=collect(d,q,lib,7);
         rc|=collect(d,q,lib,901);
     }
+    id<MTLLibrary> variants=[d newLibraryWithSource:variantProgram options:nil error:&error];
+    if (!variants) return problem("variant library",error);
+    for (int choice=-1;choice<=1;choice++) rc|=variant(d,q,variants,choice);
     rc|=histogram(d,q);
     rc|=signedArray(d,q);
     check(singleProvider(),"only the selected provider ran");

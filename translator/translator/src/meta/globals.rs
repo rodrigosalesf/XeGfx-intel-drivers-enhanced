@@ -109,6 +109,12 @@ fn static_init_global_values(ll: &str) -> HashMap<String, StaticValue> {
 }
 
 pub(crate) fn static_init_foldable_global_values(ll: &str) -> HashMap<String, StaticIntValue> {
+    // The AIR default for an unset integer is zero. Folding it into
+    // the constructor's working globals before assigning SpecIds would
+    // permanently replace their loads, including any dependent branches.
+    if crate::SYMBOLIC_FC.with(|flag| flag.get()) {
+        return HashMap::default();
+    }
     let mut values = static_init_global_values(ll);
     let mut derived_globals = ll
         .lines()
@@ -1249,6 +1255,49 @@ pub(crate) fn fold_static_init_struct_fields(ll: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symbolic_function_constants_keep_the_working_global_live_only_in_scope() {
+        let ll = r#"@c.MTL_FC_INIT_7_j = internal addrspace(2) externally_initialized constant i32 undef, section "air.fc_initializer", align 4
+@work = internal addrspace(2) global i32 undef
+define internal void @init() section "air.static_init" {
+  %a = load i32, ptr addrspace(2) @c.MTL_FC_INIT_7_j
+  store i32 %a, ptr addrspace(2) @work
+  ret void
+}
+"#;
+        let folded = || static_init_foldable_global_values(ll).contains_key("@work");
+        assert!(folded());
+        let decline = crate::with_symbolic_function_constants(ll, || {
+            crate::with_parse_cache(|| {
+                assert!(!folded());
+                assert!(std::thread::spawn(folded).join().unwrap());
+            });
+            Err::<(), _>("retry".into())
+        });
+        assert_eq!(decline, Err("retry".into()));
+        assert!(folded());
+        crate::with_parse_cache(|| {
+            assert!(crate::with_symbolic_function_constants(ll, || Ok(())).is_err());
+            assert!(folded());
+        });
+    }
+
+    #[test]
+    fn symbolic_function_constants_require_a_fixed_interface() {
+        for dynamic in [
+            r#"!2 = !{!"air.function_constant", !4, !"air.indirect_buffer"}"#,
+            r#"!3 = !{!"air.location_index", ptr addrspace(2) @slot, i32 1}"#,
+            r#"!4 = !{!"air.location_index", i32 1, ptr addrspace(2) @count}"#,
+            r#"!5 = !{!"air.render_target", ptr addrspace(2) @target, i32 0}"#,
+        ] {
+            assert!(crate::with_symbolic_function_constants(dynamic, || Ok(())).is_err());
+        }
+        let fixed = r#"!air.function_constants = !{!9}
+!9 = !{ptr addrspace(2) @c.MTL_FC_INIT_7_j, !"uint", !"c", i32 7, i1 true}
+!3 = !{!"air.location_index", i32 1, i32 2}"#;
+        assert!(crate::with_symbolic_function_constants(fixed, || Ok(())).is_ok());
+    }
 
     fn reference_foldable(ll: &str) -> HashMap<String, StaticIntValue> {
         let mut values = static_init_global_values(ll);
