@@ -4,6 +4,15 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Add an opt-in Acer 46A3 DDI B transmitter for manual 1080p60 colour
+  bars and CPU-copied BGRA mirroring. Keep firmware, clock, panel and
+  resource checks at admission and stop on loss of ownership. Tested on
+  a register model. Physical video and sound remain unqualified.
+- Read mirror state and HDEF codec ancestry separately in `hdmi_probe.py`.
+  Reject inconsistent sampling and keep private identifiers out of output.
+- Wake surface waiters by ID, reject incomplete writes after cancellation
+  and cover two-queue IOSurface reuse on the CPU and an isolated Metal client.
+
 - Bound each continuous composite boost by the configured time limit and
   preserve requests during clock restoration. Skip expired raises and
   minimums that cannot be restored. The defaults are unchanged.

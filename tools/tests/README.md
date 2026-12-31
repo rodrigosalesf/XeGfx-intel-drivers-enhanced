@@ -37,7 +37,7 @@ selected as the GPU provider automatically.
 
 ```sh
 python3 -IB tools/test.py --gpu --provider "$driver" --translator "$translator" \
-    --only translator_abi --require gpu_archive --require gpu_vfe --require gpu_events
+    --only translator_abi --require gpu_archive --require gpu_vfe --require gpu_events --require gpu_surface
 python3 -IB tools/test.py --cargo --only 'rust_*' --require 'rust_*'
 ```
 
@@ -66,12 +66,21 @@ allocations under ASan/UBSan and TSan. `xe_use_list` tests both allocation
 failures at each of four growth points, including the room reserved for
 coverage and the 192 optional binding checks.
 
+The `gpu_surface` client delays a Metal producer using a shared event.
+It commits from a separate thread to allow providers with synchronous
+submission. It alternates two queues on a padded BGRA IOSurface and checks
+every active pixel and padding byte after each completion. Run it serially
+on a stable system with the selected plugin. It does not replace the plugin
+in WindowServer or qualify a kernel wait path.
+
 ### WindowServer surface ordering
 
 `--only xe_surface --require xe_surface` tests producer admission, repeated
 timeouts, client teardown and overlapping publications. It extracts the kernel
 wait loop and plugin paths with simulated locks, clock, connection, surfaces
-and completion. A separate transport test injects truncated replies and checks
+and completion. The CPU case also reuses the surface ID after cancellation
+and checks for partial writes, stale callbacks and unwanted copies. Only a
+valid publication earns the completion boost. A separate transport test injects truncated replies and checks
 that selector 8 never falls back to selector 1 after a refused mark.
 
 The opt-in boot argument `xegfxsurfsync=1` enables selector 8 on the Intel
@@ -206,6 +215,10 @@ No physical display or sleep transition is involved. Keep the raw logs local.
 The [eleven HDMI programs](../../harness/hdmi/README.md) run as `xifb_hdmi`.
 Each program must finish exactly once with its own completion record.
 `xifb_hdmi_probe` uses synthetic inputs for privacy and failure checks.
+The mirror status must describe the same DDC generation before and after
+sampling. Audio ancestry is checked separately from the global codec list.
+The `xifb_sim` job covers the transmitter, colour bars, slot reuse, plug
+events, register failures, power transitions and cleanup on a model.
 `k5_scaled` also exercises the Accel panel slot and colour lookup. The
 simulator checks the optional VBT property and the manual DDC path through
 the framebuffer's sysctl handlers. It injects foreign boards, clocks,

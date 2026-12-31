@@ -1,29 +1,36 @@
 # XeGfx Enhanced · roteiro de retomada
 
-**Próxima sessão · 06 — IOSurface e sincronização.** Comece pela regressão de energia e pelo teste de duas filas descritos abaixo. A [sessão 05](docs/relatorio-sessao-05.md) entregou o limite de boost e a validação do medidor. O Acer continua no ACI-R1.
+**Retomar pela sessão 06B · integridade da bancada e primeiro sinal HDMI.** A [sessão 06](docs/relatorio-sessao-06.md) implementou o transmissor manual de 1080p60 e a sincronização de duas filas. A instalação parou antes da troca. O ACI-R1 segue ativo. Não iniciar outra instalação enquanto persistirem leituras incompletas no macOS.
 
 | Referência | Estado |
 | --- | --- |
 | Branch de trabalho | [engineering/46a3-display-sync-pm](https://github.com/rodrigosalesf/XeGfx-intel-drivers-enhanced/tree/engineering/46a3-display-sync-pm) |
 | Base de comparação | `7007e77e1b77525f27dc9ed2ff7504258c29f6a0` na `main` |
-| Última alteração de código da sessão 05 | `e1267a7fa80091bc00779e41ddffc8a388ac2dbe`. Os testes finais estão vinculados a essa revisão. |
-| Estimativa de escopo | **50%** do pedido completo e **43%** dos sete pilares. [Relatório e critérios](docs/relatorio-sessao-05.md) |
-| Bancada | Acer Aspire 5 A515-57, Intel ADL-H `8086:46A3`, macOS Tahoe 26.7.3 `25G342`, painel eDP CMN15F5 de 6 bpc, 1920 × 1080 |
-| Sistema em uso na pausa | ACI-R1 anterior, estágio 7, suspensão bloqueada. Cabo conectado durante a 04B, apenas eDP ativo, sem áudio HDMI. Candidato fora do sistema. |
+| Código testado | `a20a937cb0bc42c65c9c1677b091620b60351627` nas kexts e no plugin. `cdbec600383de9ecd01ed00260e914dbe067e98a` no inventário passivo. |
+| Estimativa de escopo | **50%** do pedido completo e **42,86%** dos sete pilares. [Relatório e critérios](docs/relatorio-sessao-06.md#progresso) |
+| Bancada | Acer Aspire 5 A515-57, Intel ADL-H `8086:46A3`, subsistema `1025:1616`, macOS 26.7.3 `25G342`, painel eDP CMN15F5 de 6 bpc, 1920 × 1080 |
+| Última observação | ACI-R1, estágio 7. HPD B alto, relógio B desligado, apenas o eDP online. Sem som HDMI. Os hashes do par e da coleção original foram reconferidos. |
+
+Os manifestos da bancada usam as revisões locais `62f7788` e `7e6e026`. O conteúdo de cada árvore foi comparado com a revisão pública correspondente. A tabela acima usa as revisões do GitHub.
 
 ## Prioridades para quem assumir
 
-1. **P0 · Preservar a bancada e reproduzir.** Conferir a revisão e os relatórios. Repetir os 12 trabalhos da sessão 05. Se houver regressão, guardar a primeira falha e corrigir antes de iniciar a 06. O procedimento abaixo funciona em uma cópia limpa no macOS com as dependências do [guia](tools/tests/README.md). Usar um diretório de saída novo e informar o SDK do kernel e os headers NVIDIA conforme o guia.
-2. **P1 · Sessão 06.** Em `tools/tests/test_xe_surface.sh`, montar um caso com duas filas escrevendo na mesma superfície. Atrasar a publicação da primeira, cancelar a segunda e reutilizar o identificador. Comparar os pixels esperados após leitura por CPU e contar cópias. Conferir `nvSurfWaitReady` em `nvrm-accel.cpp`, `plugin/NVMTLEventSync.m` e `plugin/nvmtl_vk.c`. Preservar o boost somente após conclusão válida. Investigar modificadores e CCS depois de haver um caso reproduzível.
-3. **P2 · Sessão 07.** Retomar os bloqueios de energia, a pressão de memória e o acesso seguro ao contador RC6. Conferir suporte, estado ativo e tempo acumulado separadamente. Testar recusa durante suspensão, dispositivo ausente e contador reiniciado. Validar primeiro em simulação.
-4. **P3 · Sessões 08 a 13.** Seguir a tabela. A prioridade física é qualificar o painel, depois o HDMI e o áudio. Fazer ensaios de energia A/B com a mesma configuração. Qualquer instalação, troca de boot ou suspensão real depende de autorização específica.
+1. **P0 · Saúde do notebook.** Houve leitura curta durante o preparo das referências da Apple e em utilitários do sistema. Preservar o trabalho e os backups. Confirmar integridade e leitura completa em sessão estável antes de usar compiladores, coleções ou privilégios. Não repetir a tentativa de montagem do snapshot ativo. O registro privado do notebook detalha o ponto de parada.
+2. **P1 · Colocar a imagem de teste no disco com segurança.** Verificar o par anterior, o contrato ACI-R1 e a recuperação. Preparar e inspecionar a coleção fora do caminho ativo, preservando todas as demais kexts. Conferir as assinaturas e os hashes após qualquer troca. A autorização foi para o par com cópia e recuperação validadas, sem reiniciar ou alterar EFI ou NVRAM. Nunca injetar kext de vídeo em uso.
+3. **P2 · Somente após boot posterior pelo responsável.** Confirmar os UUIDs carregados e a tela interna. Executar o [roteiro de 1080p60](harness/hdmi/README.md#manual-1080p60-transmitter). Registrar primeiro o motivo de recusa ou o novo EDID. Avançar para barras, depois espelhamento, somente com painel estável. Uma imagem física precisa de confirmação do monitor. Manter áudio e 4K como provas distintas.
+4. **P3 · Demais frentes.** Revalidar o reuso de superfícies, seguir para RC6 e pressão de memória na sessão 07 e manter as demais etapas da tabela. A sessão 06 não habilitou compressão CCS, ICB nativo nem suspensão real.
+
+### Regressão mínima em ambiente estável
+
+Usar as dependências do [guia de testes](tools/tests/README.md). O conjunto abaixo exercita o diagnóstico, o transmissor simulado, as esperas de superfície e as kexts. Usar uma pasta inédita.
 
 ```bash
-out="$(mktemp -d)/xe05"
-python3 -IB tools/test.py --fixtures --only xe_boost_timer --require xe_boost_timer \
-  --require xe_boost --require xe_surface --require medir_conta --require xe_flippause \
-  --require xg_gtclock --require xg_pm_gates --require xg_pm_down --require build_accel \
-  --require xifb_vblank --require xifb_hdmi --require runner_contract \
+out="$(mktemp -d)/xe06b"
+python3 -IB tools/test.py --fixtures --only xe_surface --require xe_surface \
+  --require xe_boost_timer --require xe_boost --require xe_flippause \
+  --require xifb_sim --require xifb_hdmi --require xifb_hdmi_probe \
+  --require xifb_vblank --require xg_pm_gates --require xg_pm_down \
+  --require build_intelfb --require build_accel --require runner_contract \
   --kext-sdk "$SDKK" --ogkm "$OGKM" --output "$out"
 python3 -IB tools/test.py --verify "$out"
 ```
@@ -38,7 +45,7 @@ python3 -IB tools/test.py --verify "$out"
 ```bash
 git status -sb
 git log -3 --oneline
-git diff --stat e1267a7fa80091bc00779e41ddffc8a388ac2dbe..HEAD
+git diff --stat cdbec600383de9ecd01ed00260e914dbe067e98a..HEAD
 sw_vers
 sysctl debug.xegfx_stage debug.xefb_sleep_info
 python3 -IB tools/test.py --list
@@ -75,19 +82,26 @@ O [relatório da sessão 05](docs/relatorio-sessao-05.md) registra 12 trabalhos 
 
 **Ponto de retorno.** Antes de alterar `xeaccel_boost` ou `xegfx_vm_pool`, medir cada ajuste isoladamente sob condições equivalentes. Registrar o limiar, retenção, limite, tela, brilho, HDMI, áudio, processos, alimentação e temperatura. A descarga do notebook inteiro é um domínio diferente de RAPL e da tomada. Não usar a diferença entre séries da 05 como ganho.
 
-**Sessão 12 · Continuação HDMI.** Revisar a rota VBT real e o DDC com prazo e propriedade bem definidos. Reservar memória pelo i915 e proteger a área superior da GGTT usada pelo firmware. Revisar a PHY, o relógio livre, a saída B, a superfície e a publicação em IntelFB, AGDC e Accel. Começar com o modo anunciado de 1080p60, depois 4K30 e 4K60 com limite TMDS e SCDC. Vincular HDA, pino, conversor, ELD, DIP e PCM estéreo 48 kHz/16 bits à mesma conexão. Invalidar o estado após remoção e retomada. Manter DP e USB-C em caminhos próprios.
+**Sessão 12 · Continuação HDMI.** Partir dos resultados da 06B. A reserva dinâmica pelo i915 e a cópia linear da 06 ainda exigem validação física. Conferir os limites da GGTT e a estabilidade do DDC. Revisar a PHY, o relógio livre, a saída B, a superfície e a publicação em IntelFB, AGDC e Accel. Começar com o modo anunciado de 1080p60, depois 4K30 e 4K60 com limite TMDS e SCDC. Vincular HDA, pino, conversor, ELD, DIP e PCM estéreo 48 kHz/16 bits à mesma conexão. Invalidar o estado após remoção e retomada. Manter DP e USB-C em caminhos próprios.
 
 **Sessão 13 · Provas físicas com autorização específica.** Testar em etapas, primeiro o VBT e o EDID externo, depois sinal real, som e hotplug. Registrar imagem e áudio após repouso antes e depois de reconectar o cabo. Confirmar a frequência recebida pelo monitor. Reproduzir conteúdo em 4K não comprova transmissão em 4K60.
 
 **Pendência já isolada para a sessão 07.** No modelo Acer, forçar `+modesleep=3` sem a máscara de recuperação resulta nas mesmas 198 falhas na base e no código da sessão 03. Com a configuração do [guia do simulador](tools/tests/README.md#output-identity-and-vblank), foram 1.004 quadros, oito treinamentos e zero falhas. Conferir as precondições de energia antes de interpretar os resultados. Manter a suspensão real bloqueada nesta bancada.
 
-## Roadmap das sessões 06 a 13
+## Sessão 06 · Implementação e primeiro candidato
+
+A regressão ampla passou em 84 trabalhos. O modelo concluiu 169 cenários e detectou os 30 defeitos injetados. A GPU isolada aprovou os cinco trabalhos selecionados. As 21 verificações de inventário incluem coerência do contador de quadros e associação do codec ao controlador certo. Os manifestos incluem os casos que reproduziram o defeito antes da correção.
+
+O IntelFB e o Accel da branch oferecem um transmissor manual para o Acer. A cópia da tela usa a CPU. O Accel local de teste preserva a interface ACI-R1. O código de duas filas e o plugin corrigido continuam em validação separada. O [relatório da 06](docs/relatorio-sessao-06.md) distingue as duas revisões.
+
+## Roadmap das sessões 06B a 13
 
 A sequência abaixo organiza o trabalho por dependência. Se uma etapa ultrapassar uma sessão, registrar a primeira pendência reproduzível e retomar a mesma etapa antes de avançar.
 
 | Sessão | Trabalho e ponto de entrada | Critério para fechar a etapa |
 | --- | --- | --- |
-| **06 · IOSurface e sincronização** | Auditar `XeGfxAccel`, `plugin/`, `userland/` e `xkpi/`. Negociar Linear, Tile-Y, Tile-4 e CCS com ANV. Conferir resolve antes da leitura, cache Mach/LLC, DMA-BUF, `dma_fence`, `drm_syncobj` e timelines. | Cobrir atraso, cancelamento, reuso, produtor encerrado, duas filas e leitura por CPU. Comparar pixels em controles positivos e negativos. Contabilizar cada cópia até o consumidor. |
+| **06B · HDMI no Acer** | Seguir P0 a P2. Confirmar integridade de leitura do macOS, recuperação e preparação da coleção. Conferir o par após boot posterior, rota VBT e DDC. | Registrar primeiro bloqueio ou imagem de barras e de espelhamento 1080p60 no monitor. Validar painel interno, retirada do cabo, parada e liberação da memória. |
+| **06C · Superfície até o consumidor** | Ampliar a prova de duas filas. Negociar Linear, Tile-Y, Tile-4 e CCS com ANV. Conferir resolve, cache Mach/LLC, DMA-BUF, `dma_fence`, `drm_syncobj` e timelines. | Provar cancelamento e reuso com o consumidor real, comparar pixels e contar todas as cópias. |
 | **07 · Suspensão e pressão de memória** | Em `shim/` e `xkpi/`, comparar os caminhos com FreeBSD drm-kmod. Auditar `ww_mutex`, RCU, workqueues, fences, shrinker e memória wired. Revisar `xegfxpm`, GuC/HuC, PPGTT, GGTT, rails e DarkWake. | Injetar falhas de prazo, retomada parcial e concorrência no modelo. Exigir contadores equilibrados, reversão e ausência de referências perdidas. Programar pressão física e ciclos reais para a etapa controlada. |
 | **08 · AIR e SPIR-V** | Em `translator/` e `plugin/`, criar casos para atomics de imagem/buffer, simdgroup e quad, descritores bindless, function constants, tessellation, mesh e object. Comparar saída com `brw` e recursos do ANV. | Validar SPIR-V, compilar e ler resultados na GPU quando suportado. Cobrir recusas e alternativas para recursos ausentes. Registrar cada instrução ainda sem tradução. |
 | **09 · Metal 3/4 e memória** | Investigar ICB de render e compute, comandos gerados pelo dispositivo quando disponíveis, alternativas com compute, `MTLBinaryArchive`, `MTLHeap`, `MTLResidencySet`, sparse binding, VM_BIND e timelines. | Validar execução e leitura de volta, invalidação por dispositivo/versão, processo frio e quente, retenção e liberação. Separar comandos regravados de ICB nativo. |

@@ -34,10 +34,11 @@ eDP, DVI, LSPCON and ambiguous routes stay outside this path.
 The display owner must serialize the connector, provide live HPD, power,
 clock and link evidence and revoke ownership at every hotplug and power
 transition. Each adapter must enforce ownership and deadlines internally.
-The `xifb_sim` job exercises the integrated DDC adapter with a synthetic
-GMBUS controller. No hardware commands are sent during these tests. SCDC
-programming, physical scanout, HDA and automatic hotplug remain open work.
-The independent register transaction in `xefb_adlp_stage.h` is host-only.
+The `xifb_sim` job exercises IntelFB's DDC adapter, TMDS transmitter and
+mirror through a simulated register bank and memory provider. The simulation
+sends no hardware commands. The independent transaction in
+`xefb_adlp_stage.h` remains host-only. Real signal, SCDC, HDA, hotplug
+qualification and extended-desktop publication are still open.
 
 On macOS, `python3 -IB tools/hdmi_probe.py` reads a filtered inventory.
 It emits no display names, EDIDs, serials or IORegistry paths. A failed
@@ -77,9 +78,68 @@ PLL and sink capabilities. Bits 0 through 4 describe advertised RGB
 respectively. They establish neither a transmitted mode nor a working
 audio device. Every new attempt invalidates the previous plan.
 
+### Manual 1080p60 transmitter
+
+The test pair is for one Display 13 board, PCI `8086:46a3`, subsystem
+`1025:1616`. IntelFB checks these IDs. It accepts only direct HDMI on DDI B
+with a validated VBT pin 2 and a supported electrical level (0 through 6).
+Unknown hardware keeps its default behavior. Neither driver starts an output
+on its own.
+
+For a controlled lab build, set the boolean `XeGfxHDMILab` in both matching
+IOKit personalities (`XeGfxIntelFramebuffer` and `XeGfxAccel`) **before
+signing**. The stock plists do not set it. An explicit `xeintelfbhdmimirror`
+boot value overrides that property. Only the value 1 enables the path.
+The transmitter option also exposes the DDC controls above. The probe-only
+option cannot enable the transmitter. Never load a new display provider into
+a running desktop. Verify recovery, signatures and both **loaded** image
+UUIDs before using any manual controls.
+
+The following steps are separate experiments in a qualified lab boot.
+Use the internal display as the control and stop on any regression.
+
+1. Read `debug.xefb_hdmi_status`. A missing control, `firmware`, `route`
+   or `level` needs investigation first. A value of `off idle` only means
+   the manual path is present.
+2. With the monitor connected, request a new privileged
+   `debug.xefb_hdmi_probe=1`. Check for an incremented sequence, `prepared`,
+   `ok`, pin 2 and 148500 kHz in `debug.xefb_hdmi_last`.
+3. Request `debug.xefb_hdmi_mirror=2` for eight colour bars. Check the
+   monitor's own frequency report and the internal panel. The timer should
+   return to `off expired` after about ten seconds. Confirm the physical
+   picture before attempting desktop frames.
+4. Request `debug.xefb_hdmi_mirror=1` for manual mirroring. This can show
+   private desktop content on the connected display. Check visible motion,
+   frame counts, drop counts and the panel. Use `debug.xefb_hdmi_mirror=0`
+   to stop and verify `off`. A `retained` state requires investigation.
+   The driver preserves pages if shutdown or unmapping is unconfirmed.
+
+Each start obtains a new EDID and a fresh plan. The transmitter uses a spare
+combo PLL, an independent pipe B and a 16 MiB reservation through the resident
+GGTT allocator. It alternates two 8 MiB slots, copying completed linear
+1920 × 1080 BGRA frames on the CPU. The cursor and overlays on separate
+planes are outside that copy. This is a single-mode mirror. There is no
+second macOS desktop, automatic resume, 4K signal or HDMI audio in this path.
+The watchdog checks the link roughly every 100 ms. A missing first frame
+for five seconds, repeated scanout stalls, hot unplug or a power transition
+can stop transmission.
+
+The passive status format is `v1 state reason sequence armed dropped level`.
+States are `off`, `changing`, `bars`, `mirror` and `retained`. Counters
+describe frame programming. Only a monitor observation confirms a picture.
+
 ### Inspecting a running system
 
 The default inventory also decodes the historical sample if available.
+Use `python3 -IB tools/hdmi_probe.py --mirror-status --audio-path` for
+two additional passive checks. The first brackets the latest DDC sample
+with status reads, refusing a transition, reset, inconsistent plan or
+sequence mismatch. The second restricts codec addresses to the children
+of one HDEF controller. Its text comparison accepts printable ASCII with
+one optional trailing NUL in OSData. No raw token is exported. Matching
+labels and advertised PCM do not identify a physical converter. These
+options never write a sysctl, request DDC or issue HDA verbs.
+
 On the matching Acer only, `python3 -IB tools/hdmi_probe.py --adlp-status`
 requests two identical snapshots through the existing `debug.xefb_reg`
 diagnostic. This changes the volatile offset selector, ending at SDEISR
