@@ -24,6 +24,10 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#ifdef NMX_XEGFX
+#include "../../XeGfxIntelFB/xefb_hdmi_frame.h"
+static bool gXeHdmiMirror=false;
+#endif
 #include "IOAccelerator.h"
 #include "IOGraphicsAccelerator2.h"
 #include "IOAccelEventMachineFast2.h"
@@ -1169,6 +1173,9 @@ public:
             // (nvSurfWaitReady). Only then does the plugin mark WindowServer's surfaces newest in VRAM at commit; with an
             // accelerator that does not wait, that mark would let a CPU lock or a copied present read a surface before
             // its pixels landed, so the plugin keeps marking them after the GPU finishes.
+#ifdef NMX_XEGFX
+            gXeHdmiMirror=XeHDMI::requested(this);
+#endif
             setProperty("NVAccelSurfaceWait", 1ULL, 32);
             registerService(); ALOG("registerService() called — Metal can now find MetalPluginName=%s", "NVMTLDriver");
             gAccel = this; gEnableAccel = &NVAccel::enableFromHook;
@@ -2017,8 +2024,6 @@ static int xeaccel_dpcd_sysctl SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_debug, OID_AUTO, xeaccel_dpcd, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, xeaccel_dpcd_sysctl, "S", "256 DPCD bytes from dpcd_addr, then 16 status bytes");
 
-#include "../../XeGfxIntelFB/xefb_hdmi_frame.h"
-static bool gXeHdmiMirror=false;
 static int gXeSwapAsync = 1;
 static int gXeSwapUs, gXeSwapUsMax;
 static SInt64 gCntXeSwap, gCntXeSwapStuck, gCntXeSwapLost, gCntXeSwapSlow;
@@ -2040,7 +2045,6 @@ static void nvXeFlipHome(IOService *fb);
 static int gIopXeFlip = 1;   // on by default since 032xeflip passed (19/12); boot-arg -xegfxnoflip starts with it off
 static void nvXeVblSysctls(void)
 {
-    { int v=0; gXeHdmiMirror=PE_parse_boot_argn("xeintelfbhdmimirror",&v,sizeof v) && v==1; }
     { int v = 0; if (PE_parse_boot_argn("xegfxflippause", &v, sizeof v)) gXeFlipPauseOn = v != 0; }
     sysctl_register_oid(&sysctl__debug_xeaccel_iop_xe_flip_pause); sysctl_register_oid(&sysctl__debug_xeaccel_iop_xe_flip_pauses); sysctl_register_oid(&sysctl__debug_xeaccel_iop_xe_flip_pause_late);
     { int off = 0; if (PE_parse_boot_argn("-xegfxnoflip", &off, sizeof off)) { gIopXeFlip = 0; ALOG("iop: -xegfxnoflip: Intel panel frames are copied"); } }

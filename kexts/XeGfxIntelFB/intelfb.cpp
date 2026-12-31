@@ -2281,6 +2281,7 @@ private:
     // Power, panel tests, modesets and probe I/O share the existing sleeping
     // lock. No service matching, allocation or user copy under this lock.
     bool fHdmiWant=false, fHdmiHeld=false, fHdmiDown=false;
+    bool fHdmiVbtRead=false;
     XeHDMI::Route fHdmiRoute{};
     XeHDMI::Adlp::Sample fHdmiLast{};
 
@@ -2543,6 +2544,7 @@ private:
     // for the panel. Do not probe DDC, claim a port, publish an EDID
     // or advertise a mode on the internal framebuffer.
     void reportHdmiRoute(const uint8_t *v, size_t n, bool trusted) {
+        fHdmiVbtRead=true;
         if (fHdmiWant && trusted) fHdmiRoute=XeHDMI::Acer::wiring(v,n);
         int enabled = 0;
         if (fVendor != 0x8086 || !isDisplay13() ||
@@ -3110,8 +3112,7 @@ public:
             int experimental=0;
             const bool acer=isDisplay13() &&
                 XeHDMI::Acer::board(fVendor,fDevice,d->configRead16(0x2c),d->configRead16(0x2e));
-            fMirrorWant=acer && PE_parse_boot_argn("xeintelfbhdmimirror",&experimental,sizeof experimental) &&
-                        experimental==1;
+            fMirrorWant=acer && XeHDMI::requested(this);
             fHdmiWant=fMirrorWant || (acer && PE_parse_boot_argn("xeintelfbhdmiprobe",&experimental,sizeof experimental) &&
                       experimental==1);
         }
@@ -3560,6 +3561,9 @@ void XeGfxIntelFramebuffer::powerStart()
     gFb = this; fFwClkreq = rd(XIFB_CLKREQ); fFwDcpr2 = rd(XIFB_DCPR2); fFwWells = rd(XIFB_PWR_DRIVER);
     visualStart();
     if (fMirrorWant && (fMirrorCall=thread_call_allocate(&XeGfxIntelFramebuffer::mirrorTick,this))) {
+        if (!fHdmiVbtRead) fMirrorReason="firmware";
+        else if (fHdmiRoute.pin!=2) fMirrorReason="route";
+        else if (fHdmiRoute.level>=7) fMirrorReason="level";
         sysctl_register_oid(&sysctl__debug_xefb_hdmi_status);
         sysctl_register_oid(&sysctl__debug_xefb_hdmi_mirror);
     }

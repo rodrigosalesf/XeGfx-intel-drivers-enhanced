@@ -3,6 +3,13 @@
 // mapping until return. Never queue a pointer or retain an IOSurface here.
 #pragma once
 namespace XeHDMI {
+// An opt-in test personality can expose the manual controls without
+// modifying EFI or NVRAM. An explicit boot value always takes precedence.
+inline bool requested(IOService *service) {
+    int v=0;
+    if (PE_parse_boot_argn("xeintelfbhdmimirror",&v,sizeof v)) return v==1;
+    return service && service->getProperty("XeGfxHDMILab")==kOSBooleanTrue;
+}
 struct Frame {
     const void *pixels;
     uint64_t bytes;

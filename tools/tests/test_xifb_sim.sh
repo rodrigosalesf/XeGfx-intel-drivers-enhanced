@@ -73,6 +73,11 @@ wait
 # path has a real framebuffer and an independently modelled E-DDC wire.
 HD=xeintelfbhdmiprobe=1
 MIRROR=xeintelfbhdmimirror=1
+one acer46a3 mirror +lab=1 +wire=1 +acer=1 +level=4 +panelpll1=1 +short=1 & N=$((N + 1))
+one acer46a3 mirror +lab=2 +wire=1 +acer=1 +absent=1 & N=$((N + 1))
+one acer46a3 mirror +lab=1 xeintelfbhdmimirror=0 +wire=1 +acer=1 +absent=1 & N=$((N + 1))
+one acer46a3 mirror +lab=1 +wire=1 +acer=3 +absent=1 & N=$((N + 1))
+wait
 one acer46a3 mirror $HD +wire=1 +acer=1 +absent=1 & N=$((N + 1))
 one acer46a3 mirror $MIRROR +wire=1 +acer=3 +absent=1 & N=$((N + 1))
 one acer46a3 mirror $MIRROR +wire=1 +acer=1 +level=4 +panelpll1=1 & N=$((N + 1))
