@@ -4,6 +4,8 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Verify VideoToolbox output in a separate Metal process, including
+  direct and staged video planes and an independent 4K Main10 reference.
 - Keep recently used host images hot when a client reopens the same
   IOSurface through a Mach port. Serialize cache aging with touches and
   release evicted imports after leaving the device lock. The retention

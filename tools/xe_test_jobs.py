@@ -141,6 +141,9 @@ def jobs(a, out):
     folder = out / 'gpu_vfe/run'
     yield Job('gpu_vfe', 'gpu', [('readback', vfe + [a.provider, folder, '--translator', a.translator, '--glass']),
                                   ('audit', vfe + ['audit', folder])], require)
+    yield Job('gpu_video_metal', 'gpu', [('consumer', python + ['tools/tests/gpu/video_metal.py',
+              '--provider', a.provider, '--translator', a.translator, '--bin', a.video_bin,
+              '--output', out / 'gpu_video_metal/run'])], require + ('video_bin',))
     for suffix in ('', '_hdr'):
         name = 'gpu_video' + suffix
         req = ('gpu', 'video_bin') + (('long_hdr',) if suffix else ())

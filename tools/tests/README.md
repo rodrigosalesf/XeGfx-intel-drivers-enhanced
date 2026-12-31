@@ -79,6 +79,24 @@ checks that a recent import survives eviction ahead of a cold one, and
 observes its later release with weak references. This measures reuse and
 the bound on the cache. Frame rate and energy require separate measurements.
 
+### VideoToolbox to Metal
+
+Run `--gpu --provider FILE --translator FILE --video-bin DIR --only gpu_video_metal --require gpu_video_metal`
+with FFmpeg including libx264 and libx265. A decoder process passes one
+private IOSurface at a time to the selected Metal plugin using Mach rights.
+The dedicated renderer acknowledges completion before recycling. Process
+separation avoids Objective-C class collisions when VideoToolbox enumerates
+the installed GPU. The test needs an empty inherited port slot in the
+standalone client. It never registers a global service.
+
+The client uses H.264, HEVC Main and 4K Main10 with BT.2020 and PQ. It reads
+both planes in a shader and checks every visible component against a
+separate FFmpeg software decode. The CPU reads the comparison buffer.
+The direct decoder still performs one GPU copy into the IOSurface.
+Forced intermediate transfers and a damaged Y/UV reference act as controls.
+The fixtures have no B frames. This does not measure throughput, HDR panel
+output, WindowServer, display scanout or player behavior.
+
 ### WindowServer surface ordering
 
 `--only xe_surface --require xe_surface` tests producer admission, repeated
