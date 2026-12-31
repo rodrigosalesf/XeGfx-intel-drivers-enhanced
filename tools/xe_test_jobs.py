@@ -33,6 +33,7 @@ HDMI_CASES = {
     'adlp': 'HDMI ADL-P:',
 }
 HOST = {
+    'sparse_tiles': 'tools/tests/host/sparse_tiles.c',
     'display_ids': 'tools/tests/host/display_ids.cpp',
     'panel_depth': 'tools/tests/host/panel_depth.cpp',
     'visual_reference': 'tools/test_xifb_visual.cpp',
@@ -162,7 +163,7 @@ def jobs(a, out):
     yield Job('gpu_archive_abi', 'gpu', [('roundtrip', python + ['tools/tests/gpu/archive.py',
               '--check-abi', '--provider', a.provider, '--translator', a.translator,
               '--output', out / 'gpu_archive_abi/run'])], require)
-    for suite in ('events', 'residency', 'surface', 'air', 'icb'):
+    for suite in ('events', 'residency', 'surface', 'air', 'icb', 'sparse'):
         name = 'gpu_' + suite
         yield Job(name, 'gpu', [('client', python + ['tools/tests/gpu/metal.py',
                   '--suite', suite, '--provider', a.provider, '--translator', a.translator,

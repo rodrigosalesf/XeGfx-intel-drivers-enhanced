@@ -1693,7 +1693,9 @@ static inline BOOL nvmtl_bgr10_storage_remap(MTLTextureDescriptor *d, uint32_t *
 // A sparse heap is one VkDeviceMemory carved into 64 KiB pages. A sparse texture owns no memory until updateTextureMapping binds
 // tile blocks to pages; its mip tail is bound to a contiguous run of pages when it is made.
 id nvmtl_sparse_heap_texture(NVMTLHeap *heap, MTLTextureDescriptor *d) {
-    if ((d.textureType != MTLTextureType2D && d.textureType != MTLTextureType2DArray) || d.sampleCount > 1) {
+    if (!d || (d.textureType != MTLTextureType2D && d.textureType != MTLTextureType2DArray) ||
+        d.sampleCount != 1 || !d.width || !d.height || d.width > 16384 || d.height > 16384 ||
+        !d.arrayLength || d.arrayLength > 2048 || d.depth != 1 || d.mipmapLevelCount > 15) {
         nvlog("sparse heap: only single-sample 2D and 2D-array textures are carried (type %lu, %lu samples) -> nil", (unsigned long)d.textureType, (unsigned long)d.sampleCount); return nil; }
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8) || a8) { nvlog("sparse heap: pixel format %lu is not carried -> nil", (unsigned long)d.pixelFormat); return nil; }
@@ -1705,6 +1707,11 @@ id nvmtl_sparse_heap_texture(NVMTLHeap *heap, MTLTextureDescriptor *d) {
     t->_q = nvmtl_device_queue(); t->_usage = d.usage; t->_stex = t->_i.storage == 1;
     nvmtl_texture_desc_swizzle(t, d);
     const nvmtl_vk_sparse_info *si = t->_i.sparse;
+    if (heap->_hm.memtype >= 32 || !(si->memory_types & (1u << heap->_hm.memtype))) {
+        nvlog("sparse heap: image cannot use heap memory type %u",heap->_hm.memtype);
+        nvmtl_vk_image_destroy(&t->_i);
+        return nil;
+    }
     if (si->tail_size && si->first_tail < si->mips) {
         const uint32_t pages = (uint32_t)((si->tail_size + NVMTL_SPARSE_BLOCK_BYTES - 1) / NVMTL_SPARSE_BLOCK_BYTES);
         int first;
@@ -1725,11 +1732,13 @@ void nvmtl_sparse_update(id<MTLTexture> tex, MTLSparseTextureMappingMode mode, M
     NVMTLHeap *heap = t ? t->_sparseHeap : nil; const nvmtl_vk_sparse_info *si = t ? t->_i.sparse : NULL;
     if (!heap || !si) { nvlog("updateTextureMapping: not a texture of a sparse heap - ignored"); return; }
     const uint32_t org[3] = { (uint32_t)r.origin.x, (uint32_t)r.origin.y, 0 }, size[3] = { (uint32_t)r.size.width, (uint32_t)r.size.height, 1 };
-    if (r.origin.x > UINT32_MAX || r.origin.y > UINT32_MAX || r.size.width > UINT32_MAX || r.size.height > UINT32_MAX || r.origin.z || r.size.depth > 1 || mip > 31 || slice >= si->layers) {
+    if (r.origin.x > UINT32_MAX || r.origin.y > UINT32_MAX || r.size.width > UINT32_MAX || r.size.height > UINT32_MAX || r.origin.z || r.size.depth != 1 ||
+        mip >= si->mips || slice >= si->layers ||
+        (mode != MTLSparseTextureMappingModeMap && mode != MTLSparseTextureMappingModeUnmap)) {
         nvlog("updateTextureMapping: region/level/slice outside what a 2D sparse texture has - ignored"); return; }
     const char *why = nvmtl_sparse_region_refusal(si->w, si->h, 1, (uint32_t)mip, si->first_tail, si->gran, org, size);
     if (why) { nvlog("updateTextureMapping: %s - ignored", why); return; }
-    const uint64_t count = (uint64_t)((size[0] + si->gran[0] - 1) / si->gran[0]) * ((size[1] + si->gran[1] - 1) / si->gran[1]);
+    const uint64_t count = (uint64_t)size[0] * size[1];
     if (count > 65536) { nvlog("updateTextureMapping: %llu tile blocks in one call is over the 65536 limit - ignored", (unsigned long long)count); return; }
     nvmtl_sparse_tile *tiles = calloc((size_t)count, sizeof *tiles);
     nvmtl_vk_sparse_blk *blk = calloc((size_t)count, sizeof *blk); uint64_t *keys = calloc((size_t)count, sizeof *keys); int *pages = calloc((size_t)count, sizeof *pages);
@@ -1739,11 +1748,16 @@ void nvmtl_sparse_update(id<MTLTexture> tex, MTLSparseTextureMappingMode mode, M
     @synchronized (heap) {
         int m = 0;
         for (int i = 0; i < n; i++) {
-            const uint64_t key = ((uint64_t)(mip & 0xff) << 56) | ((uint64_t)(slice & 0xff) << 48) | ((uint64_t)tiles[i].ty << 24) | tiles[i].tx;
+            const uint64_t key = (uint64_t)mip << 56 | (uint64_t)slice << 32 | (uint64_t)tiles[i].ty << 16 | tiles[i].tx;
             NSNumber *have = t->_sparseTiles[@(key)];
             if (map == (have != nil)) continue;   // already mapped, or already unmapped
             int page = map ? nvmtl_page_alloc(&heap->_pool) : have.intValue;
-            if (page < 0) { nvlog("updateTextureMapping: the sparse heap is full (%u pages) - the rest of the region stays unmapped", heap->_pool.npages); break; }
+            if (page < 0) {
+                // No binding has been submitted. Preserve the old region as a unit.
+                while (m) nvmtl_page_free(&heap->_pool,(uint32_t)pages[--m]);
+                nvlog("updateTextureMapping: sparse heap full (%u pages), region unchanged", heap->_pool.npages);
+                break;
+            }
             blk[m] = (nvmtl_vk_sparse_blk){ (uint32_t)mip, (uint32_t)slice, tiles[i].x, tiles[i].y, 0, tiles[i].w, tiles[i].h, 1, (uint64_t)page * NVMTL_SPARSE_BLOCK_BYTES };
             keys[m] = key; pages[m] = page; m++;
         }
@@ -3455,6 +3469,13 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
     const MTLHazardTrackingMode hdHazard = NVMTL_SINCE(10.15, MTLHazardTrackingMode, hd.hazardTrackingMode, MTLHazardTrackingModeDefault);
     if (hdType == MTLHeapTypeSparse) {   // NVMTL_SPARSE_TEXTURES=1: one device memory carved into 64 KiB pages
         if (!nvmtl_vk_sparse_textures_ok()) { nvlog("newHeapWithDescriptor: a sparse heap needs NVMTL_SPARSE_TEXTURES=1 and sparse residency on this device -> nil"); return nil; }
+        if (@available(macOS 13.0, *)) {
+            if (hd.sparsePageSize && hd.sparsePageSize != MTLSparsePageSize64) {
+                nvlog("newHeapWithDescriptor: only 64 KiB sparse pages supported");
+                return nil;
+            }
+        }
+        if (hd.size > (uint64_t)INT32_MAX * NVMTL_SPARSE_BLOCK_BYTES) return nil;
         const NSUInteger size = (hd.size + NVMTL_SPARSE_BLOCK_BYTES - 1) / NVMTL_SPARSE_BLOCK_BYTES * NVMTL_SPARSE_BLOCK_BYTES;
         NVMTLHeap *sh = [NVMTLHeap new];
         sh->_dev = self; sh->_size = size; sh->_used = 0; sh->_storage = MTLStorageModePrivate; sh->_cache = hd.cpuCacheMode; sh->_type = MTLHeapTypeSparse; sh->_hazard = hdHazard;

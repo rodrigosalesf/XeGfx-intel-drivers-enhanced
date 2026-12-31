@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Map sparse Metal texture coordinates as tiles with clipped Vulkan edges.
+  Report the owning heap and sparse state, reject mismatched page geometry,
+  and implement both tile / pixel conversion methods. Opt-in only.
 - Check required results, stage order, logs and optional revision identity
   when reusing evidence. Add an offline host gate for clean checkouts.
 - Select display 12/13 features by exact integrated GPU IDs. Unknown

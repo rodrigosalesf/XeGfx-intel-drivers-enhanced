@@ -158,6 +158,29 @@ static void nvbt(const char *tag, int *count, int max);
 - (NSUInteger)resourcePatchingTypeForResourceType:(NSUInteger)a0 { return 0; }
 - (void)setMetalAssertionsEnabled:(BOOL)a0 { nvlog("setMetalAssertionsEnabled: (ignored)"); }
 - (NSUInteger)singleFPConfig { return 0; }
+- (void)convertSparsePixelRegions:(const MTLRegion *)src toTileRegions:(MTLRegion *)dst withTileSize:(MTLSize)tile
+                    alignmentMode:(MTLSparseTextureRegionAlignmentMode)mode numRegions:(NSUInteger)count {
+    if (!src || !dst) return;
+    const int inward=mode==MTLSparseTextureRegionAlignmentModeInward;
+    for (NSUInteger i=0;i<count;++i) {
+        const MTLRegion r=src[i];
+        const nvmtl_sparse_interval x=nvmtl_sparse_pixels_to_tiles(r.origin.x,r.size.width,tile.width,inward);
+        const nvmtl_sparse_interval y=nvmtl_sparse_pixels_to_tiles(r.origin.y,r.size.height,tile.height,inward);
+        const nvmtl_sparse_interval z=nvmtl_sparse_pixels_to_tiles(r.origin.z,r.size.depth,tile.depth,inward);
+        dst[i]=MTLRegionMake3D(x.origin,y.origin,z.origin,x.length,y.length,z.length);
+    }
+}
+- (void)convertSparseTileRegions:(const MTLRegion *)src toPixelRegions:(MTLRegion *)dst withTileSize:(MTLSize)tile
+                     numRegions:(NSUInteger)count {
+    if (!src || !dst) return;
+    for (NSUInteger i=0;i<count;++i) {
+        const MTLRegion r=src[i];
+        const nvmtl_sparse_interval x=nvmtl_sparse_tiles_to_pixels(r.origin.x,r.size.width,tile.width);
+        const nvmtl_sparse_interval y=nvmtl_sparse_tiles_to_pixels(r.origin.y,r.size.height,tile.height);
+        const nvmtl_sparse_interval z=nvmtl_sparse_tiles_to_pixels(r.origin.z,r.size.depth,tile.depth);
+        dst[i]=MTLRegionMake3D(x.origin,y.origin,z.origin,x.length,y.length,z.length);
+    }
+}
 // Sparse tile sizes are the device's own sparse block shapes (nvmtl_sparse_query.h); a format the device reports none for has size (0, 0, 0).
 static MTLSize nvmtl_sparse_size(NSUInteger type, NSUInteger pixelFormat, NSUInteger samples) {
     uint32_t vk = 0, bpp = 0, g[3] = { 0, 0, 0 }; int a8 = 0;
@@ -165,8 +188,12 @@ static MTLSize nvmtl_sparse_size(NSUInteger type, NSUInteger pixelFormat, NSUInt
     return MTLSizeMake(g[0], g[1], g[2]);
 }
 - (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)a0 pixelFormat:(NSUInteger)a1 sampleCount:(NSUInteger)a2 { return nvmtl_sparse_size(a0, a1, a2); }
-- (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)a0 pixelFormat:(NSUInteger)a1 sampleCount:(NSUInteger)a2 sparsePageSize:(NSInteger)a3 { return nvmtl_sparse_size(a0, a1, a2); }
+- (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)a0 pixelFormat:(NSUInteger)a1 sampleCount:(NSUInteger)a2 sparsePageSize:(NSInteger)a3 {
+    return a3==MTLSparsePageSize64 ? nvmtl_sparse_size(a0,a1,a2) : MTLSizeMake(0,0,0);
+}
 - (MTLSize)tileSizeWithTextureType:(NSUInteger)a0 pixelFormat:(NSUInteger)a1 sampleCount:(NSUInteger)a2 { return nvmtl_sparse_size(a0, a1, a2); }
 - (NSUInteger)sparseTileSizeInBytes { uint32_t g[3]; return (NSUInteger)nvmtl_sparse_tile_bytes(nvmtl_vk_sparse_granularity(VK_FORMAT_R8G8B8A8_UNORM, 0, 1, g) == 0); }
-- (NSUInteger)sparseTileSizeInBytesForSparsePageSize:(NSInteger)pageSize { return [self sparseTileSizeInBytes]; }
+- (NSUInteger)sparseTileSizeInBytesForSparsePageSize:(NSInteger)pageSize {
+    return pageSize==MTLSparsePageSize64 ? [self sparseTileSizeInBytes] : 0;
+}
 @end

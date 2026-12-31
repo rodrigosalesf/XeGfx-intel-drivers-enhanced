@@ -273,7 +273,7 @@ uint64_t nvmtl_vk_vram_bytes(void);
 void     nvmtl_vk_mem_split(uint64_t *vram, uint64_t *sys);
 int  nvmtl_vk_image_create_ms(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t samples, nvk_image *out);
 /* Sparse textures (NVMTL_SPARSE_TEXTURES=1). The image is made without memory; blocks are bound to a sparse heap's VkDeviceMemory. */
-typedef struct { uint32_t gran[3], first_tail, mips, layers, w, h; uint64_t tail_size, tail_offset, tail_stride; int single_tail, strict; } nvmtl_vk_sparse_info;
+typedef struct { uint32_t gran[3], first_tail, mips, layers, w, h, memory_types; uint64_t tail_size, tail_offset, tail_stride; int single_tail, strict; } nvmtl_vk_sparse_info;
 typedef struct { uint32_t mip, layer, x, y, z, w, h, d; uint64_t mem_off; } nvmtl_vk_sparse_blk;
 int  nvmtl_vk_sparse_textures_ok(void);
 uint64_t nvmtl_vk_timestamp_frequency(void);

@@ -5,7 +5,7 @@
  */
 
 /* nvmtl_sparse_map.h - the arithmetic of sparse texture mapping (NVMTL_SPARSE_TEXTURES=1): which tile blocks a region covers, which
- * mip levels live in the mip tail, and a page allocator over a sparse heap. Pure, so tools/test_sparse_map.c proves it offline. */
+ * mip levels live in the mip tail, and a page allocator over a sparse heap. Pure, so tools/tests/host/sparse_tiles.c proves it offline. */
 #ifndef NVMTL_SPARSE_MAP_H
 #define NVMTL_SPARSE_MAP_H
 #include <stdint.h>
@@ -18,6 +18,25 @@ typedef struct { uint32_t tx, ty, tz;     /* tile index at the level */
 
 static inline uint32_t nvmtl_sparse_dim(uint32_t base, uint32_t level) { const uint32_t v = level < 32 ? base >> level : 0u; return v ? v : 1u; }
 
+/* Half-open intervals. Covering a partial block rounds outward. An
+ * inward conversion returns only blocks wholly inside the request. */
+typedef struct { uint64_t origin, length; } nvmtl_sparse_interval;
+
+static inline nvmtl_sparse_interval nvmtl_sparse_pixels_to_tiles(uint64_t x, uint64_t n, uint64_t tile, int inward)
+{
+    if (!tile || !n || n > UINT64_MAX-x) return (nvmtl_sparse_interval){0, 0};
+    const uint64_t end=x+n;
+    const uint64_t first=x/tile + (inward && x%tile);
+    const uint64_t last=end/tile + (!inward && end%tile);
+    return (nvmtl_sparse_interval){first, last > first ? last-first : 0};
+}
+
+static inline nvmtl_sparse_interval nvmtl_sparse_tiles_to_pixels(uint64_t x, uint64_t n, uint64_t tile)
+{
+    if (!tile || x > UINT64_MAX/tile || n > UINT64_MAX/tile-x) return (nvmtl_sparse_interval){0, 0};
+    return (nvmtl_sparse_interval){x*tile, n*tile};
+}
+
 /* The first mip level in the mip tail: the first whose extent is smaller than one block in any dimension (Vulkan's
    imageMipTailFirstLod for the standard block shapes). `levels` when none is. */
 static inline uint32_t nvmtl_sparse_first_tail(uint32_t w, uint32_t h, uint32_t d, uint32_t levels, const uint32_t gran[3])
@@ -27,8 +46,9 @@ static inline uint32_t nvmtl_sparse_first_tail(uint32_t w, uint32_t h, uint32_t 
     return levels;
 }
 
-/* Metal's rule for a mapping region: the origin is a multiple of the tile size, and the size is too unless the region runs to
-   the level's edge. Returns NULL when valid, else the reason. */
+/* MTLResourceStateCommandEncoder supplies tile coordinates. Convert to
+ * Vulkan texel offsets only after checking the region against the mip's
+ * rounded-up tile grid. The last block can end at a partial image edge. */
 static inline const char *nvmtl_sparse_region_refusal(uint32_t w, uint32_t h, uint32_t d, uint32_t level, uint32_t first_tail, const uint32_t gran[3],
                                                       const uint32_t org[3], const uint32_t size[3])
 {
@@ -36,9 +56,8 @@ static inline const char *nvmtl_sparse_region_refusal(uint32_t w, uint32_t h, ui
     if (level >= first_tail) return "the level is in the mip tail, which is not mapped region by region";
     for (int i = 0; i < 3; i++) {
         if (!gran[i] || !size[i]) return "empty region or no tile size";
-        if (org[i] % gran[i]) return "the region origin is not a multiple of the tile size";
-        if (org[i] >= ext[i] || size[i] > ext[i] - org[i]) return "the region is outside the level";
-        if ((size[i] % gran[i]) && org[i] + size[i] != ext[i]) return "the region size is not a multiple of the tile size and does not reach the level's edge";
+        const uint32_t count = 1u + (ext[i] - 1u) / gran[i];
+        if (org[i] >= count || size[i] > count - org[i]) return "the tile region is outside the level";
     }
     return NULL;
 }
@@ -49,13 +68,16 @@ static inline int nvmtl_sparse_tiles(uint32_t w, uint32_t h, uint32_t d, uint32_
 {
     const uint32_t ext[3] = { nvmtl_sparse_dim(w, level), nvmtl_sparse_dim(h, level), nvmtl_sparse_dim(d, level) };
     int n = 0;
-    for (uint32_t z = org[2]; z < org[2] + size[2]; z += gran[2])
-        for (uint32_t y = org[1]; y < org[1] + size[1]; y += gran[1])
-            for (uint32_t x = org[0]; x < org[0] + size[0]; x += gran[0]) {
+    for (uint32_t z = 0; z < size[2]; ++z)
+        for (uint32_t y = 0; y < size[1]; ++y)
+            for (uint32_t x = 0; x < size[0]; ++x) {
                 if (n >= cap) return -1;
                 nvmtl_sparse_tile *t = &out[n++];
-                t->tx = x / gran[0]; t->ty = y / gran[1]; t->tz = z / gran[2]; t->x = x; t->y = y; t->z = z;
-                t->w = gran[0] < ext[0] - x ? gran[0] : ext[0] - x; t->h = gran[1] < ext[1] - y ? gran[1] : ext[1] - y; t->d = gran[2] < ext[2] - z ? gran[2] : ext[2] - z;
+                t->tx = org[0]+x; t->ty = org[1]+y; t->tz = org[2]+z;
+                t->x = t->tx*gran[0]; t->y = t->ty*gran[1]; t->z = t->tz*gran[2];
+                t->w = gran[0] < ext[0]-t->x ? gran[0] : ext[0]-t->x;
+                t->h = gran[1] < ext[1]-t->y ? gran[1] : ext[1]-t->y;
+                t->d = gran[2] < ext[2]-t->z ? gran[2] : ext[2]-t->z;
             }
     return n;
 }

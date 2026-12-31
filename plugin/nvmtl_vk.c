@@ -2931,14 +2931,30 @@ int nvmtl_vk_image_create_sparse(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_
     VkImage img = VK_NULL_HANDLE;
     if (pvkCreateImage(g_dev, &ici, NULL, &img) != VK_SUCCESS) { nvlog("sparse image %ux%u format %u: vkCreateImage refused it", w, h, vkfmt); return -1; }
     uint32_t nreq = 0; pvkGetImageSparseMemoryRequirements(g_dev, img, &nreq, NULL);
-    VkSparseImageMemoryRequirements req[8]; if (nreq > 8) nreq = 8;
+    VkSparseImageMemoryRequirements req[8];
+    if (!nreq || nreq > 8) { pvkDestroyImage(g_dev, img, NULL); return -1; }
     pvkGetImageSparseMemoryRequirements(g_dev, img, &nreq, req);
     int found = -1; for (uint32_t i = 0; i < nreq; i++) if (req[i].formatProperties.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) { found = (int)i; break; }
     if (found < 0) { pvkDestroyImage(g_dev, img, NULL); nvlog("sparse image: the device reports no sparse requirements for format %u", vkfmt); return -1; }
+    // This path binds exactly one standard 64 KiB page per colour block.
+    // Reject images requiring separate metadata or a different page layout.
+    VkMemoryRequirements mr;
+    pvkGetImageMemoryRequirements(g_dev, img, &mr);
+    const VkSparseImageFormatProperties *props = &req[found].formatProperties;
+    const VkExtent3D tile = props->imageGranularity;
+    if (nreq != 1 || props->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+        mr.alignment != NVMTL_SPARSE_BLOCK_BYTES ||
+        !nvmtl_sparse_block_is_standard(tile.width,tile.height,tile.depth,bpp,1)) {
+        nvlog("sparse image: unsupported block %ux%ux%u alignment %llu, %u requirements",
+              tile.width,tile.height,tile.depth,(unsigned long long)mr.alignment,nreq);
+        pvkDestroyImage(g_dev, img, NULL);
+        return -1;
+    }
     nvmtl_vk_sparse_info *si = calloc(1, sizeof *si);
     if (!si) { pvkDestroyImage(g_dev, img, NULL); return -1; }
     const VkSparseImageMemoryRequirements *r = &req[found];
     si->gran[0] = r->formatProperties.imageGranularity.width; si->gran[1] = r->formatProperties.imageGranularity.height; si->gran[2] = r->formatProperties.imageGranularity.depth;
+    si->memory_types = mr.memoryTypeBits;
     si->first_tail = r->imageMipTailFirstLod; si->mips = mips; si->layers = layers; si->w = w; si->h = h;
     si->tail_size = r->imageMipTailSize; si->tail_offset = r->imageMipTailOffset; si->tail_stride = r->imageMipTailStride;
     si->single_tail = (r->formatProperties.flags & VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT) != 0;

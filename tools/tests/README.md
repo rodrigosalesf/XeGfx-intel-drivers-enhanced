@@ -19,6 +19,21 @@ injected failures, and fixture checks without a running XeGfx installation.
   trees at test and verification time. Historical reports from other
   revisions remain available with the integrity-only form.
 
+## Sparse textures on the selected provider
+
+Run `sparse_tiles` for host arithmetic and `--require gpu_sparse`
+with the same explicit GPU, provider and translator inputs as `gpu_air`.
+The client first checks default refusal, then sets `NVMTL_SPARSE_TEXTURES=1`
+only in a private process. It requires a sparse queue, single-aspect
+RGBA8 images with standard 64 KiB blocks and a compatible memory type.
+It compares interior and clipped-edge transfers including row padding,
+repeated mapping and heap accounting. This checks 2D textures, without
+reading unbound pixels or assuming sparse buffers or a Metal 4 queue.
+
+The [Metal mapping contract](https://developer.apple.com/documentation/metal/mtlresourcestatecommandencoder/updatetexturemapping%28_%3Amode%3Aregion%3Amiplevel%3Aslice%3A%29)
+uses tile coordinates. Region conversion follows MTLDevice.h in the macOS
+26.5 SDK. Vulkan block dimensions and tail limits come from the driver.
+
 ## Display and task queues
 
 Use `--only display_ids --require display_ids --require xifb_tiles
