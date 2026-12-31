@@ -11,8 +11,7 @@ restrictions apply. No Mach wait runs in a VM callback or a shared workqueue.
 The thread samples the current level, then waits for a level change through
 `mach_vm_pressure_level_monitor`. The argument is a Mach level, not a dispatch
 event mask. The monitor can re-sample after an interrupted wait, at most three
-times in a row with a 100 ms delay. A repeated level does not issue another
-batch. Invalid levels and terminal errors end monitoring and remove the
+times in a row with a 100 ms delay. A repeated level never issues a second successful batch. Invalid levels and terminal errors end monitoring and remove the
 temporary pool limit. Normal operation has no periodic poll.
 
 | Level | Temporary pool limit | GEM target in 4 KiB pages |
@@ -25,9 +24,17 @@ temporary pool limit. Normal operation has no periodic poll.
 - The pool worker releases only spare chunks after taking them off its own
   lists. It stops speculative replenishment while pressure lasts. The user's
   pool settings and live buffers stay intact.
-- A closed submission gate, a sleeping or missing GPU, or a failed wake
-  prevents that GEM pass. The suspend path drains previously accepted passes.
-  The thread holds no stage lock during a pass or a wait.
+- A closed submission gate refuses the GEM pass with `-EBUSY`. If the
+  pressure stayed high through resume, simply waiting for a new level
+  would lose that request. In mode 2 the thread now checks the level
+  again after 100, 200 and 400 ms at most. It holds no stage lock,
+  PCI reference or submission admission across a delay. The gate is
+  checked again before reclaim. These delays do not force a GPU wake.
+- A change supersedes the deferred request. Normal pressure cancels it.
+  A sleeping, absent or lost device past the gate ends that attempt with
+  no retry. After success or exhaustion, the thread waits for a change.
+  The suspend path drains previously accepted passes. No retry is issued
+  during observation or for an empty shrinker list.
 - Each nonzero transition requests at most the current shrinkable size from
   `i915_gem_shrink` with `I915_SHRINK_UNBOUND` alone. The shim advertises no
   swap. The native shrinker filters for discardable objects, skips framebuffers
@@ -40,7 +47,9 @@ temporary pool limit. Normal operation has no periodic poll.
 Read `sysctl debug.xegfx_pressure` on a booted candidate. `monitor` records a
 Mach status, `last` the last bridge result. `samples` counts the initial
 observation and changes. `batches` includes successful checks with no
-candidates. `skips` counts refusals. `scanned_pages` and `gem_pages` come from
+candidates. `skips` counts individual refusals, including a refused retry.
+`rechecks` counts deferred Mach samples scheduled after a busy gate.
+They do not increase `samples` when the level remains unchanged. `scanned_pages` and `gem_pages` come from
 i915. `pool_release_bytes` counts cached runs returned to IOKit by the worker
 under pressure. The pool acts asynchronously. GEM pages may pass through this
 same cache. Adding the counters would double count memory. Neither proves a

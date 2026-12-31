@@ -1419,9 +1419,9 @@ xegfx_pressure_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 	xg_pressure_stats s = gPressure;
 	IOLockUnlock(gStageLock);
 	snprintf(b, sizeof(b), "mode %u level %u monitor %d samples %u interrupted %u batches %u skips %u last %d "
-	    "scanned_pages %llu gem_pages %llu pool_release_bytes %llu", s.mode, s.level, s.monitor,
+	    "scanned_pages %llu gem_pages %llu pool_release_bytes %llu rechecks %u", s.mode, s.level, s.monitor,
 	    s.samples, s.interrupted, s.batches, s.skips, s.last, s.scanned, s.gem_pages,
-	    (unsigned long long)xg_vm_pool_reclaimed() << PAGE_SHIFT);
+	    (unsigned long long)xg_vm_pool_reclaimed() << PAGE_SHIFT, s.rechecks);
 	return SYSCTL_OUT(req, b, strlen(b) + 1);
 }
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_pressure, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,

@@ -212,7 +212,11 @@ Run `--only xg_ggtt --require xg_ggtt --require 'xg_pm_*' --require xg_pressure 
 the two suspend gates, refusal and rollback, monitor transitions, reclaim
 admission and cached page release. The [pressure guide](../../docs/xg_pressure.md)
 details the host substitutions and the limits of those tests. These jobs
-leave the laptop awake and do not induce memory pressure.
+leave the laptop awake and do not induce memory pressure. The pressure
+fixture exercises a gate reopening on the first or final recheck, persistent
+refusal, downgrade, cancellation, interrupted waits and terminal errors.
+A resample must occur without holding the PCI device or submission gate.
+One persistent pressure level must never cause two successful GEM batches.
 
 `xg_ggtt` injects loss between the original three probes, changes in snapshot
 size, invalid page ranges and allocation failures. The MMIO array records every
