@@ -50,9 +50,13 @@ live web page or capture of the desktop is needed.
   by using an in-memory test keychain. The process keeps its normal home
   directory and never reuses an existing browser profile. Do not reset the
   macOS keychain for this test. It requires an Intel Metal renderer.
-  A nonzero exit, watchdog,
-  GPU process crash or reported invalid mailbox fails the job even if
-  the DOM already contains valid pixels.
+  A nonzero exit, watchdog, GPU process crash or graphics error fails the
+  job even if the DOM already contains valid pixels. The same headless
+  invocation must also write the last composited frame of the local
+  page. An independent [Core Graphics checker](gpu/web_surface.c)
+  compares all 9,216 pixels against the expected pattern and verifies
+  its own rejection of two deliberately altered channels. The evidence
+  contains only the synthetic page image in `surface.png`.
 * Each browser checks all four channels of 128 by 72 pixels over 64
   frames in WebGL 2 and the vertically flipped Canvas 2D copy. Two
   deliberate corruptions must be detected. Timing includes synchronous

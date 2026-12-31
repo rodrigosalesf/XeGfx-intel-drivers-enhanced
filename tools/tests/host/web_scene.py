@@ -33,7 +33,7 @@ class WebScene(unittest.TestCase):
     def test_chrome_uses_a_test_keychain_and_its_own_profile(self):
         with tempfile.TemporaryDirectory() as name:
             tmp = Path(name)
-            args, env = web_scene.chrome_client(Path('/fixture/Chrome'), tmp, 'file:///probe.html')
+            args, env = web_scene.chrome_client(Path('/fixture/Chrome'), tmp)
             self.assertEqual(env['HOME'], pwd.getpwuid(os.getuid()).pw_dir)
             self.assertNotIn('DYLD_INSERT_LIBRARIES', env)
             self.assertNotIn('CHROME_USER_DATA_DIR', env)
@@ -45,17 +45,33 @@ class WebScene(unittest.TestCase):
                                                       '--remote-debugging-port')) for arg in args))
             self.assertEqual([a for a in args if str(a).startswith('--user-data-dir=')],
                              ['--user-data-dir=' + str(tmp / 'profile')])
+            self.assertEqual(args[-1], (web_scene.HERE / 'probe.html').as_uri())
+            self.assertIn('--screenshot=' + str(tmp / 'surface.png'), args)
+            self.assertIn('--window-size=128,72', args)
+            self.assertIn('--force-device-scale-factor=1', args)
+            self.assertIn('--dump-dom', args)
+            self.assertNotIn('--remote-debugging-pipe', args)
             self.assertFalse((tmp / 'profile').exists())
             (tmp / 'profile').mkdir()
             with self.assertRaises(ValueError):
-                web_scene.chrome_client(Path('/fixture/Chrome'), tmp, 'file:///probe.html')
+                web_scene.chrome_client(Path('/fixture/Chrome'), tmp)
+
+    def test_missing_and_stale_compositor_evidence(self):
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            with self.assertRaises(ValueError):
+                web_scene.check_surface(tmp, tmp)
+            (tmp / 'surface.png').symlink_to(Path(__file__).resolve())
+            with self.assertRaises(ValueError):
+                web_scene.check_surface(tmp, tmp)
 
     def test_shutdown_is_checked_even_after_a_valid_dom(self):
         # The browser can return the entire DOM and then fail on shutdown.
         msg = 'CVDisplayLinkCreateWithCGDisplay failed. CVReturn: -6670\n'
         for rc, problem in [(2, 'Teardown watchdog expired'), (0, 'Invalid mailbox.'),
                             (0, 'SharedImageManager::ProduceOverlay:'), (2, ''),
-                            (0, 'GPU process exited unexpectedly'), (0, 'Teardown watchdog expired')]:
+                            (0, 'GPU process exited unexpectedly'), (0, 'Teardown watchdog expired'),
+                            (0, '[1:ERROR:gpu/vulkan/device.cc:1] test error')]:
             with self.subTest(rc=rc, issue=problem), tempfile.TemporaryDirectory() as name:
                 out = Path(name)
                 with self.assertRaises(RuntimeError):

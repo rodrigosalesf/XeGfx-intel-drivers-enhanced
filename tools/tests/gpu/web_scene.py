@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """Offscreen WebGL and canvas readback or main display timing, using the installed stack."""
 import argparse
+from collections import Counter
 from html import unescape
 import json
 import math
@@ -74,7 +75,10 @@ def check_client(out, code, stderr, *, engine):
     problems = {k: stderr.count(v) for k, v in fields.items()}
     cv_errors = [int(x) for x in re.findall(
         r'CVDisplayLinkCreateWithCGDisplay failed\. CVReturn: (-?\d+)', stderr)]
-    report = dict(exit=code, display_link_errors=cv_errors, **problems)
+    sources = Counter(re.findall(r'ERROR:([\w./-]+\.(?:cc|mm|cpp)):\d+', stderr))
+    problems['graphics_errors'] = sum(n for name, n in sources.items()
+                                      if name.startswith(('gpu/', 'components/viz/')))
+    report = dict(exit=code, display_link_errors=cv_errors, error_sources=sources, **problems)
     (out / 'client.json').write_text(json.dumps(report, indent=2) + '\n')
     # Only headless Chrome can report a virtual display with no CGDisplayID.
     unexpected = any(engine != 'chrome' or value != -6670 for value in cv_errors)
@@ -95,18 +99,34 @@ def parse_scene(raw, engine):
     return result
 
 
-def chrome_client(executable, tmp, url):
+def chrome_client(executable, tmp):
     # A fake HOME can trigger the macOS missing-keychain dialog. Isolate the
     # browser profile instead, and use Chromium's own browser-test keychain.
     profile = tmp / 'profile'
     if profile.exists() or profile.is_symlink() or not tmp.is_absolute():
         raise ValueError('expected a new private Chrome profile')
     env = dict(HOME=pwd.getpwuid(os.getuid()).pw_dir, PATH='/usr/bin:/bin:/usr/sbin:/sbin')
+    # Request the compositor output before shutdown, in addition to the DOM.
+    # No startup tab, listener or external URL is needed.
     command = [executable, '--headless', '--no-first-run', '--no-default-browser-check',
                '--use-mock-keychain', '--disable-background-networking', '--disable-sync',
                '--disable-component-update', '--disable-extensions',
-               '--user-data-dir=' + str(profile), '--dump-dom', url]
+               '--user-data-dir=' + str(profile), '--dump-dom', '--window-size=128,72',
+               '--force-device-scale-factor=1', '--screenshot=' + str(tmp / 'surface.png'),
+               (HERE / 'probe.html').as_uri()]
     return command, env
+
+
+def check_surface(tmp, out):
+    image = tmp / 'surface.png'
+    if image.is_symlink() or not image.is_file() or not 0 < image.stat().st_size <= 256*1024:
+        raise ValueError('missing or invalid compositor image')
+    checker = out / 'web_surface'
+    subprocess.run(['xcrun', 'clang', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
+                    HERE / 'web_surface.c', '-framework', 'CoreGraphics', '-framework',
+                    'CoreFoundation', '-framework', 'ImageIO', '-o', checker], check=True, timeout=60)
+    subprocess.run([checker, image], check=True, timeout=10)
+    image.rename(out / image.name)
 
 
 def run(engine, out, chrome):
@@ -125,7 +145,7 @@ def run(engine, out, chrome):
             subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '-R=' + requirement,
                             bundle], check=True, timeout=120)
             version = plistlib.loads(info.read_bytes())['CFBundleShortVersionString']
-            command, env = chrome_client(executable, Path(tmp), html.as_uri())
+            command, env = chrome_client(executable, Path(tmp))
         else:
             env = dict(PATH='/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR=tmp + '/')
             exe = out / engine
@@ -152,7 +172,8 @@ def run(engine, out, chrome):
         (out / 'readback.json').write_text(json.dumps(result, indent=2) + '\n')
         summary = validate(result, engine)
         if engine == 'chrome':
-            summary['chrome_version'] = version
+            check_surface(Path(tmp), out)
+            summary.update(chrome_version=version, composited_frame=63, composited_pixels=128*72)
         return dict(renderer=result['renderer'], frames=result['frames'], pixels_per_path=result['pixels'],
                     display_link_errors=result['display_link_errors'], **summary)
 
