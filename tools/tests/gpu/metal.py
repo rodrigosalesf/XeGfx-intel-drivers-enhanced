@@ -18,7 +18,7 @@ def main():
     cli.add_argument('--provider', type=Path, required=True)
     cli.add_argument('--translator', type=Path, required=True)
     cli.add_argument('--output', type=Path, required=True)
-    cli.add_argument('--suite', choices=['events', 'residency'], required=True)
+    cli.add_argument('--suite', choices=['events', 'residency', 'surface'], required=True)
     args = cli.parse_args()
     out = args.output.resolve()
     out.mkdir(mode=0o700)
@@ -28,7 +28,7 @@ def main():
     command('/usr/bin/xcrun', 'clang', '-arch', 'x86_64', '-std=gnu11', '-O1',
             '-Wall', '-Wextra', '-Werror', '-mmacosx-version-min=26.0',
             '-fobjc-arc', '-fblocks', '-framework', 'Foundation', '-framework', 'Metal',
-            '-framework', 'IOKit', HERE / (args.suite + '.m'), '-o', app)
+            '-framework', 'IOKit', '-framework', 'IOSurface', HERE / (args.suite + '.m'), '-o', app)
 
     def run(name, **options):
         home = out / name

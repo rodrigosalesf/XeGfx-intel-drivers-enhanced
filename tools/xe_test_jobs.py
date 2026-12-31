@@ -132,7 +132,7 @@ def jobs(a, out):
     require = ('gpu', 'provider', 'translator')
     yield Job('gpu_archive', 'gpu', [('roundtrip', python + ['tools/tests/gpu/archive.py',
               '--provider', a.provider, '--translator', a.translator, '--output', out / 'gpu_archive/run'])], require)
-    for suite in ('events', 'residency'):
+    for suite in ('events', 'residency', 'surface'):
         name = 'gpu_' + suite
         yield Job(name, 'gpu', [('client', python + ['tools/tests/gpu/metal.py',
                   '--suite', suite, '--provider', a.provider, '--translator', a.translator,
