@@ -2041,6 +2041,61 @@ extern struct sysctl_oid sysctl__debug_xeaccel_iop_xe_flip, sysctl__debug_xeacce
 extern struct sysctl_oid sysctl__debug_xeaccel_colour, sysctl__debug_xeaccel_colour_vid, sysctl__debug_xeaccel_colour_err, sysctl__debug_xeaccel_colour_dirty;
 extern struct sysctl_oid sysctl__debug_xeaccel_iop_xe_flip_pause, sysctl__debug_xeaccel_iop_xe_flip_pauses, sysctl__debug_xeaccel_iop_xe_flip_pause_late;
 #include "../../XeGfxIntelFB/xifb_pacing.h"
+#include "../../XeGfxIntelFB/xifb_panel_target.h"
+#include "xe_panel_timing.h"
+// Explicit observation only. A reader must never stall presentation.
+// The single display worker owns the break flag until its next sample.
+static IOLock *gXeTimeLock;
+static XePanelTime::Ledger gXeTimes;
+static SInt64 gXeTimeDrops;
+static bool gXeTimeBreak;
+
+static void nvXeTimeNote(const XePanelTime::Span *span)
+{
+    if (!IOLockTryLock(gXeTimeLock)) {
+        OSAddAtomic64(1, &gXeTimeDrops);
+        gXeTimeBreak = true;
+        return;
+    }
+    if (gXeTimeBreak || !span) gXeTimes.reset();
+    gXeTimeBreak = false;
+    if (span) gXeTimes.observe(*span);
+    IOLockUnlock(gXeTimeLock);
+}
+
+static int nvXeTimeRead SYSCTL_HANDLER_ARGS
+{
+    XePanelTime::Ledger s = {};
+    IOLockLock(gXeTimeLock);
+    s = gXeTimes;
+    const SInt64 drops = __atomic_load_n(&gXeTimeDrops, __ATOMIC_RELAXED);
+    IOLockUnlock(gXeTimeLock);
+    char text[768];
+    const int n = snprintf(text, sizeof text,
+        "v=1 live=%llu copied=%llu failed=%llu unknown=%llu bad=%llu drops=%lld "
+        "intervals=%llu over1667=%llu long=%llu three=%llu idle=%llu "
+        "handoff=%llu prepare=%llu latch=%llu request_ns=%llu build_ns=%llu wait_ns=%llu",
+        s.live, s.copied, s.failed, s.unknown, s.bad, drops,
+        s.intervals, s.over1667, s.longGap, s.three, s.idle,
+        s.handoff, s.prepare, s.latch, s.requestNs, s.buildNs, s.waitNs);
+    if (n < 0 || (size_t)n >= sizeof text) return EOVERFLOW;
+    return SYSCTL_OUT(req, text, n+1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, xeaccel_panel60, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, nvXeTimeRead, "A", "Native eDP worker confirmation intervals, cumulative");
+
+static void nvXeTimeStart()
+{
+    int flag = 0;
+    if (!PE_parse_boot_argn("-xegfx_present_trace", &flag, sizeof flag) ||
+        gXeHdmiMirror || !NVAccel::gAccel || gXeTimeLock) return;
+    auto *pci = NVAccel::gAccel->fPCI;
+    if (!pci || !XifbBoard::pace60(pci->configRead16(0), pci->configRead16(2),
+                                   pci->configRead16(0x2c), pci->configRead16(0x2e))) return;
+    gXeTimeLock = IOLockAlloc();
+    if (gXeTimeLock) sysctl_register_oid(&sysctl__debug_xeaccel_panel60);
+}
+
 // Held for the resident lifetime like the framebuffer mode selector.
 // No symbol lookup or allocation on the per-frame wait path.
 static const OSSymbol *gXeWaitPlane60;
@@ -2049,6 +2104,7 @@ static bool nvXeFlipHome(IOService *fb);
 static int gIopXeFlip = 1;   // on by default since 032xeflip passed (19/12); boot-arg -xegfxnoflip starts with it off
 static void nvXeVblSysctls(void)
 {
+    nvXeTimeStart();
     int tune = 0;
     if (!gXeWaitPlane60 && PE_parse_boot_argn("-xegfx_vsync_tune", &tune, sizeof tune))
         gXeWaitPlane60 = OSSymbol::withCStringNoCopy("xgWaitPlane60");
@@ -2548,7 +2604,7 @@ static bool nvXeFlipPause(IOService *fb, unsigned h)
     return live;
 }
 // 0: on the panel; 1: not shown (the composite never finished, the panel keeps its picture); 2: copy it
-static int nvXeFlipFrame(void)
+static int nvXeFlipFrame(XePanelTime::Span *span)
 {
     IOSurface *s = gXeSwap.s; IOService *fb = gXeSwap.fb;
     const unsigned w = gXeSwap.w, h = gXeSwap.h, pitch = gXeSwap.pitch;
@@ -2599,6 +2655,11 @@ static int nvXeFlipFrame(void)
     });
     if (status != XifbPacing::Declined)
         OSAddAtomic64(1, live ? &gCntIopVblHit : &gCntIopVblMiss);
+    if (span) {
+        absolutetime_to_nanoseconds(t0, &span->arm);
+        absolutetime_to_nanoseconds(mach_absolute_time(), &span->done);
+        span->outcome = live ? XePanelTime::Outcome::Live : XePanelTime::Outcome::Unknown;
+    }
     gXeFlipUs = (int)nvXeUs(t0);
     if (gXeFlipUs > gXeFlipUsMax) gXeFlipUsMax = gXeFlipUs;
     // A mode switch or missing live address is a failed presentation.
@@ -2691,9 +2752,21 @@ static void nvXeHdmiSend(IOService *fb,IOSurface *s,unsigned head,const void *sr
 static void nvXeSwapRun(void *, void *)
 {
     NVDisplayPipe *pipe = gXeSwap.pipe; IOService *fb = gXeSwap.fb; IOSurface *s = gXeSwap.s;
-    const int fl = nvXeFlipFrame();
+    XePanelTime::Span timing = {};
+    XePanelTime::Span *span = nullptr;
+    if (gXeTimeLock && gXeSwap.head == 4 && gXeSwap.w == XifbPacing::NativeW &&
+        gXeSwap.h == XifbPacing::NativeH && NVAccel::gAccel &&
+        NVAccel::gAccel->fPanelLines == XifbPacing::NativeH) {
+        span = &timing;
+        absolutetime_to_nanoseconds(gXeSwap.t0, &span->request);
+    }
+    const int fl = nvXeFlipFrame(span);
     bool shown = fl == 0;
     if (fl == 2) shown = nvXeFlipHome(fb) && nvXeSwapCopy();
+    if (gXeTimeLock) {
+        if (span && fl == 2 && shown) span->outcome = XePanelTime::Outcome::Copy;
+        nvXeTimeNote(span);
+    }
     if (shown) {
         if (gXeHdmiMirror)
             nvXeHdmiSend(fb,s,gXeSwap.head,gXeSwap.src,gXeSwap.w,gXeSwap.h,gXeSwap.pitch,

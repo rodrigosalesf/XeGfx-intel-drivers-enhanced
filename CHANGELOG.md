@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Measure consecutive 46a3 eDP worker confirmations with the optional
+  `-xegfx_present_trace` switch. Break the series on an unconfirmed
+  surface. Reusing an address on the tuned path requires a fresh pipe frame.
 - Add a paired, opt-in IntelFB and Accel worker wait for the native
   46a3 eDP mode (`-xegfx_vsync_tune`). Borrow VBlank without replacing
   IOGraphics clients, confirm the armed address and keep mappings on a

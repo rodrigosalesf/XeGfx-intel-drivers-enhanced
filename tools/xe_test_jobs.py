@@ -37,6 +37,7 @@ HOST = {
     'mesh_grid': 'tools/tests/host/mesh_grid.c',
     'display_ids': 'tools/tests/host/display_ids.cpp',
     'panel_depth': 'tools/tests/host/panel_depth.cpp',
+    'panel_timing': 'tools/tests/host/panel_timing.cpp',
     'panel_pacing': 'tools/tests/host/panel_pacing.cpp',
     'visual_reference': 'tools/test_xifb_visual.cpp',
     'visual_roundtrip': 'aci/tests/visual.cpp',

@@ -28,6 +28,15 @@ framebuffer. It checks repeated mode selection, a delayed MSA, three
 exhausted retries and the negative dither control. Physical resume and a
 camera comparison on the panel are separate tests.
 
+The CPU job `panel_timing` tests the thresholds and phase counters of
+`-xegfx_present_trace`. This independent observation flag enables
+`debug.xeaccel_panel60` on the target board. Subtract two snapshots.
+For intervals over 25 ms the counters locate the first boundary beyond
+one nominal refresh. `handoff` is already late at dispatch, `prepare` is
+first late before the arm and `latch` is late by confirmation. These are
+timing boundaries, not root causes. Long idle intervals are included.
+Copies, missing observations and invalid times break the series.
+
 The paired `-xegfx_vsync_tune` experiment requires the reference
 46a3 board, its qualified eDP panel, a native 1080p60 linear primary,
 an available display IRQ and default panel power settings. Older peers
