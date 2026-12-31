@@ -16,7 +16,11 @@ import snapshot
 
 FORWARD = ('3 flat fresh', '2 layers fresh', '3 layers fresh', '3 layers latest', '2 layers latest')
 WINDOWS = ('3 layers latest', '3 glass latest', '3 resize latest', '3 glassresize latest')
+# Pair adjacent trials, then reverse the entire block to balance run order.
+BUFFERS = ('2 glass latest', '3 glass latest', '3 resize latest', '2 resize latest',
+           '2 glassresize latest', '3 glassresize latest')
 PLANS = {'windows': WINDOWS + tuple(reversed(WINDOWS)), 'glassresize': (WINDOWS[-1],),
+         'buffers': BUFFERS + tuple(reversed(BUFFERS)),
          'pair': ('3 flat latest', '3 layers latest'),
          'matrix': FORWARD + tuple(reversed(FORWARD)),
          'control': ('3 flat latest',),
@@ -134,9 +138,38 @@ def run(dest, app, config):
     return result['provider']
 
 
+def buffer_pairs(runs):
+    """Preserve every paired result. Client request time is not input latency."""
+    plan = PLANS['buffers']
+    require(len(runs) == len(plan), 'incomplete buffer experiment')
+    identity = None
+    for row, spec in zip(runs, plan):
+        require(spec.split() == [str(row['buffers']), row['scene'], row['policy']] and
+                row['requested'] == row['presented'] == row['completed'] == 240,
+                'unexpected trial or incomplete series')
+        comp = row['composition']
+        current = (row['provider'], row['period_ms'], comp['reduced_transparency'], comp['reduced_motion'])
+        require(identity is None or identity == current, 'changed provider, period or preferences')
+        identity = current
+
+    def metrics(row):
+        latency = row['request_to_screen_ms']
+        return dict(fps=row['fps'], long_gaps=row['long_gaps'], acquire_ms=row['acquire_ms']['p50'],
+                    median_ms=latency['p50'], p95_ms=latency['p95'])
+
+    result = []
+    for i in range(0, len(plan), 2):
+        trial = runs[i:i+2]
+        two, three = (metrics(r) for r in sorted(trial, key=lambda x: x['buffers']))
+        result.append(dict(scene=trial[0]['scene'], first=trial[0]['buffers'],
+                           trials=[i+1, i+2], two=two, three=three,
+                           delta_2_minus_3={k: round(v-three[k], 6) for k, v in two.items()}))
+    return result
+
+
 def main():
     if len(sys.argv) != 4 or sys.argv[3] not in PLANS:
-        raise SystemExit('usage: record.py CLIENT NEW_DIRECTORY control|load|pair|matrix|glassresize|windows')
+        raise SystemExit('usage: record.py CLIENT NEW_DIRECTORY control|load|pair|matrix|glassresize|windows|buffers')
     require(os.geteuid() != 0, 'use a normal user account')
     app, dest, plan = Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]), PLANS[sys.argv[3]]
     snapshot.output('/usr/bin/codesign', '--verify', '--strict', app)
@@ -149,6 +182,10 @@ def main():
         current = run(dest / f'p{i:02}', app, cfg)
         require(provider is None or provider == current, 'mixed providers')
         provider = current
+    if sys.argv[3] == 'buffers':
+        runs = [json.loads((dest / f'p{i:02}' / 'run.json').read_text())['client']
+                for i in range(1, len(plan)+1)]
+        save(dest / 'pairs.json', buffer_pairs(runs))
     save(dest / 'done.json', dict(provider=provider, runs=len(plan), sha256=digest))
 
 

@@ -120,6 +120,33 @@ class PanelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             analyze.parse('\n'.join(lines))
 
+    def test_balanced_queue_comparison(self):
+        configs = record.PLANS['buffers']
+        self.assertEqual(len(configs), 12)
+        self.assertEqual(configs, configs[::-1])
+        runs = []
+        for spec in configs:
+            b, scene, policy = spec.split()
+            runs.append(dict(buffers=int(b), scene=scene, policy=policy, provider='one',
+                             requested=240, presented=240, completed=240, period_ms=16.664485,
+                             fps=40 + int(b), long_gaps=40, composition=dict(
+                                 reduced_motion=False, reduced_transparency=False),
+                             request_to_screen_ms=dict(p50=int(b)*20, p95=int(b)*40),
+                             acquire_ms=dict(p50=int(b)*5)))
+        pairs = record.buffer_pairs(runs)
+        self.assertEqual([p['scene'] for p in pairs],
+                         ['glass','resize','glassresize','glassresize','resize','glass'])
+        self.assertTrue(all(p['delta_2_minus_3']['median_ms'] == -20 and
+                            p['delta_2_minus_3']['fps'] == -1 for p in pairs))
+        self.assertEqual([pairs[i]['first'] for i in (0, 5)], [2,3])
+        for updates in (dict(scene='layers'), dict(provider='other'), dict(buffers=3),
+                        dict(period_ms=16.70), dict(completed=239), dict(presented=239),
+                        dict(composition=dict(reduced_motion=True, reduced_transparency=False))):
+            with self.assertRaises(ValueError):
+                record.buffer_pairs([dict(runs[0], **updates)] + runs[1:])
+        with self.assertRaises(ValueError):
+            record.buffer_pairs(runs[:-1])
+
     def test_one_missed_period(self):
         r=analyze.parse(fixture())
         self.assertEqual((r['presented'],r['intervals'],r['long_gaps'],r['two_cycles']),(240,239,1,1))

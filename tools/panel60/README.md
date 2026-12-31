@@ -14,6 +14,7 @@ python3 -IB tools/panel60/record.py "$lab/pace" "$lab/ab" pair
 python3 -IB tools/panel60/analyze.py "$lab/ab/p02/frames.log"
 python3 -IB tools/panel60/record.py "$lab/pace" "$lab/matrix" matrix
 python3 -IB tools/panel60/record.py "$lab/pace" "$lab/windows" windows
+python3 -IB tools/panel60/record.py "$lab/pace" "$lab/buffers" buffers
 ```
 
 Use a fresh output directory per run. `control` and `load` run a single scene. `pair` runs both with three drawables and the latest tick. `matrix` runs five configurations in forward, then reverse order. The recorded provider UUID and executable hash should match within comparisons. Each run preserves `before.json`, `after.json`, raw `frames.log`, diagnostics and `run.json`. Only completed sets have `done.json`. Keep raw files local.
@@ -28,6 +29,15 @@ number of distinct changes and reported accessibility preferences.
 This is a controlled AppKit load, separate from Mission Control and
 interactive user gestures.
 
+The `buffers` plan holds the latest-tick policy constant and pairs two
+and three drawables in the glass, resize and combined scenes. It runs
+six adjacent pairs, reversing the order of each pair on its second pass.
+Read `pairs.json` alongside the individual logs. Deltas are two minus three.
+A lower median from just before requesting a drawable to its presentation
+may coexist with unchanged or worse FPS. This includes acquisition,
+submission and scheduling. It is not a measure of pointer or input latency.
+Keep the same boot, build and display settings across the entire set.
+
 The sampler checks the adapter, display, profile, power policy and diagnostic service. Use the qualified reference visual profile with default panel power settings. It passes fixed offsets to `debug.xefb_reg`. The input selects a diagnostic register, the output reads that register. The service uses a shared selector, so keep register readers exclusive. The two additional frame counter reads cover the entire child process and include warmup. No register values are written. No physical addresses or pixels are collected.
 
 ## Interpretation
@@ -35,7 +45,7 @@ The sampler checks the adapter, display, profile, power policy and diagnostic se
 * `flat` clears the visible 640×360 CAMetalLayer. `layers` adds 28 translucent moving and resizing layers, shadows and an in-window material. Neither scene reproduces a specific system animation.
 * `fresh` waits for the next CVDisplayLink callback even if one arrived during a late commit. `latest` consumes the most recent tick at most once. The 2/3 setting controls the client's drawable pool. WindowServer keeps its own scheduling policy.
 * The main series uses 240 requests after 30 warmup frames. `presentedTime` is the drawable's presentation time. Zero or missing timestamps, completion errors and lost visibility remain explicit. A gap spanning a missing timestamp is counted once. Time to acquire a drawable includes backpressure. It does not isolate GPU execution.
-* `over_16_67` uses the literal threshold in ms. `long_gaps` uses more than 1.5 nominal periods and `three_plus` uses more than 2.5. Percentiles use nearest rank. The average rate uses the number of intervals divided by their total duration. The tool does not certify stable 60 FPS just because a log is complete.
+* `over_16_67` counts intervals strictly longer than 16.67 ms. `exact_16_67` counts equal intervals separately using the nine logged decimal places. `long_gaps` uses more than 1.5 nominal periods and `three_plus` uses more than 2.5. Percentiles use nearest rank. The average rate uses the number of intervals divided by their total duration. The tool does not certify stable 60 FPS just because a log is complete.
 * `pipe.hz` measures the hardware frame counter. `client.desktop` is available only with the ACI timing service and brackets the first and last measured submissions. The optional `worker` and `mapping` deltas bracket the entire process. All three driver measurements include other desktop activity. The per-drawable series is specific to this client.
 
 ## Isolated driver controls
