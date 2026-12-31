@@ -21,6 +21,11 @@ injected failures, and fixture checks without a running XeGfx installation.
 
 ## Internal panel recovery
 
+[Internal display laboratory](../panel60/README.md) documents snapshots,
+hardware counter checks and a visible client on a qualified 46a3.
+The jobs `panel_tools` and `build_panel_client` exercise the analyzers and
+compile the client. They never launch a window or read physical registers.
+
 Run `--only visual_reference --require visual_reference --require panel_depth
 --require visual_roundtrip --require xifb_sim --require build_intelfb` with a
 kernel SDK. The simulator changes the hardware model behind the real

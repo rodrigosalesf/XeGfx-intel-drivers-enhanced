@@ -104,6 +104,7 @@ def jobs(a, out):
         yield Job(name, 'cpu', [('compile', compiler + flags + [source, '-o', binary]),
                                 ('execute', [binary])])
     for name, script in [('runner_contract', 'tools/tests/host/runner_contract.py'),
+                         ('panel_tools', 'tools/tests/host/panel_tools.py'),
                          ('stream_evidence', 'tools/tests/host/stream_check.py'),
                          ('web_evidence', 'tools/tests/host/web_scene.py'),
                          ('player_evidence', 'tools/tests/host/player.py'),
@@ -138,6 +139,10 @@ def jobs(a, out):
         dest = out / ('build_' + name)
         yield Job('build_' + name, 'build', [('compile', ['/bin/bash', 'build/build_xegfx' + name + '.sh'])],
                   required, {'SDKROOT': str(a.kext_sdk), 'OGKM': str(a.ogkm), 'OUTROOT': str(dest)})
+    yield Job('build_panel_client', 'build', [
+        ('compile', ['/bin/bash', 'tools/panel60/buildpace.sh', 'tools/panel60/pace.m',
+                     out / 'build_panel_client/pace'])],
+        ('plugin_sdk',), {'SDKROOT': str(a.plugin_sdk)})
     yield Job('build_webkit', 'build', [('compile', ['/bin/bash', 'build/build_xegfxwebkit.sh', out / 'build_webkit'])],
               ('web_deps',), {'DEPS': str(a.web_deps)})
     yield Job('build_plugin', 'build', [('compile', ['/bin/bash', 'build/build_plugin.sh']),
