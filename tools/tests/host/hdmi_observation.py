@@ -14,6 +14,71 @@ import hdmi_probe as probe
 sys.path.pop(0)
 
 
+class AudioPath(unittest.TestCase):
+    def setUp(self):
+        self.gpu = {'nmxgpu-claimed': True, 'class-code': bytes.fromhex('00000300'),
+                    'vendor-id': 0x8086, 'hda-gfx': 'PRIVATE'}
+        self.codec = {'IOHDACodecVendorID': 0x10ec0256, 'IOHDACodecAddress': 0}
+        self.controller = {'IOClass': 'AppleHDAController', 'SimpleHDAControllerStarted': True,
+                           'IORegistryEntryChildren': [self.codec]}
+        self.pci = {'class-code': bytes.fromhex('00010400'), 'vendor-id': bytes.fromhex('86800000'),
+                    'device-id': bytes.fromhex('c8510000'), 'hda-gfx': b'PRIVATE\x00',
+                    'IORegistryEntryChildren': [{'IOClass': 'PRIVATE'}, self.controller]}
+
+    def snapshot(self, hdef=None, gpu=None):
+        calls = []
+
+        def read(argv):
+            self.assertEqual(argv[:5], ['/usr/sbin/ioreg', '-a', '-l', '-r', '-d'])
+            calls.append(argv[5:])
+            if argv[5:] == ['3', '-n', 'HDEF']:
+                return plistlib.dumps([self.pci] if hdef is None else hdef)
+            self.assertEqual(argv[5:], ['1', '-k', 'nmxgpu-claimed'])
+            return plistlib.dumps([self.gpu] if gpu is None else gpu, fmt=plistlib.FMT_BINARY)
+
+        result = probe.audio_path(read)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn('PRIVATE', json.dumps(result))
+        return result
+
+    def test_match_does_not_promote_the_analog_codec(self):
+        self.assertEqual(self.snapshot(), dict(hdef_pci='8086:51c8', hda_gfx_text_match=True,
+                         simplehda_controller_started=True, codec_addresses=[0],
+                         intel_display_codec_addresses=[]))
+        self.controller['IORegistryEntryChildren'].append(
+            {'IOHDACodecVendorID': bytes.fromhex('1c288680'), 'IOHDACodecAddress': 2})
+        self.assertEqual(self.snapshot()['intel_display_codec_addresses'], [2])
+        self.pci['IORegistryEntryChildren'].append(
+            {'IOHDACodecVendorID': 0x8086281c, 'IOHDACodecAddress': 4})
+        self.assertEqual(self.snapshot()['codec_addresses'], [0, 2])
+
+    def test_tokens_are_text_only_and_never_exported(self):
+        for token in [b'PRIVATE\x00\x00', b'\x00', b'PRIVATE\x00NEXT', b'\xff', b'P'*200,
+                      'PRIVATE\x00', 'P\n', 1, True]:
+            self.gpu['hda-gfx'] = token
+            self.assertIsNone(self.snapshot()['hda_gfx_text_match'])
+        self.gpu['hda-gfx'] = 'other'
+        self.assertFalse(self.snapshot()['hda_gfx_text_match'])
+        del self.gpu['hda-gfx']
+        self.assertIsNone(self.snapshot()['hda_gfx_text_match'])
+
+    def test_ambiguous_or_invalid_controller_data(self):
+        for multiple in [dict(gpu=[]), dict(hdef=[]), dict(hdef=[self.pci]*2), dict(gpu=[self.gpu]*2)]:
+            with self.assertRaises(ValueError):
+                self.snapshot(**multiple)
+        for item, key, bad in [(self.gpu, 'nmxgpu-claimed', False), (self.pci, 'class-code', 0x030000),
+                               (self.gpu, 'class-code', 0x040100), (self.pci, 'vendor-id', b'wrong'),
+                               (self.controller, 'SimpleHDAControllerStarted', 'true'),
+                               (self.codec, 'IOHDACodecAddress', 15),
+                               (self.controller, 'IORegistryEntryChildren', [self.codec]*2),
+                               (self.pci, 'IORegistryEntryChildren', [self.controller]*2)]:
+            old = item[key]
+            item[key] = bad
+            with self.assertRaises(ValueError):
+                self.snapshot()
+            item[key] = old
+
+
 class Evidence(unittest.TestCase):
     def setUp(self):
         self.display = {'_name': 'PRIVATE TV', '_spdisplays_display-serial-number2': 'PRIVATE NUMBER',
@@ -43,6 +108,18 @@ class Evidence(unittest.TestCase):
         self.assertNotIn('PRIVATE', json.dumps(result))
         return result
 
+    def test_audio_path_failure_is_local(self):
+        def read(argv):
+            if '-n' in argv and argv[-1] == 'HDEF':
+                raise subprocess.TimeoutExpired('PRIVATE', 2)
+            return self.read(argv)
+        self.assertNotIn('audio_path', self.snapshot())
+        info = probe.collect(read, include_audio_path=True)
+        self.assertIsNone(info['audio_path'])
+        self.assertEqual(info['errors'], ['audio_path'])
+        self.assertEqual(info['intel_display_codec_addresses'], [2])
+        self.assertNotIn('PRIVATE', json.dumps(info))
+
     def test_separate_observations(self):
         info = self.snapshot()
         self.assertEqual(info['errors'], [])
@@ -71,6 +148,70 @@ class Evidence(unittest.TestCase):
         self.assertEqual(sample['state'], 'lost')
         self.assertIsNone(sample['planned_clock_khz'])
         self.assertIsNone(sample['pcm48_stereo'])
+
+    def mirror(self, first, second=None):
+        samples = iter([first, first if second is None else second])
+        calls = []
+
+        def read(argv):
+            if argv[-1] == 'debug.xefb_hdmi_status':
+                self.assertEqual(argv, ['/usr/sbin/sysctl', '-in', 'debug.xefb_hdmi_status'])
+                calls.append('status')
+                return next(samples)
+            if argv[-1] == 'debug.xefb_hdmi_last':
+                calls.append('probe')
+            return self.read(argv)
+
+        info = probe.collect(read, include_mirror=True)
+        self.assertNotIn('PRIVATE', json.dumps(info))
+        self.assertNotIn('adlp_status', info)
+        self.assertEqual(calls, ['status', 'probe', 'status'])
+        return info
+
+    def test_mirror_control_is_optional_and_passive(self):
+        self.assertNotIn('mirror', self.snapshot())
+        missing = self.mirror(b'')
+        self.assertIsNone(missing['mirror'])
+        self.assertEqual(missing['errors'], [])
+        self.last = b'v1 0 none idle 0 0 0 0 0 none'
+        for reason, level in [('firmware', 0), ('route', 0), ('level', 31), ('idle', 6)]:
+            info = self.mirror(f'v1 off {reason} 0 0 0 {level}'.encode())
+            self.assertEqual(info['mirror']['reason'], reason)
+            self.assertEqual(info['mirror']['vbt_level'], level)
+            self.assertEqual(info['mirror']['state'], 'off')
+            self.assertNotIn('qualified', info)
+
+    def test_synchronized_mirror_counts_are_not_link_evidence(self):
+        self.last = b'v1 7 prepared ok 2 2 600000 31 148500 dpll0'
+        info = self.mirror(b'v1 mirror running 7 11 1 1', b'v1 mirror running 7 12 2 1')
+        self.assertEqual(info['errors'], [])
+        self.assertEqual(info['mirror'], dict(state='mirror', reason='running', sequence=7,
+                                              armed_frames=12, dropped_frames=2, vbt_level=1))
+        for raw in (b'v1 bars running 7 0 0 0', b'v1 retained cleanup 7 12 0 6',
+                    b'v1 off expired 7 0 0 0', b'v1 off no_frames 7 0 0 1',
+                    b'v1 changing reserving 7 0 0 1', b'v1 off manual 7 13 0 6'):
+            self.assertEqual(self.mirror(raw)['errors'], [])
+
+    def test_reject_stale_or_unsafe_mirror_telemetry(self):
+        self.last = b'v1 7 prepared ok 2 2 600000 31 148500 dpll1'
+        good = b'v1 mirror running 7 11 1 1'
+        for bad in (b'v1 off PRIVATE 7 0 0 1', b'v2 mirror running 7 1 0 1',
+                    b'v1 mystery running 7 0 0 0', b'v1 mirror expired 7 0 0 0',
+                    b'v1 bars running 7 1 0 0', b'v1 bars running 7 0 1 0',
+                    b'v1 bars running 7 0 0 7', b'v1 off idle 7 0 0 32',
+                    b'v1 off running 7 0 0 1', b'v1 mirror running 8 11 1 1',
+                    b'v1 mirror running 7 4294967296 1 1', b'v1 mirror running 7 -1 1 1',
+                    b'v1 off occupied 7 0 0 1 PRIVATE', b'\xff', b'x' * 145):
+            info = self.mirror(bad)
+            self.assertIn('mirror', info['errors'])
+            self.assertIsNone(info['mirror'])
+            self.assertEqual(info['last_hdmi_probe']['sequence'], 7)
+        for second in (b'', b'v1 off manual 7 11 1 1', b'v1 mirror running 7 10 1 1',
+                       b'v1 mirror running 7 11 0 1', b'v1 mirror running 7 11 1 2'):
+            self.assertIn('mirror', self.mirror(good, second)['errors'])
+        for last in (b'', b'v1 7 absent idle 2 0 0 0 0 none', b'PRIVATE'):
+            self.last = last
+            self.assertIn('mirror', self.mirror(good)['errors'])
 
     def test_reject_schema_drift_and_stale_plans(self):
         for self.last in (b'PRIVATE', b'v1 1 lost removed 2 4 600000 31 148500 dpll1',

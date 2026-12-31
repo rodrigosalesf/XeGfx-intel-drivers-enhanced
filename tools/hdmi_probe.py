@@ -106,6 +106,62 @@ def codecs(devices):
     return len(devices), sorted(addresses)
 
 
+def _pci_field(node, key):
+    value = node.get(key)
+    if isinstance(value, bytes) and len(value) == 4:
+        value = int.from_bytes(value, 'little')
+    if type(value) is not int or not 0 < value < 0xffffffff:
+        raise ValueError('invalid PCI value')
+    return value
+
+
+def _route_text(node):
+    # Compare only printable ASCII. Apple-style OSData can include one
+    # trailing NUL. Never export the token or treat it as codec ownership.
+    value = node.get('hda-gfx')
+    if isinstance(value, bytes) and 0 < len(value) <= 65:
+        if value.endswith(b'\0'):
+            value = value[:-1]
+        if not value.isascii():
+            return None
+        value = value.decode('ascii')
+    if isinstance(value, str) and re.fullmatch('[ -~]{1,64}', value):
+        return value
+    return None
+
+
+def audio_path(read):
+    """Compare the claimed Intel GPU with the HDEF controller's immediate codec children."""
+    hdef = rows(plistlib.loads(read(['/usr/sbin/ioreg', '-a', '-l', '-r', '-d', '3', '-n', 'HDEF'])))
+    gpu = rows(plistlib.loads(read(['/usr/sbin/ioreg', '-a', '-l', '-r', '-d', '1', '-k', 'nmxgpu-claimed'])))
+    if len(hdef) != 1 or len(gpu) != 1:
+        raise ValueError('ambiguous HDEF or GPU')
+    audio, video = hdef[0], gpu[0]
+    device = _pci_field(audio, 'device-id')
+    if (video.get('nmxgpu-claimed') is not True or _pci_field(video, 'vendor-id') != 0x8086
+            or _pci_field(video, 'class-code') >> 16 != 3 or _pci_field(audio, 'vendor-id') != 0x8086
+            or _pci_field(audio, 'class-code') >> 8 not in (0x0401, 0x0403) or device >= 0xffff):
+        raise ValueError('unexpected controller')
+    controllers = [node for node in rows(audio.get('IORegistryEntryChildren'))
+                   if node.get('IOClass') == 'AppleHDAController']
+    if len(controllers) != 1:
+        raise ValueError('missing or ambiguous HDA controller')
+    controller = controllers[0]
+    started = controller.get('SimpleHDAControllerStarted')
+    if started is not None and type(started) is not bool:
+        raise ValueError('invalid controller flag')
+    children = [x for x in rows(controller.get('IORegistryEntryChildren', []))
+                if 'IOHDACodecVendorID' in x or 'IOHDACodecAddress' in x]
+    addresses = [number(x.get('IOHDACodecAddress'), 14) for x in children]
+    if None in addresses or len(set(addresses)) != len(addresses):
+        raise ValueError('invalid or duplicate codec address')
+    _, displays = codecs(children)
+    a, v = _route_text(audio), _route_text(video)
+    return dict(hdef_pci=f'8086:{device:04x}', hda_gfx_text_match=(a == v if a and v else None),
+                simplehda_controller_started=started, codec_addresses=sorted(addresses),
+                intel_display_codec_addresses=displays)
+
+
 def last_probe(data):
     """Decode the last manual sample. Never issue the write that requests one."""
     if not data:
@@ -137,6 +193,44 @@ def last_probe(data):
     for bit, key in enumerate(('rgb_1080p60', 'rgb_2160p30', 'rgb_2160p60', 'scdc', 'pcm48_stereo')):
         result[key] = bool(flags & (1 << bit)) if prepared else None
     return result
+
+
+def mirror_status(data):
+    """Versioned software counters. They never establish that the sink displayed a frame."""
+    if not data:
+        return None
+    if len(data) > 144:
+        raise ValueError('oversize mirror status')
+    version, state, reason, seq, armed, drops, level = data.decode('ascii').split()
+    seq, armed, drops, level = (number(field, bound) for field, bound in (
+        (seq, 0xffffffff), (armed, 0xffffffff), (drops, 0xffffffff), (level, 31)))
+    reasons = ('idle', 'firmware', 'route', 'level', 'reserving', 'occupied', 'allocation', 'unavailable',
+               'unsafe', 'absent', 'lost', 'transfer', 'too_large', 'malformed', 'changed', 'unsupported',
+               'clock', 'buffer', 'rejected', 'memory', 'busy', 'power', 'pll', 'mux', 'ddi', 'phy',
+               'timing', 'dbuf', 'colour', 'packets', 'link', 'pipe', 'plane', 'running', 'expired',
+               'no_frames', 'stalled', 'transition', 'wsaa', 'manual', 'cleanup', 'unmap')
+    if (version != 'v1' or state not in ('off', 'changing', 'retained', 'bars', 'mirror')
+            or reason not in reasons or None in (seq, armed, drops, level)):
+        raise ValueError('invalid mirror status')
+    active = state in ('bars', 'mirror')
+    if (active != (reason == 'running') or (active and (not seq or level > 6))
+            or (state == 'bars' and (armed or drops))):
+        raise ValueError('inconsistent mirror state')
+    return dict(state=state, reason=reason, sequence=seq, armed_frames=armed,
+                dropped_frames=drops, vbt_level=level)
+
+
+def checked_mirror(before, after, probe):
+    """Bracket the last DDC result. Reject a transition, a reset or a different transaction."""
+    a, b = mirror_status(before), mirror_status(after)
+    if a is None and b is None:
+        return None
+    if (not a or not b or not probe or b['sequence'] != probe['sequence']
+            or any(a[k] != b[k] for k in ('state', 'reason', 'sequence', 'vbt_level'))
+            or any(a[k] > b[k] for k in ('armed_frames', 'dropped_frames'))
+            or (b['state'] in ('bars', 'mirror') and probe['state'] != 'prepared')):
+        raise ValueError('stale mirror status')
+    return b
 
 
 # The older driver's diagnostic takes a register offset as input and returns
@@ -204,7 +298,8 @@ def adlp_status(read, register):
                 panel_pll=panel if known else None, powered_off_pll=spare)
 
 
-def collect(read=capture, *, include_status=False, register=_status_register):
+def collect(read=capture, *, include_status=False, include_mirror=False,
+            include_audio_path=False, register=_status_register):
     # Missing or failed inputs are null, while [] means a successful empty observation.
     errors = []
     result = dict(schema=1, errors=errors, displays=None, audio_outputs=None, firmware_routes=None,
@@ -234,14 +329,35 @@ def collect(read=capture, *, include_status=False, register=_status_register):
         result['firmware_routes'] = firmware(registry('XeGfxIntelFramebuffer'))
     except failures:
         errors.append('firmware')
+    status_command = ['/usr/sbin/sysctl', '-in', 'debug.xefb_hdmi_status']
+    if include_mirror:
+        result['mirror'] = None
+        try:
+            before = read(status_command)
+        except failures:
+            before = None
     try:
         result['last_hdmi_probe'] = last_probe(read(['/usr/sbin/sysctl', '-in', 'debug.xefb_hdmi_last']))
     except failures:
         errors.append('probe')
+    if include_mirror:
+        try:
+            after = read(status_command)
+            if before is None:
+                raise ValueError('missing first mirror sample')
+            result['mirror'] = checked_mirror(before, after, result['last_hdmi_probe'])
+        except failures:
+            errors.append('mirror')
     try:
         result['hda_codecs'], result['intel_display_codec_addresses'] = codecs(registry('IOHDACodecDevice'))
     except failures:
         errors.append('codecs')
+    if include_audio_path:
+        try:
+            result['audio_path'] = audio_path(read)
+        except failures:
+            result['audio_path'] = None
+            errors.append('audio_path')
     if include_status:
         try:
             result['adlp_status'] = adlp_status(read, register)
@@ -256,7 +372,13 @@ if __name__ == '__main__':
     parser.add_argument('--adlp-status', action='store_true',
                         help='On a qualified 46A3, select fixed read-only status offsets through debug.xefb_reg. '
                              'Leaves its diagnostic selector on SDEISR. No EDID request or hardware write.')
+    parser.add_argument('--mirror-status', action='store_true',
+                        help='Read the manual DDI B state and counters around the last probe. '
+                             'Does not probe DDC, start transmission or read display registers.')
+    parser.add_argument('--audio-path', action='store_true',
+                        help='Inspect only HDEF controller children and the GPU text match. No HDA verbs.')
     args = parser.parse_args()
-    info = collect(include_status=args.adlp_status)
+    info = collect(include_status=args.adlp_status, include_mirror=args.mirror_status,
+                   include_audio_path=args.audio_path)
     print(json.dumps(info, sort_keys=True, indent=2))
     raise SystemExit(1 if info['errors'] else 0)
