@@ -153,6 +153,69 @@ fn native_unsigned_texture_fetch_max_uses_scalar_atomic_image_format() {
 }
 
 #[test]
+fn texture_atomic_spatial_offset_precedes_value() {
+    let tmp = std::env::temp_dir().join(format!("xe_atomic_offset_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let base = UNSIGNED_TEXTURE_ATOMIC_LL
+        .replace(".i16.u.", ".u.")
+        .replace("i16", "i32")
+        .replace("ushort2", "uint2")
+        .replace("fetch_max", "fetch_add");
+    let compact = base
+        .replace(", <2 x i32> <i32 1, i32 0>", "")
+        .replace("<2 x i32>, <2 x i32>,", "<2 x i32>,");
+    let array = base
+        .replace("_texture_2d.", "_texture_2d_array.")
+        .replace("texture2d<", "texture2d_array<")
+        .replace("%coord, <2 x i32>", "%coord, i32 2, <2 x i32>")
+        .replace("<2 x i32>, <2 x i32>,", "<2 x i32>, i32, <2 x i32>,");
+    let volume = base
+        .replace("_texture_2d.", "_texture_3d.")
+        .replace("texture2d<", "texture3d<")
+        .replace("uint2", "uint3")
+        .replace("<2 x i32>", "<3 x i32>")
+        .replace("<i32 1, i32 0>", "<i32 1, i32 0, i32 2>");
+    for (code, offset) in [
+        (&compact, false),
+        (&base, true),
+        (&array, true),
+        (&volume, true),
+    ] {
+        let spv = crate::translate_sanitized_native(code, Stage::Kernel, &tmp).expect("translate");
+        let asm = disassemble(&spv).expect("disassemble");
+        assert!(
+            asm.contains("OpAtomicIAdd") && asm.contains("OpImageTexelPointer"),
+            "{asm}"
+        );
+        // The built-in thread index can already use scalar adds. The
+        // texture offset is a vector add, before any array layer is added.
+        let module = load_bytes(&spv).unwrap();
+        let vector_add = module.all_inst_iter().any(|inst| {
+            inst.class.opcode == Op::IAdd
+                && module.types_global_values.iter().any(|ty| {
+                    ty.result_id == inst.result_type && ty.class.opcode == Op::TypeVector
+                })
+        });
+        assert_eq!(vector_add, offset, "{asm}");
+        if std::process::Command::new("spirv-val")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            tools::spirv_val_bytes(&spv, &tmp).expect("validate texture coordinates");
+        }
+    }
+    let malformed = base
+        .replace("<2 x i32> <i32 1, i32 0>", "i32 1")
+        .replace("<2 x i32>, <2 x i32>,", "<2 x i32>, i32,");
+    let error = crate::translate_sanitized_native(&malformed, Stage::Kernel, &tmp).unwrap_err();
+    assert!(
+        error.contains("coordinate and offset shapes differ"),
+        "{error}"
+    );
+}
+
+#[test]
 fn runtime_storage_image_atomic_requires_scalar_format_and_host_support() {
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_runtime_storage_atomic_{}",

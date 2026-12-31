@@ -18,7 +18,7 @@ def main():
     cli.add_argument('--provider', type=Path, required=True)
     cli.add_argument('--translator', type=Path, required=True)
     cli.add_argument('--output', type=Path, required=True)
-    cli.add_argument('--suite', choices=['events', 'residency', 'surface'], required=True)
+    cli.add_argument('--suite', choices=['events', 'residency', 'surface', 'air'], required=True)
     args = cli.parse_args()
     out = args.output.resolve()
     out.mkdir(mode=0o700)
@@ -52,6 +52,9 @@ def main():
     if args.suite == 'surface':
         run('cache-off', NVMTL_HOST_KEEP='0')
     run('default')
+    if args.suite == 'air':
+        from air_check import validate_air
+        validate_air(out / 'default')
     if args.suite == 'residency':
         run('check', NVMTL_USE_LIST='2')
         run('lists', NVMTL_USE_LIST='1')

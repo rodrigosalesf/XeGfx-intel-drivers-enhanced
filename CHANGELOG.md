@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Lower Apple AIR integer texture atomics with a spatial offset and a
+  separate array layer. Exercise signed and unsigned images on Metal,
+  including atomics, function constants and subgroup arithmetic.
 - Bound each direct video decoder cache to 256 MiB and 24 entries.
   Account for the entire retained IOSurface. Older imports leave first
   and oversized frames keep the existing staging fallback.
