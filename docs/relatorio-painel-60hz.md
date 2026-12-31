@@ -23,6 +23,23 @@ As duas matrizes inverteram a ordem dos cinco casos na segunda passagem. A segun
 
 Duas janelas adicionais com amostragem do último registro global do ACI-R1 cobriram 479 confirmações. Dos 477 intervalos consecutivos, 135 ultrapassaram 1,5 período. Em 32 o período já tinha transcorrido antes do despacho do novo trabalho, mesmo contando a incerteza de amostragem. Essas fases vêm do trabalhador do driver instalado. Uma correção do instante de confirmação do plano só cobre parte do caminho.
 
+## O que a fila do cliente mudou
+
+O plano `buffers` do [coletor](../tools/panel60/record.py) fez mais 12 rodadas no mesmo Acer, com o mesmo executável dos ensaios de vidro, em seis pares adjacentes. A segunda passagem inverteu toda a ordem. O limite de dois ou três drawables é local à janela. Todas as rodadas usaram sincronização vertical e o pulso disponível mais recente. O intervalo do pedido até a apresentação parte do instante anterior a `nextDrawable` e termina em `presentedTime`. Inclui a espera pelo recurso e não mede latência do mouse.
+
+| Condição | FPS com 2 / 3 | Mediana do pedido à tela com 2 / 3 | Intervalos longos com 2 / 3 |
+|---|---:|---:|---:|
+| Vidro | 40,80 / 42,12 | 77,43 / 97,38 ms | 225 / 202 de 478 |
+| Redimensionamento | 39,84 / 39,95 | 79,46 / 97,74 ms | 236 / 234 de 478 |
+| Ambos | 37,89 / 39,46 | 80,57 / 98,06 ms | 267 / 243 de 478 |
+| Conjunto | 39,47 / 40,48 | 79,84 / 97,79 ms | 728 / 679 de 1.434 |
+
+A mediana foi menor com dois drawables nos seis pares. A diferença das medianas agrupadas foi de 17,95 ms. Cada configuração venceu três pares em FPS. O menor tempo até a apresentação veio com mais intervalos longos no conjunto. Isso não justifica forçar uma fila de profundidade fixa para o desktop. O contador físico ficou entre 59,94 e 60,11 Hz.
+
+Em 1.781 das 2.880 solicitações medidas no plano `buffers`, a espera por `nextDrawable` passou de um período. Após obter a superfície, o p95 do tempo até o retorno de `commit` foi de 1,49 ms com duas e 1,51 ms com três. Essa medição do lado do cliente não isola a execução na GPU nem atribui a retenção a um componente individual. Relacionar as confirmações do plano às fases do trabalhador é a próxima comparação no par experimental.
+
+Somadas as quatro séries, 9.600 solicitações tiveram confirmação após o aquecimento. Dos 9.560 intervalos, 3.426 ultrapassaram 1,5 período. O maior durou 66,65 ms com vidro e redimensionamento. As contagens servem para auditar o conjunto de cargas, que difere do uso médio do desktop. A análise subtrai os horários registrados em nanossegundos inteiros antes de comparar com 16,67 ms. Um intervalo exatamente no limite fica separado dos excessos.
+
 ## Entrega de engenharia
 
 - [XeGfxIntelFB](../kexts/XeGfxIntelFB/intelfb.cpp) usa um framebuffer derivado de IONDRVFramebuffer. O perfil qualificado de 6 bpc volta a conferir o estado em `modeSet`, `setDisplayMode`, `powerBody` e na retomada do WindowServer. Até três trocas aceitas cobrem um stream atrasado. A mudança usa a mesma escrita de `PLANE_SURF` e respeita os campos do firmware. `-xegfx_nodither` serve de controle negativo com `-xegfx-adlp-visual` ou `xegfxaci=1`. Uma desativação numérica explícita tem precedência.
