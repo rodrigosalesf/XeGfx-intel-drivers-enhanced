@@ -51,12 +51,14 @@ compute modules with `spirv-val --target-env vulkan1.3`, and checks the
 operations with `spirv-dis`. Both utilities must be on PATH.
 
 Add `--require gpu_icb` with the provider and translator to run the
-experimental GPU-authored indirect commands. The client leaves all CPU
-slots unarmed. A compute kernel writes the pipeline, per-slot addresses,
+experimental GPU-authored indirect commands. A separate process verifies
+CPU replay. The GPU runs leave all CPU slots unarmed. A compute kernel writes the pipeline, per-slot addresses,
 dispatch or draw, and a nonzero-offset range. Compare every value and
 pixel for full and GPU-selected ranges. The render path mixes direct
 triangles and 16/32-bit indexed triangles. Repeat with dynamic uniform
-and storage address tables, validate SPIR-V before and after lowering
+and storage address tables. Check partial host reset,
+ordered GPU copy and reset after a writer, overlapping moves in both
+directions and an empty source after reset. Validate SPIR-V before and after lowering
 and require the five shader stages to use the intended table.
 
 This opts in only the isolated test processes. Replay uses the existing

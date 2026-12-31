@@ -53,6 +53,7 @@ def main():
 
     if args.suite == 'icb':
         from air_check import validate_icb
+        run('cpu')
         for mode, options in [('default', {}), ('storage', {'NVMTL_TABLE_SSBO': '1'})]:
             run(mode, NVMTL_GPU_ICB='1', NVMTL_ICB_INDEX_CAP='32', **options)
             validate_icb(out / mode)

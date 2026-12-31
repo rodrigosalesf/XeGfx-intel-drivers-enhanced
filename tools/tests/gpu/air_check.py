@@ -86,6 +86,9 @@ def validate_air(home, *, builds=None):
 
 def validate_icb(home):
     log = (home / 'driver.log').read_text(errors='replace')
+    table = 'STORAGE buffer' if home.name == 'storage' else 'UNIFORM_BUFFER_DYNAMIC'
+    if f'address table (binding 640) is a {table}' not in log:
+        raise ValueError('address table mode did not take effect')
     if (log.count('indirect dispatch(es) recorded') < 2 or log.count('indirect draw(s) recorded') < 2
             or log.count('replayed 0 of 4 slot(s)') < 2 or log.count('0 armed slot(s) of 4') < 2):
         raise ValueError('missing GPU replay or unexpected CPU commands')

@@ -5287,7 +5287,13 @@ bound:   // <wtl/>
         NVMTLBuffer *dsts = nvmtl_icb_scratch_bytes((NSUInteger)slots * 16u);
         if (dsts) { nvmtl_retain_resource(_cb, dsts); tabs = nvmtl_vk_cmd_icb_tables(&_cb->_c, &b->_recBuf->_b, &dsts->_b, slots) == 0; }
     }
-    if (!tabs) { static int said; if (!said++) nvlog("GPU ICB: the per-command buffer tables could not be prepared - draws use the encoder's own buffer bindings"); }
+    if (!tabs) {
+        nvmtl_vk_cmd_icb_tables_free(&_cb->_c);
+        [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
+            code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:
+                @"Unable to prepare per-command GPU buffer tables"}]];
+        return;
+    }
     NSUInteger drawn = 0;
     for (NSUInteger k = 0; k < cands.count; k++) {
         NVMTLRenderPipelineState *p = k ? (NVMTLRenderPipelineState *)cands[k] : orig;
@@ -5298,7 +5304,7 @@ bound:   // <wtl/>
                 for (uint32_t i = 0; i < slots; i++) {
                     const NSUInteger at = ((((NSUInteger)k * TYPES + t) * kinds + ix) * slots + i) * NVMTL_ICB_RECORD_BYTES;
                     if (ix && !cap) continue;
-                    nvmtl_vk_cmd_icb_use(&_cb->_c, tabs ? i + 1u : 0u);
+                    nvmtl_vk_cmd_icb_use(&_cb->_c, i + 1u);
                     if (ix) [self drawIndexedPrimitives:(MTLPrimitiveType)t indexType:MTLIndexTypeUInt32 indexBuffer:idxBuf indexBufferOffset:0 indirectBuffer:big indirectBufferOffset:at];
                     else [self drawPrimitives:(MTLPrimitiveType)t indirectBuffer:big indirectBufferOffset:at];
                     drawn++;
@@ -5311,11 +5317,12 @@ bound:   // <wtl/>
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)r {
     NVMTLIndirectCommandBuffer *b = (NVMTLIndirectCommandBuffer *)icb;
     if (!b) { nvlog("executeCommandsInBuffer: nil"); return; }
+    if (!r.length || !nvmtl_icb_valid_range(b->_cmds.count, r.location, r.length)) return;
     if (_selfN) [self nvmtlSelfSettle:YES];   // <wtl/>
     if (b->_recBuf && r.length <= UINT32_MAX && r.location <= UINT32_MAX) [self nvmtlGpuIcb:b loc:(uint32_t)r.location len:(uint32_t)r.length range:nil offset:0];
     [self nvmtlHzForceFull];
     NSUInteger n = 0;
-    for (NSUInteger i = r.location; i < r.location + r.length && i < b->_cmds.count; i++) {
+    for (NSUInteger i = r.location; i < r.location + r.length; i++) {
         NVMTLIndirectCommand *c = b->_cmds[i];
         if (!c->_armed || c->_isCompute) continue;
         if (c->_ps) [self setRenderPipelineState:c->_ps];
@@ -5355,7 +5362,7 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb indirectBuffer:(id<MTLBuffer>)ib indirectBufferOffset:(NSUInteger)ioff {
     NVMTLIndirectCommandBuffer *b = (NVMTLIndirectCommandBuffer *)icb; NVMTLBuffer *rb = (NVMTLBuffer *)ib;
     const uint32_t slots = b ? nvmtl_icb_slots(b->_cmds.count) : 0;
-    if (!b || !rb || !slots || ioff + 8 > rb.length || (ioff & 3)) { nvlog("executeCommandsInBuffer:indirectBuffer: unusable arguments (icb %p, buffer %p, %u slot(s), offset %lu) - nothing runs", b, rb, slots, (unsigned long)ioff); return; }
+    if (!b || !rb || !slots || !nvmtl_icb_valid_range(rb.length, ioff, 8) || (ioff & 3)) { nvlog("executeCommandsInBuffer:indirectBuffer: unusable arguments (icb %p, buffer %p, %u slot(s), offset %lu) - nothing runs", b, rb, slots, (unsigned long)ioff); return; }
     NVMTLBuffer *sc = nvmtl_icb_scratch(slots);
     if (!sc) { nvlog("executeCommandsInBuffer:indirectBuffer: scratch of %u records FAILED - nothing runs", slots); return; }
     uint32_t *rec = (uint32_t *)sc.contents;
@@ -6638,7 +6645,7 @@ static NSUInteger nvmtl_compute_maxt(void) { static NSUInteger v; if (!v) v = nv
 - (NSUInteger)heapOffset { return 0; }
 - (BOOL)isAliasable { return NO; }
 - (void)makeAliasable {}
-- (NSUInteger)allocatedSize { return 0; }
+- (NSUInteger)allocatedSize { return [(id<MTLBuffer>)_recBuf allocatedSize]; }
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)t { return nvmtl_owner_check(t); }
 - (id<MTLIndirectComputeCommand>)indirectComputeCommandAtIndex:(NSUInteger)i {
     if (i >= _cmds.count) { nvlog("indirectComputeCommandAtIndex:%lu — this buffer holds %lu", (unsigned long)i, (unsigned long)_cmds.count); return nil; }
@@ -6648,8 +6655,18 @@ static NSUInteger nvmtl_compute_maxt(void) { static NSUInteger v; if (!v) v = nv
     if (i >= _cmds.count) { nvlog("indirectRenderCommandAtIndex:%lu — this buffer holds %lu", (unsigned long)i, (unsigned long)_cmds.count); return nil; }
     return _cmds[i];
 }
+- (void)nvmtlResetCpuSlots:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; i++) [_cmds[r.location + i] reset];
+}
 - (void)resetWithRange:(NSRange)r {
-    for (NSUInteger i = r.location; i < r.location + r.length && i < _cmds.count; i++) [_cmds[i] reset];
+    if (!nvmtl_icb_valid_range(_cmds.count, r.location, r.length) || !r.length) return;
+    [self nvmtlResetCpuSlots:r];
+    // Synchronous host reset. A blit reset must instead follow any earlier
+    // GPU writer in command order, even when it is in the same submission.
+    if (_recBuf) {
+        uint8_t *records = [(id<MTLBuffer>)_recBuf contents];
+        memset(records + r.location * NVMTL_ICB_REC_BYTES, 0, r.length * NVMTL_ICB_REC_BYTES);
+    }
 }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)s { return nvmtl_purge(&_purge, s); }
 @end
@@ -7622,14 +7639,20 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
         NVMTLBuffer *dsts = nvmtl_icb_scratch_bytes((NSUInteger)slots * 16u);
         if (dsts) { nvmtl_retain_resource(_cb, dsts); tabs = nvmtl_vk_cmd_icb_tables(&_cb->_c, &b->_recBuf->_b, &dsts->_b, slots) == 0; }
     }
-    if (!tabs) { static int said; if (!said++) nvlog("GPU ICB compute: the per-command buffer tables could not be prepared - dispatches use the encoder's own buffer bindings"); }
+    if (!tabs) {
+        nvmtl_vk_cmd_icb_tables_free(&_cb->_c);
+        [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
+            code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:
+                @"Unable to prepare per-command GPU buffer tables"}]];
+        return;
+    }
     at = 0; NSUInteger run = 0;
     for (NSUInteger k = 0; k < cands.count; k++) {
         [self setComputePipelineState:cands[k]];
         for (NSArray *sz in sizes[k]) {
             const MTLSize tg = MTLSizeMake([sz[0] unsignedLongValue], [sz[1] unsignedLongValue], [sz[2] unsignedLongValue]);
             for (uint32_t i = 0; i < slots; i++, run++) {
-                nvmtl_vk_cmd_icb_use(&_cb->_c, tabs ? i + 1u : 0u);
+                nvmtl_vk_cmd_icb_use(&_cb->_c, i + 1u);
                 [self dispatchThreadgroupsWithIndirectBuffer:big indirectBufferOffset:(at * slots + i) * NVMTL_ICB_RECORD_BYTES threadsPerThreadgroup:tg];
             }
             at++;
@@ -7642,8 +7665,9 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)r {
     NVMTLIndirectCommandBuffer *b = (NVMTLIndirectCommandBuffer *)icb;
     if (!b) { nvlog("compute executeCommandsInBuffer: nil"); return; }
+    if (!r.length || !nvmtl_icb_valid_range(b->_cmds.count, r.location, r.length)) return;
     NSUInteger n = 0;
-    for (NSUInteger i = r.location; i < r.location + r.length && i < b->_cmds.count; i++) {
+    for (NSUInteger i = r.location; i < r.location + r.length; i++) {
         NVMTLIndirectCommand *c = b->_cmds[i];
         if (!c->_armed || !c->_isCompute) continue;
         if (c->_cps) [self setComputePipelineState:c->_cps];
@@ -7657,7 +7681,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb indirectBuffer:(id<MTLBuffer>)ib indirectBufferOffset:(NSUInteger)ioff {
     NVMTLIndirectCommandBuffer *b = (NVMTLIndirectCommandBuffer *)icb; NVMTLBuffer *rb = (NVMTLBuffer *)ib;
     const uint32_t slots = b ? nvmtl_icb_slots(b->_cmds.count) : 0;
-    if (!b || !rb || !slots || ioff + 8 > rb.length || (ioff & 3)) { nvlog("compute executeCommandsInBuffer:indirectBuffer: unusable arguments (icb %p, buffer %p, %u slot(s), offset %lu) - nothing runs", b, rb, slots, (unsigned long)ioff); return; }
+    if (!b || !rb || !slots || !nvmtl_icb_valid_range(rb.length, ioff, 8) || (ioff & 3)) { nvlog("compute executeCommandsInBuffer:indirectBuffer: unusable arguments (icb %p, buffer %p, %u slot(s), offset %lu) - nothing runs", b, rb, slots, (unsigned long)ioff); return; }
     NVMTLBuffer *sc = nvmtl_icb_scratch(slots);
     if (!sc) { nvlog("compute executeCommandsInBuffer:indirectBuffer: scratch of %u records FAILED - nothing runs", slots); return; }
     uint32_t *rec = (uint32_t *)sc.contents;
@@ -7947,17 +7971,47 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)t { NVPROF(NVP2_ENC);}
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)t slice:(NSUInteger)s level:(NSUInteger)l { NVPROF(NVP2_ENC);}
 - (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)r { NVPROF(NVP2_ENC);
-    if ([(id)icb isKindOfClass:[NVMTLIndirectCommandBuffer class]]) [(NVMTLIndirectCommandBuffer *)icb resetWithRange:r];
-    else nvlog("blit resetCommandsInBuffer: a %s is not our indirect command buffer — ignored", object_getClassName(icb));
+    if (![(id)icb isKindOfClass:[NVMTLIndirectCommandBuffer class]]) return;
+    NVMTLIndirectCommandBuffer *b = (NVMTLIndirectCommandBuffer *)icb;
+    if (!nvmtl_icb_valid_range(b->_cmds.count, r.location, r.length) || !r.length) return;
+    [b nvmtlResetCpuSlots:r];
+    if (b->_recBuf) {
+        NSRange bytes = NSMakeRange(r.location * NVMTL_ICB_REC_BYTES, r.length * NVMTL_ICB_REC_BYTES);
+        [self fillBuffer:(id<MTLBuffer>)b->_recBuf range:bytes value:0];
+    }
 }
 - (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)src sourceRange:(NSRange)r destination:(id<MTLIndirectCommandBuffer>)dst destinationIndex:(NSUInteger)di { NVPROF(NVP2_ENC);
     if (![(id)src isKindOfClass:[NVMTLIndirectCommandBuffer class]] || ![(id)dst isKindOfClass:[NVMTLIndirectCommandBuffer class]]) {
         nvlog("blit copyIndirectCommandBuffer: not our indirect command buffers — ignored"); return; }
     NVMTLIndirectCommandBuffer *s = (NVMTLIndirectCommandBuffer *)src, *d = (NVMTLIndirectCommandBuffer *)dst;
-    if (r.location + r.length > s->_cmds.count || di + r.length > d->_cmds.count) {
-        nvlog("blit copyIndirectCommandBuffer: range [%lu,+%lu) -> %lu is outside the buffers (%lu / %lu slots) — ignored", (unsigned long)r.location,
-              (unsigned long)r.length, (unsigned long)di, (unsigned long)s->_cmds.count, (unsigned long)d->_cmds.count); return; }
-    for (NSUInteger k = 0; k < r.length; k++) [d->_cmds[di + k] nvmtlCopyFrom:s->_cmds[r.location + k]];
+    if (!nvmtl_icb_valid_range(s->_cmds.count, r.location, r.length) ||
+        !nvmtl_icb_valid_range(d->_cmds.count, di, r.length) ||
+        !r.length || (s == d && r.location == di)) return;
+    const NSUInteger gap = di > r.location ? di - r.location : r.location - di;
+    const BOOL overlap = s == d && gap < r.length;
+    if (s->_recBuf && d->_recBuf) {
+        const NSUInteger bytes = r.length * NVMTL_ICB_REC_BYTES;
+        NSUInteger offset = r.location * NVMTL_ICB_REC_BYTES;
+        id<MTLBuffer> records = (id<MTLBuffer>)s->_recBuf;
+        if (overlap) {
+            // vkCmdCopyBuffer regions must not overlap.
+            id<MTLBuffer> tmp = [s->_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            if (!tmp) {
+                [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
+                    code:MTLCommandBufferErrorOutOfMemory userInfo:nil]];
+                return;
+            }
+            [self copyFromBuffer:records sourceOffset:offset toBuffer:tmp destinationOffset:0 size:bytes];
+            records = tmp;
+            offset = 0;
+        }
+        [self copyFromBuffer:records sourceOffset:offset toBuffer:(id<MTLBuffer>)d->_recBuf
+           destinationOffset:di * NVMTL_ICB_REC_BYTES size:bytes];
+    }
+    for (NSUInteger step = 0; step < r.length; step++) {
+        const NSUInteger k = overlap && di > r.location ? r.length - step - 1 : step;
+        [d->_cmds[di + k] nvmtlCopyFrom:s->_cmds[r.location + k]];
+    }
 }
 - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)r { NVPROF(NVP2_ENC);}
 - (void)copyFromTexture:(id<MTLTexture>)src toTexture:(id<MTLTexture>)dst { NVPROF(NVP2_ENC);

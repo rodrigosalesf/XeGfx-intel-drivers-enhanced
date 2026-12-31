@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// Both producers run on the GPU. No slot is armed through the CPU ICB API.
+// GPU tests leave the CPU slots unarmed. Run CPU replay in a separate process.
 #include "xe_provider.h"
 
 enum { Slots=4, Lanes=32 };
@@ -13,6 +13,81 @@ static NSString *const source=
     @" if(!i) { span[2]=1u; span[3]=2u; } }\n"
     @"kernel void fill_slot(device uint *dst [[buffer(0)]],uint i [[thread_position_in_grid]]) {"
     @" dst[i]+=7u+3u*i; }\n";
+
+// First reset slots 1 and 2 on the host. Then, behind the GPU writer,
+// copy source slots 1..3 to destination slots 0..2 and clear slot 1 in
+// the destination. The copied commands still point at source lanes 1,3.
+static int lifecycle(id<MTLDevice> d,id<MTLCommandQueue> q,
+                     id<MTLComputePipelineState> pso,MTLIndirectCommandBufferDescriptor *spec,
+                     id<MTLIndirectCommandBuffer> src,id<MTLBuffer> dst,
+                     id<MTLComputePipelineState> writer,id<MTLBuffer> ab,id<MTLBuffer> span) {
+    id<MTLIndirectCommandBuffer> copy=[d newIndirectCommandBufferWithDescriptor:spec maxCommandCount:Slots
+                                                             options:MTLResourceStorageModeShared];
+    if (!copy) return problem("ICB copy destination",nil);
+    uint32_t *values=dst.contents;
+    const char *const stages[]={"host-reset","copy-reset","source-cleared","shift-right","shift-left"};
+    for (unsigned mode=0;mode<sizeof stages/sizeof stages[0];mode++) @autoreleasepool {
+        if (!writer && mode<2) {
+            for (unsigned i=0;i<Slots;i++) {
+                id<MTLIndirectComputeCommand> cmd=[src indirectComputeCommandAtIndex:i];
+                [cmd setComputePipelineState:pso];
+                [cmd setKernelBuffer:dst offset:i*Lanes*4 atIndex:0];
+                [cmd concurrentDispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(Lanes,1,1)];
+            }
+        }
+        for (unsigned i=0;i<Lanes*Slots;i++) values[i]=0x4560u+i;
+        id<MTLCommandBuffer> cb=[q commandBuffer];
+        if (!mode) {
+            [src resetWithRange:NSMakeRange(1,2)];
+        } else if (mode==1) {
+            if (writer) {
+                id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
+                if (!e) return problem("copy writer",nil);
+                [e setComputePipelineState:writer];
+                [e setBuffer:ab offset:0 atIndex:0];
+                [e setBuffer:dst offset:0 atIndex:1];
+                [e setBuffer:span offset:0 atIndex:2];
+                [e useResource:src usage:MTLResourceUsageWrite];
+                [e dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(Slots,1,1)];
+                [e endEncoding];
+            }
+            id<MTLBlitCommandEncoder> blit=[cb blitCommandEncoder];
+            if (!blit) return problem("copy encoder",nil);
+            [blit copyIndirectCommandBuffer:src sourceRange:NSMakeRange(1,3) destination:copy destinationIndex:0];
+            [blit resetCommandsInBuffer:copy withRange:NSMakeRange(1,1)];
+            [blit resetCommandsInBuffer:src withRange:NSMakeRange(0,Slots)];
+            [blit endEncoding];
+        } else if (mode>=3) {
+            // Preserve the two active commands while shifting the region
+            // in place. Neither Vulkan copy can overlap its destination.
+            const unsigned from=mode==3 ? 0 : 1, to=1-from;
+            id<MTLBlitCommandEncoder> blit=[cb blitCommandEncoder];
+            if (!blit) return problem("in-place copy encoder",nil);
+            [blit copyIndirectCommandBuffer:copy sourceRange:NSMakeRange(from,3)
+                               destination:copy destinationIndex:to];
+            [blit resetCommandsInBuffer:copy withRange:NSMakeRange(3*from,1)];
+            [blit endEncoding];
+        }
+        id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
+        if (!enc) return problem("copy replay",nil);
+        [enc useResource:dst usage:MTLResourceUsageRead|MTLResourceUsageWrite];
+        id<MTLIndirectCommandBuffer> replay=(mode==0 || mode==2) ? src : copy;
+        [enc executeCommandsInBuffer:replay withRange:NSMakeRange(0,Slots)];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status!=MTLCommandBufferStatusCompleted || cb.error) return problem("copy execution",cb.error);
+        unsigned bad=0;
+        for (unsigned i=0;i<Lanes*Slots;i++) {
+            unsigned slot=i/Lanes;
+            BOOL active=mode==0 ? (slot==0 || slot==3) : mode!=2 && (slot==1 || slot==3);
+            unsigned want=0x4560u+i+(active ? 7u+3u*(i%Lanes) : 0u);
+            bad+=values[i]!=want;
+        }
+        printf("ICB %s %s values=%d mismatches=%u\n",writer ? "GPU" : "CPU",
+               stages[mode],Lanes*Slots,bad);
+        check(!bad,"ICB range and command order");
+    }
+    return 0;
+}
 
 static int exercise(id<MTLDevice> d) {
     NSError *err=nil;
@@ -41,6 +116,8 @@ static int exercise(id<MTLDevice> d) {
     id<MTLBuffer> span=[d newBufferWithLength:16 options:MTLResourceStorageModeShared];
     if (!ab.contents || !dst.contents || !span.contents) return problem("buffers",nil);
     memset(ab.contents,0,ab.length);
+    if (!getenv("NVMTL_GPU_ICB"))
+        return lifecycle(d,[d newCommandQueue],pso,spec,icb,dst,nil,nil,nil);
     [args setArgumentBuffer:ab offset:0];
     [args setIndirectCommandBuffer:icb atIndex:0];
     [args setComputePipelineState:pso atIndex:1];
@@ -80,9 +157,8 @@ static int exercise(id<MTLDevice> d) {
         printf("gpu-icb mode=%u slots=%d values=%d mismatches=%u\n",mode,Slots,Lanes*Slots,bad);
         check(!bad,"GPU-authored dispatch and resource offsets");
     }
-    return 0;
+    return lifecycle(d,q,pso,spec,icb,dst,writer,ab,span);
 }
-
 
 enum { Tile=16, Width=Slots*Tile, Height=32 };
 static NSString *const renderSource=
@@ -215,7 +291,7 @@ int main(int argc,char **argv) { @autoreleasepool {
     id<MTLDevice> d=provider(argv[1],NULL);
     if (!d || !singleProvider()) return problem("provider",nil);
     int result=exercise(d);
-    result|=draw(d);
+    if (getenv("NVMTL_GPU_ICB")) result|=draw(d);
     check(singleProvider(),"only the selected XeGfx provider ran");
     return result || failed;
 } }

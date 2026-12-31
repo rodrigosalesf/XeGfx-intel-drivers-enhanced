@@ -3551,12 +3551,25 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)d
                                                        maxCommandCount:(NSUInteger)n options:(MTLResourceOptions)o {
     if (!n) { nvlog("newIndirectCommandBufferWithDescriptor: maxCommandCount 0"); return nil; }
+    const BOOL gpuRecords = nvmtl_gpu_icb_on();
+    if (gpuRecords && n > NVMTL_ICB_MAX_PATCH_SLOTS) {
+        nvlog("newIndirectCommandBuffer: too many GPU slots (%lu)", (unsigned long)n);
+        return nil;
+    }
     NVMTLIndirectCommandBuffer *icb = [NVMTLIndirectCommandBuffer new];
     icb->_dev = self; icb->_cmds = [NSMutableArray arrayWithCapacity:n];
     icb->_opts = o;
-    if (nvmtl_gpu_icb_on() && nvmtl_icb_slots(n)) {   // the record array a kernel writes with the encode intrinsics; its address is the buffer's resource id
-        icb->_recBuf = (NVMTLBuffer *)[self newBufferWithLength:n * NVMTL_ICB_REC_BYTES options:MTLResourceStorageModeShared];
-        if (icb->_recBuf) memset(((id<MTLBuffer>)icb->_recBuf).contents, 0, n * NVMTL_ICB_REC_BYTES); else nvlog("newIndirectCommandBuffer: the GPU record array of %lu slots FAILED - CPU-encoded commands only", (unsigned long)n);
+    if (gpuRecords) {
+        // The shader treats this resource ID as an address. Never replace a
+        // failed record allocation with the token used for CPU replay.
+        const NSUInteger bytes = n * NVMTL_ICB_REC_BYTES;
+        id<MTLBuffer> records = [self newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!records.contents || !records.gpuAddress) {
+            nvlog("newIndirectCommandBuffer: no GPU backing for %lu slots", (unsigned long)n);
+            return nil;
+        }
+        memset(records.contents, 0, bytes);
+        icb->_recBuf = (NVMTLBuffer *)records;
     }
     for (NSUInteger i = 0; i < n; i++) [icb->_cmds addObject:[NVMTLIndirectCommand new]];
     nvlog("newIndirectCommandBufferWithDescriptor: %lu slots -> %p", (unsigned long)n, (__bridge void *)icb);

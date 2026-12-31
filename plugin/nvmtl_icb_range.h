@@ -44,6 +44,13 @@ static inline void nvmtl_icb_mask_ref(uint32_t *words, uint32_t slots, uint32_t 
     }
 }
 
+/* Validate in slots before converting to bytes. Subtraction is safe
+ * only after the starting index has been checked. */
+static inline int nvmtl_icb_valid_range(size_t slots, size_t start, size_t count)
+{
+    return start <= slots && count <= slots - start;
+}
+
 /* the number of scratch records for an ICB of `commands` slots, 0 when it is unusable */
 static inline uint32_t nvmtl_icb_slots(size_t commands) { return commands && commands <= NVMTL_ICB_MAX_SLOTS ? (uint32_t)commands : 0u; }
 

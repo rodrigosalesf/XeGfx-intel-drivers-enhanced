@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Order blit copies and resets of indirect commands after GPU writers.
+  Clear shared records on host resets, retain overlapping copy semantics
+  and reject unusable or oversized GPU record storage.
 - Serialize device addresses into GPU-written Metal indirect commands.
   Preserve per-slot compute buffer addresses when the translator adds
   the dispatch origin. Exercise compute, render and indexed render
