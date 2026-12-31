@@ -4,6 +4,7 @@
 //   xevtmovtest <movie> ours <out.md5>  the MD5s of ours (to compare two builds or two switches)
 // XEVT_PLUGIN=1: the installed decoder, registered by the Metal plugin (a Metal device is made first), instead of the one built in here.
 //   LIMIT=<n> stops after n samples; NOMD5=1 leaves the pictures alone and prints the CPU time per picture
+//   XEVT_HDR_PROBE=12 or 9000 with NOMD5=1: check the 30 fps testsrc2 fixtures without B frames.
 //   xevtmovtest <movie> <ref.md5>       with the XeGfx decoders registered (vt/xevt.c): every picture must match
 #import <AVFoundation/AVFoundation.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -19,7 +20,7 @@
 int32_t NMXVT_Register(int rating);
 
 static NSMutableDictionary<NSNumber *, NSString *> *gGot;
-static int gErrs, gN, gIOSurface, gHDR;
+static int gErrs, gN, gIOSurface, gHDR, gProbeFrames, gOnTime;
 static BOOL gNoReadback, gRequireHDR;
 // Keep the first twelve pictures live to exercise a decoder that cannot
 // recycle one IOSurface. Only used by the explicit pool test.
@@ -60,8 +61,18 @@ static void out_cb(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, CVIm
     if (holdPictures && nHeld<HoldCount && CVPixelBufferGetIOSurface(img))
         held[nHeld++]=CVPixelBufferRetain(img);
     if (gNoReadback) {
-        if (gN==1 || gN==120 || gN%300==0) { printf("memory frame=%d footprint=%llu\n",gN,footprint()); fflush(stdout); }
-        return;
+        if (gN==1 || gN==120 || gN%300==0 || gN==gProbeFrames) {
+            printf("memory frame=%d footprint=%llu\n",gN,footprint());
+            fflush(stdout);
+        }
+        if (!gProbeFrames) return;
+        // This fixture is a constant-rate zero-origin stream without reordering.
+        if (CMTIME_IS_NUMERIC(pts) && CMTimeCompare(pts, CMTimeMake(gN-1, 30))==0) ++gOnTime;
+        else {
+            if (!gErrs) fprintf(stderr,"unexpected PTS at picture %d: %.9f\n",gN,CMTimeGetSeconds(pts));
+            ++gErrs;
+        }
+        if (gProbeFrames==9000 && (gN-1)%97 && gN!=gProbeFrames) return;
     }
     if (CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess) { ++gErrs; return; }
     const size_t b = (pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) ? 2 : 1;
@@ -79,6 +90,10 @@ static void out_cb(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, CVIm
     if (CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess) { ++gErrs; return; }
     uint8_t md[16]; CC_MD5_Final(md, &c);
     char hex[33]; for (int i = 0; i < 16; i++) snprintf(hex + 2 * i, 3, "%02x", md[i]);
+    if (gProbeFrames) {
+        printf("check frame=%d %zux%zu %s\n",gN,w,h,hex);
+        return;
+    }
     gGot[@(CMTimeGetSeconds(pts))] = [NSString stringWithFormat:@"%zux%zu %s", w, h, hex];
 }
 
@@ -90,6 +105,12 @@ int main(int argc, char **argv)
         gNoReadback=getenv("NOMD5")!=NULL;
         gRequireHDR=getenv("XEVT_REQUIRE_HDR10")!=NULL;
         holdPictures=getenv("XEVT_HOLD_PICTURES")!=NULL;
+        const char *probe=getenv("XEVT_HDR_PROBE");
+        if (probe) {
+            if (!gNoReadback || !gRequireHDR || strcmp(argv[2],"check") ||
+                (strcmp(probe,"12") && strcmp(probe,"9000"))) return 2;
+            gProbeFrames=atoi(probe);
+        }
         if ((mkref || !strcmp(argv[2],"ours")) && argc < 4) return 2;
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@(argv[1])] options:nil];
         AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
@@ -122,9 +143,10 @@ int main(int argc, char **argv)
         printf("decoder: %s, hardware %s\n", mkref ? "Apple" : "XeGfx registered", hw == kCFBooleanTrue ? "yes" : "no");
         const bool hardware = hw == kCFBooleanTrue; if (hw) CFRelease(hw);
         int samples = 0; const double t0 = now_ms();
-        CMSampleBufferRef sb;
         const int limit = getenv("LIMIT") ? atoi(getenv("LIMIT")) : 0; const double c0 = cpu_ms();
-        while ((!limit || samples < limit) && (sb = [out copyNextSampleBuffer])) {
+        while (!limit || samples < limit) @autoreleasepool {
+            CMSampleBufferRef sb = [out copyNextSampleBuffer];
+            if (!sb) break;
             if (CMSampleBufferGetNumSamples(sb)) {
                 st = VTDecompressionSessionDecodeFrame(ses, sb, 0, NULL, NULL);
                 if (st) { fprintf(stderr, "DecodeFrame = %d at sample %d\n", (int)st, samples); gErrs++; }
@@ -149,6 +171,10 @@ int main(int argc, char **argv)
             if (nHeld!=HoldCount) ++gErrs;
         }
         VTDecompressionSessionInvalidate(ses); CFRelease(ses);
+        if (gProbeFrames) {
+            printf("timing %d samples, %d consecutive PTS at 30 fps\n",samples,gOnTime);
+            if (samples!=gProbeFrames || gN!=samples || gOnTime!=samples) ++gErrs;
+        }
         printf("output %d pictures, %d IOSurface, %d HDR10, %d errors\n",gN,gIOSurface,gHDR,gErrs);
         if (gRequireHDR && (!gN || gHDR!=gN || gIOSurface!=gN)) return 1;
         if (gNoReadback) {

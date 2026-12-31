@@ -17,6 +17,33 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def hdr_evidence(txt, reference, frames):
+    """Verify the synthetic testsrc2 sequence, including loop boundaries."""
+    require((frames, len(reference)) in ((12, 12), (9000, 90)), 'unexpected HDR fixture')
+    timing = re.findall(r'^timing (\d+) samples, (\d+) consecutive PTS at 30 fps$', txt, re.M)
+    require(timing == [(str(frames), str(frames))], 'HDR timestamps')
+    # 97 and 90 are coprime. Cover all positions of the original clip even
+    # though only about one percent of the long output is mapped on the CPU.
+    samples = list(range(1, frames + 1, 1 if frames == 12 else 97))
+    if samples[-1] != frames:
+        samples.append(frames)
+    rows = re.findall(r'^check frame=(\d+) 3840x2160 ([0-9a-f]{32})$', txt, re.M)
+    require(len(rows) == len(samples) == txt.count('check frame='), 'HDR sample count')
+    for (actual, digest), n in zip(rows, samples):
+        require(int(actual) == n and digest == reference[(n - 1) % len(reference)],
+                f'HDR output differs from P010 reference at picture {n}')
+    points = re.findall(r'^memory frame=(\d+) footprint=(\d+)$', txt, re.M)
+    expected = [1, frames] if frames == 12 else [1, 120, *range(300, frames + 1, 300)]
+    require([int(n) for n, _ in points] == expected and len(points) == txt.count('memory frame=')
+            and all(int(b) > 0 for _, b in points), 'HDR memory samples')
+    end = re.findall(r'^(\d+) pictures: .* 0 errors, footprint=(\d+)$', txt, re.M)
+    require(len(end) == 1 and int(end[0][0]) == frames and int(end[0][1]) > 0,
+            'HDR footprint after invalidation')
+    return {'checked_pts': frames, 'sampled_frames': samples, 'reference_frames': len(reference),
+            'phys_footprint_bytes': {f: int(n) for f, n in points},
+            'after_invalidation_bytes': int(end[0][1])}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--bin', type=Path, required=True, help='signed outputs of video/build.sh')
@@ -55,8 +82,14 @@ def main():
             print(name, msg, flush=True)
             summary['tests'][name] = msg
 
-        def decode(name, tool, src, ref, frames, direct, hdr=False):
-            extra = {'XEVT_REQUIRE_HDR10': '1', 'NOMD5': '1'} if hdr else {}
+        def hdr_reference(path, count):
+            txt = ffmpeg(path + '-ref', ['-i', path, '-pix_fmt', 'p010le', '-f', 'framemd5', '-'])
+            digests = re.findall(r',\s*24883200,\s*([0-9a-f]{32})$', txt, re.M)
+            require(len(digests) == count and len(set(digests)) == count, path + ' P010 reference')
+            return digests
+
+        def decode(name, tool, src, ref, frames, direct, hdr=None):
+            extra = {'XEVT_REQUIRE_HDR10': '1', 'NOMD5': '1', 'XEVT_HDR_PROBE': str(frames)} if hdr else {}
             txt = run(name, [exe / tool, src, ref], XEVIDEO_DIRECT=str(direct), **extra)
             require('xevt: decoder image ' + str(lib) + '\n' in txt, name + ' wrong provider')
             counts = re.findall(r'(\d+) frames, (\d+) errors; (\d+) direct copies in the process', txt)
@@ -68,14 +101,11 @@ def main():
                 require('decoder: XeGfx registered, hardware yes' in txt and
                         f'output {frames} pictures, {frames} IOSurface, {frames if hdr else 0} HDR10, 0 errors' in txt, name)
                 if hdr:
-                    points = re.findall(r'memory frame=(\d+) footprint=(\d+)', txt)
-                    end = re.search(r'0 errors, footprint=(\d+)', txt)
-                    require(points and points[-1][0] == str(frames) and end, name + ' missing footprint')
-                    summary['phys_footprint_bytes'] = {f: int(n) for f, n in points}
-                    summary['after_invalidation_bytes'] = int(end.group(1))
+                    summary.update(hdr_evidence(txt, hdr, frames))
                 else:
                     require(f'{frames} samples, {frames} pictures (reference {frames}), {frames} bit-exact, 0 different, 0 errors' in txt, name)
-            passed(name, f'{frames} IOSurface, {frames * direct} direct, ' + ('PQ/BT.2020' if hdr else 'bit-exact'))
+            passed(name, f'{frames} IOSurface, {frames * direct} direct, ' + (
+                f"PQ/BT.2020, {frames} PTS, {len(summary['sampled_frames'])} P010 matches" if hdr else 'bit-exact'))
 
         def testsrc(size, count, fmt):
             return ['-f', 'lavfi', '-i', 'testsrc2=size=' + size + ':rate=30', '-frames:v', str(count), '-pix_fmt', fmt]
@@ -119,7 +149,7 @@ def main():
 
         hevc10('3840x2160', 12, 'pool.mp4')
         txt = run('hdr-pool', [exe / 'xevtmovdylib', 'pool.mp4', 'check'], XEVT_REQUIRE_HDR10='1',
-                  NOMD5='1', XEVIDEO_DIRECT='1', XEVT_HOLD_PICTURES='1')
+                  NOMD5='1', XEVIDEO_DIRECT='1', XEVT_HOLD_PICTURES='1', XEVT_HDR_PROBE='12')
         require('xevt: decoder image ' + str(lib) + '\n' in txt and 'hardware yes' in txt and
                 'output 12 pictures, 12 IOSurface, 12 HDR10, 0 errors' in txt and
                 '12 frames, 0 errors; 12 direct copies in the process' in txt, 'pool fixture')
@@ -132,12 +162,13 @@ def main():
                 count == (256 << 20) // (extent // 12) and retained == count * (extent // 12),
                 f'pool retained {count} imports using {retained} bytes of {extent}')
         summary['pool'] = {'surfaces': 12, 'client_bytes': extent, 'cached_surfaces': count, 'cached_bytes': retained}
-        passed('hdr-pool', f'12 direct, {count} cached, {retained} IOSurface bytes')
+        summary['pool'].update(hdr_evidence(txt, hdr_reference('pool.mp4', 12), 12))
+        passed('hdr-pool', f'12 direct, 12 PTS and P010 matches, {count} cached, {retained} IOSurface bytes')
 
         if args.long_hdr:
             hevc10('3840x2160', 90, 'short.mp4')
             ffmpeg('loop', ['-stream_loop', '99', '-i', 'short.mp4', '-c', 'copy', '-tag:v', 'hvc1', 'long.mp4'])
-            decode('hdr-4k', 'xevtmovdylib', 'long.mp4', 'check', 9000, 1, hdr=True)
+            decode('hdr-4k', 'xevtmovdylib', 'long.mp4', 'check', 9000, 1, hdr=hdr_reference('short.mp4', 90))
 
     require(all(hashlib.sha256((exe / k).read_bytes()).hexdigest() == v for k, v in hashes.items()), 'images changed')
     (out / 'summary.json').write_text(json.dumps(summary, indent=2, sort_keys=True) + '\n')

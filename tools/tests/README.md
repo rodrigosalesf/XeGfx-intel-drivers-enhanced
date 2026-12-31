@@ -141,6 +141,18 @@ limit is per decoder. The reported allocation sizes do not measure total
 wired memory or process footprint. The client retains all twelve pictures
 until it finishes decoding, regardless of decoder cache eviction.
 
+The two synthetic HDR checks have no B frames and start at timestamp zero.
+The movie client checks every output timestamp against the exact 30 Hz clock.
+`gpu_video` compares all twelve visible P010 pictures to FFmpeg.
+`gpu_video_hdr` (`--long-hdr`) uses 100 repetitions of 90 encoded frames and
+checks picture 1, every 97th picture thereafter and the last. These 94 samples
+cover all 90 source positions. In this mode only those samples are mapped for
+CPU validation. The test requires 32 ordered, nonzero footprint measurements
+and one after invalidation. It reports the readings without asserting a fixed
+memory limit across systems. `video_hdr` exercises the evidence checks without
+a GPU, including missing and corrupt samples. Neither test measures display
+output or the cost of playback with all readbacks disabled.
+
 The GPU job `gpu_video_import` uses `--gpu --deps DIR` or `--gpu --vk-include DIR`.
 It links the production XeHost importer into a test client and loads the
 installed Intel Vulkan driver. It checks twelve distinct Mach wrappers of one

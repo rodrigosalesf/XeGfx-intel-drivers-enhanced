@@ -4,6 +4,8 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Check timestamps, sampled P010 pixels against FFmpeg and memory readings
+  during the 9,000-picture HDR test. Verify all twelve 4K pool pictures.
 - Recheck outstanding memory pressure after the power-management gate
   refuses reclaim. Limit retries to three and cancel if pressure clears.
   Only the experimental `xegfxreclaim=2` mode acts on pressure.
