@@ -3477,9 +3477,11 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
 - (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)cv
           completionHandler:(void (^)(id<MTLFunction>, NSError *))handler {
     if (!handler) return;
-    NSError *err = nil;
-    id<MTLFunction> f = [self newFunctionWithName:name constantValues:cv error:&err];
-    handler(f, err);
+    NSString *fn=[name copy];
+    MTLFunctionConstantValues *values=[cv copy];
+    nvmtl_compile_async(^id(NSError **err) {
+        return [self newFunctionWithName:fn constantValues:values error:err];
+    }, ^(id fnResult,NSError *err) { handler(fnResult,err); });
 }
 - (id<MTLFunction>)newFunctionWithDescriptor:(id)desc error:(NSError **)error {
     if (error) *error = nil;
@@ -3512,9 +3514,10 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
 }
 - (void)newFunctionWithDescriptor:(id)desc completionHandler:(void (^)(id<MTLFunction>, NSError *))handler {
     if (!handler) return;
-    NSError *err = nil;
-    id<MTLFunction> f = [self newFunctionWithDescriptor:desc error:&err];
-    handler(f, err);
+    MTLFunctionDescriptor *snapshot=[desc copy];
+    nvmtl_compile_async(^id(NSError **err) {
+        return [self newFunctionWithDescriptor:snapshot error:err];
+    }, ^(id fnResult,NSError *err) { handler(fnResult,err); });
 }
 - (NSArray<NSString *> *)externFunctionNames {
     NSSet<NSString *> *x = nvmtl_mtlb_extern_names(_raw);

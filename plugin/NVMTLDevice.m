@@ -1135,6 +1135,20 @@ static int xg_mps_matmul_wanted(void)
     return on;
 }
 #endif
+// Share the bounded PSO pool with the AIR front end. Run user code on a
+// separate queue so a callback can wait for a second request even with
+// NVMTL_PIPELINE_THREADS=1. A caller can reuse its inputs on return.
+static NSOperationQueue *nvmtl_pipeline_compile_queue(void);
+static void nvmtl_compile_async(id (^build)(NSError **), void (^complete)(id,NSError *)) {
+    [nvmtl_pipeline_compile_queue() addOperationWithBlock:^{ @autoreleasepool {
+        NSError *error=nil;
+        id result=build(&error);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+            complete(result,error);
+        });
+    }}];
+}
+
 @implementation NVMTLDevice
 #ifdef XEGFX_OWN_DEVICE_CLASS
 // An Intel integrated GPU next to another GPU (a discrete one in a hybrid laptop, an eGPU) is the low-power device,
@@ -2559,8 +2573,11 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
     return mine;
 }
 - (void)newLibraryWithSource:(NSString *)src options:(MTLCompileOptions *)opt completionHandler:(MTLNewLibraryCompletionHandler)h {
-    NSError *e = nil; id<MTLLibrary> lib = [self newLibraryWithSource:src options:opt error:&e];
-    if (h) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ h(lib, e); });
+    NSString *source=[src copy];
+    MTLCompileOptions *options=[opt copy];
+    nvmtl_compile_async(^id(NSError **err) {
+        return [self newLibraryWithSource:source options:options error:err];
+    }, ^(id lib,NSError *err) { if (h) h(lib,err); });
 }
 - (id)targetDeviceArchitecture {
     static id arch; static dispatch_once_t once;

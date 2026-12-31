@@ -28,3 +28,37 @@ def summarize(stdout):
         ('map_ns', 'render_ns', 'total_ns', 'cpu_ns'), zip(*rows))}
     return dict(frames=len(rows), checked_pixels=len(rows) * 1024**2,
                 over_60hz_budget=sum(r[2] * 60 > 10**9 for r in rows), **result)
+
+
+def summarize_cadence(stdout):
+    lines = stdout.splitlines()
+    if len(lines) != 114 or lines[-1] != 'PASS cadence used one provider':
+        raise ValueError('incomplete cadence or unexpected output')
+    period, value, scale = lines[0].split()
+    value, scale = int(value), int(scale)
+    if period != 'period' or min(value, scale) <= 0:
+        raise ValueError('invalid display period')
+    frames, requests, calls, latency = [], [], [], []
+    skipped = 0
+    for i, line in enumerate(lines[1:97]):
+        name, *fields = line.split()
+        index, ticks, delay, work, call, pixels = map(int, fields)
+        if (name != 'frame' or index != i or ticks < 1 or delay < 0 or work <= 0 or
+                not 0 <= call < work or bool(call) != (i % 6 == 0) or pixels != 512**2):
+            raise ValueError(f'invalid frame {i}')
+        frames.append(delay + work)
+        skipped += ticks - 1
+        if call:
+            calls.append(call)
+            requests.append(delay + work)
+    for i, line in enumerate(lines[97:-1]):
+        name, *fields = line.split()
+        index, elapsed, pixels = map(int, fields)
+        if name != 'library' or index != i or elapsed <= 0 or pixels != 512**2:
+            raise ValueError(f'invalid library {i}')
+        latency.append(elapsed)
+    return dict(frames=len(frames), requests=len(calls), period=[value, scale],
+                checked_pixels=(len(frames) + len(latency)) * 512**2,
+                over_budget=sum(t * scale > value * 10**9 for t in frames),
+                tick_gaps=skipped, frame_ns=distribution(frames), request_frame_ns=distribution(requests),
+                caller_ns=distribution(calls), completion_ns=distribution(latency))

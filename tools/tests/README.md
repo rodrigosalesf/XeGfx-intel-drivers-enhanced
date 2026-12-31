@@ -250,6 +250,24 @@ A third process with the other translator must reject that unmodified
 archive before consuming modules or importing Vulkan data. The driver
 bytes stay identical for all six processes. No installed file is replaced.
 
+Run `--require gpu_async` to test asynchronous library creation and function
+specialization by name and descriptor. The client immediately reuses the
+source, options, names, constants and descriptor, runs all 12 resulting
+kernels and checks error callbacks. A callback waits for another compilation
+with the compiler queue limited to one worker, then the suite repeats using
+the default width. See Apple's [function specialization guide](https://developer.apple.com/documentation/metal/using-function-specialization-to-build-pipeline-variants).
+
+`--require gpu_cadence` uses the main display's Core Video ticks to pace an
+offscreen 512 by 512 animation with the default provider settings. After
+12 warmups, one in six of 96 frames requests a new Metal source library.
+All 16 compiled programs are also executed and checked after the sequence.
+Frames are timed from the callback to GPU completion, including the wakeup
+delay, excluding pixel verification. The separate request time measures
+how long the calling thread spends inside the API. The completion time
+includes queueing. Tick gaps count callbacks skipped between submissions,
+including any time spent checking pixels. The client neither presents a
+drawable nor counts dropped display frames. No speed threshold gates CI.
+
 Add `--require gpu_air` to verify integer texture and buffer atomics, SIMD
 and quad operations, and five sets of function constants on the selected
 provider. Repeat the scalar, vector and optional boolean cases with

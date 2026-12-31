@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Move asynchronous source-library compilation and function specialization
+  off the application thread. Snapshot the inputs and deliver completions
+  outside the bounded compiler pool, including failed requests.
 - Check Metal binary archive reuse and rejection in both directions with
   two signed translator images and identical provider bytes.
 - Batch sparse Metal texture updates and read private mapping lists after
