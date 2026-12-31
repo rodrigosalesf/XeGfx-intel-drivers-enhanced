@@ -19,7 +19,7 @@ def main():
     cli.add_argument('--provider', type=Path, required=True)
     cli.add_argument('--translator', type=Path, required=True)
     cli.add_argument('--output', type=Path, required=True)
-    cli.add_argument('--suite', choices=['events', 'residency', 'surface', 'air', 'icb', 'sparse', 'stream', 'async', 'cadence', 'tile', 'tileflow', 'mesh'], required=True)
+    cli.add_argument('--suite', choices=['events', 'residency', 'surface', 'air', 'icb', 'sparse', 'stream', 'async', 'cadence', 'tile', 'tileflow', 'mesh', 'meshclock'], required=True)
     args = cli.parse_args()
     out = args.output.resolve()
     out.mkdir(mode=0o700)
@@ -28,10 +28,14 @@ def main():
     app = out / 'client'
     display = (['-framework', 'CoreGraphics', '-framework', 'CoreVideo', '-Wno-deprecated-declarations']
                if args.suite == 'cadence' else [])
+    source = 'mesh' if args.suite == 'meshclock' else args.suite
+    client = [app, provider]
+    if args.suite == 'meshclock':
+        client.append('--direct-only')
     command('/usr/bin/xcrun', 'clang', '-arch', 'x86_64', '-std=gnu11', '-O1',
             '-Wall', '-Wextra', '-Werror', '-mmacosx-version-min=26.0',
             '-fobjc-arc', '-fblocks', '-framework', 'Foundation', '-framework', 'Metal',
-            '-framework', 'IOKit', '-framework', 'IOSurface', *display, HERE / (args.suite + '.m'), '-o', app)
+            '-framework', 'IOKit', '-framework', 'IOSurface', *display, HERE / (source + '.m'), '-o', app)
 
     def run(name, *, seed=None, **options):
         home = out / name
@@ -48,7 +52,7 @@ def main():
                    CLANG_MODULE_CACHE_PATH=str(home / 'clang'), **options)
         print('RUN', name, flush=True)
         timed = args.suite in ('stream', 'cadence', 'tileflow')
-        process = subprocess.run([app, provider], cwd=home, env=env, timeout=60,
+        process = subprocess.run(client, cwd=home, env=env, timeout=60,
                                  stdout=subprocess.PIPE if timed else None, text=True)
         if timed:
             print(process.stdout, end='', flush=True)
@@ -65,6 +69,9 @@ def main():
             (home / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
             print('summary', json.dumps(summary, sort_keys=True))
 
+    if args.suite == 'meshclock':
+        run('direct', NVMTL_PIPELINE_THREADS='1')
+        return
     if args.suite == 'mesh':
         run('bounded', NVMTL_PIPELINE_THREADS='1')
         return

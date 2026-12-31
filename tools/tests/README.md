@@ -273,6 +273,13 @@ Times include encoding, submission and completion of one pass. Readback
 and CPU validation are separate. Compare paired runs with the same
 translator and environment. This is offscreen work with no display pacing.
 
+For the cold asynchronous mesh pipeline cost, run `--require gpu_meshclock`.
+This separate client mode only creates and submits a direct mesh pipeline.
+Each process starts with new cache directories. The client times the call
+and the arrival of its callback, then checks all 2,048 output pixels and a
+nested error callback. Compare the same translator and workload on both
+providers. No object commands or screen presentation are used in this job.
+
 Run `--require mesh_grid` on the host to exercise object and mesh limits
 under ASan and UBSan. `--require gpu_mesh` runs one signed Metal client
 with a single compiler worker. It needs a provider and translator with

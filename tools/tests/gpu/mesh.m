@@ -98,8 +98,8 @@ static MTLMeshRenderPipelineDescriptor *descriptor(id<MTLLibrary> lib, BOOL obje
     return desc;
 }
 
-static BOOL asynchronous(id<MTLDevice> d,id<MTLLibrary> lib) {
-    MTLMeshRenderPipelineDescriptor *desc=descriptor(lib,YES);
+static BOOL asynchronous(id<MTLDevice> d,id<MTLLibrary> lib,BOOL object) {
+    MTLMeshRenderPipelineDescriptor *desc=descriptor(lib,object);
     dispatch_semaphore_t done=dispatch_semaphore_create(0);
     __block id<MTLRenderPipelineState> pipeline;
     __block BOOL valid, refused;
@@ -125,18 +125,27 @@ static BOOL asynchronous(id<MTLDevice> d,id<MTLLibrary> lib) {
     [desc reset];
     if (dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,20*NSEC_PER_SEC))) _exit(75);
     printf("mesh async caller_ns=%llu completion_ns=%llu\n",returned-start,ready-start);
-    return valid && refused && draw(d,pipeline,YES,3);
+    return valid && refused && draw(d,pipeline,object,3);
 }
 
 int main(int argc,char **argv) { @autoreleasepool {
-    if (argc!=2 || geteuid()==0 || NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious) return 75;
+    const BOOL directOnly=argc==3 && !strcmp(argv[2],"--direct-only");
+    if ((!directOnly && argc!=2) || geteuid()==0 ||
+        NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious) return 75;
     setbuf(stdout,NULL);
     id<MTLDevice> d=provider(argv[1],NULL);
     if (!d || !singleProvider()) return problem("mesh provider",nil);
     NSError *err=nil;
     id<MTLLibrary> lib=[d newLibraryWithSource:source options:nil error:&err];
     if (!lib) return problem("mesh library",err);
-    check(asynchronous(d,lib),"mesh descriptor snapshot and nested callbacks off main");
+    if (directOnly) {
+        // Safe with a pre-bounded provider. Only the direct mesh pipeline is
+        // created and submitted. The timer stops before draw and readback.
+        check(asynchronous(d,lib,NO),"direct mesh descriptor snapshot and nested callbacks off main");
+        check(singleProvider(),"mesh used one provider");
+        return failed!=0;
+    }
+    check(asynchronous(d,lib,YES),"mesh descriptor snapshot and nested callbacks off main");
     for (unsigned i=0;i<2;i++) @autoreleasepool {
         MTLMeshRenderPipelineDescriptor *desc=descriptor(lib,i);
         err=nil;
