@@ -4,6 +4,8 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Check Metal binary archive reuse and rejection in both directions with
+  two signed translator images and identical provider bytes.
 - Batch sparse Metal texture updates and read private mapping lists after
   GPU writes. Check scrolling pixels and timing in an offscreen client.
 - Map packed mip levels on demand for each layer of an experimental

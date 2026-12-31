@@ -207,7 +207,7 @@ def options(argv):
                               ('fixtures', 'include installer/mux mocks and g15 script fixtures'),
                               ('cargo', 'include both locked offline Rust suites')]:
         p.add_argument('--' + flag, action='store_true', help=description)
-    files = ('provider', 'translator', 'llvm', 'chrome')
+    files = ('provider', 'translator', 'peer_translator', 'llvm', 'chrome')
     dirs = ('xnu_ref', 'video_bin', 'vk_include', 'plugin_sdk', 'kext_sdk', 'ogkm', 'web_deps', 'deps')
     for name in files + dirs:
         p.add_argument('--' + name.replace('_', '-'), type=Path,
@@ -272,7 +272,7 @@ def main(argv=None):
         out = Path(tempfile.mkdtemp(prefix='xegfx-tests-')).resolve()
     revision = git('rev-parse', 'HEAD')
     dirty = git('status', '--porcelain', '--untracked-files=normal')
-    files = {k: getattr(a, k) for k in ('provider', 'translator', 'llvm', 'chrome') if getattr(a, k)}
+    files = {k: getattr(a, k) for k in ('provider', 'translator', 'peer_translator', 'llvm', 'chrome') if getattr(a, k)}
     if a.video_bin:
         files.update({x.name: x for x in a.video_bin.glob('xevt*dylib') if x.is_file()})
         if (a.video_bin / 'libnmxvt.dylib').is_file():

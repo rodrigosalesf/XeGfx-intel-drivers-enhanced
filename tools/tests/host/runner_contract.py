@@ -41,6 +41,8 @@ class Contracts(unittest.TestCase):
         by_name = {j['name']: j for j in jobs}
         self.assertIn('provider', by_name['gpu_vfe']['missing'])
         self.assertIn('translator', by_name['gpu_archive']['missing'])
+        self.assertEqual(set(by_name['gpu_archive_cross']['missing']),
+                         {'gpu', 'provider', 'translator', 'peer_translator'})
         self.assertIn('runner_contract', by_name)
         self.assertEqual(set(by_name['gpu_chrome']['missing']), {'gpu', 'chrome'})
         self.assertEqual(by_name['gpu_webkit']['missing'], ['gpu'])
@@ -49,6 +51,17 @@ class Contracts(unittest.TestCase):
         self.assertEqual(set(by_name['gpu_callback']['missing']), {'gpu', 'translator', 'vk_include'})
         self.assertEqual(by_name['xifb_hdmi_probe']['kind'], 'cpu')
         self.assertIn('xg_pm_gates', by_name)
+
+    def test_archive_pair(self):
+        sys.path.insert(0, str(TOOLS / 'tests/gpu'))
+        self.addCleanup(sys.path.pop, 0)
+        from archive import validate_pair
+        a = dict(uuid='a', sha256='first')
+        b = dict(uuid='b', sha256='second')
+        validate_pair(a, b)
+        for other in (None, a, dict(b, uuid='a'), dict(b, sha256='first')):
+            with self.assertRaises(ValueError):
+                validate_pair(a, other)
 
     def test_installed_pair_and_translator_evidence(self):
         from hashlib import sha256

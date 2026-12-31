@@ -241,6 +241,15 @@ fixtures carry recomputed checksums. Version 2 files lack this identity.
 Recreate the archive from its source descriptors and write it atomically.
 The `gpu_archive` round trip remains available for older providers.
 
+Add `--require gpu_archive_cross --peer-translator /path/to/other.dylib`
+with a standalone `--provider` and the usual `--translator`. The two signed
+images must have distinct UUIDs and digests. In both directions, a fresh
+process reopens the archive with its matching translator, executes the
+compute and render pipelines and checks the native application cache hits.
+A third process with the other translator must reject that unmodified
+archive before consuming modules or importing Vulkan data. The driver
+bytes stay identical for all six processes. No installed file is replaced.
+
 Add `--require gpu_air` to verify integer texture and buffer atomics, SIMD
 and quad operations, and five sets of function constants on the selected
 provider. Repeat the scalar, vector and optional boolean cases with

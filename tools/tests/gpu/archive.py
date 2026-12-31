@@ -183,9 +183,45 @@ def fixtures(path):
     return paths, modules and native
 
 
-def run(src, out, translator=None, check_abi=False):
+def validate_pair(first, second):
+    if (not first or not second or first['uuid'] == second['uuid'] or
+            first['sha256'] == second['sha256']):
+        raise ValueError('Two distinct signed translator binaries are required')
+
+
+def cache_tag(log):
+    tag, = re.findall(r'translate: opened .*? \(cache tag ([^)]+)\)', log.read_text(errors='replace'))
+    if not tag or tag == 'untagged':
+        raise ValueError('Missing translator cache identity')
+    return tag
+
+
+def run(src, out, translator=None, check_abi=False, peer=None):
+    if peer:
+        for direction, first, second in [('primary', translator, peer), ('reverse', peer, translator)]:
+            print('direction', direction, flush=True)
+            folder = out / direction
+            folder.mkdir(mode=0o700)
+            status = round_trip(src, folder, first, check_abi, second)
+            if status:
+                return status
+        return 0
+    return round_trip(src, out, translator, check_abi)
+
+
+def round_trip(src, out, translator, check_abi, peer=None):
     provider, expected = prepare(src, out)
     identity = stage_translator(translator, provider, out)
+    if peer:
+        # Use identical standalone driver bytes. Resolve each translator
+        # beside a separate copy, never beside an installed plugin.
+        alternate = out / 'alternate'
+        alternate.mkdir(mode=0o700)
+        other, digest = prepare(src, alternate)
+        if digest != expected or other.parent != alternate or provider.parent != out:
+            raise ValueError('A standalone plugin is required for binary isolation')
+        second = stage_translator(peer, other, alternate)
+        validate_pair(identity, second)
     app = out / 'archive-test'
     command('/usr/bin/xcrun', 'clang', '-arch', 'x86_64', '-std=gnu11', '-O1',
             '-Wall', '-Wextra', '-Werror', '-mmacosx-version-min=15.0',
@@ -193,7 +229,7 @@ def run(src, out, translator=None, check_abi=False):
             '-framework', 'IOKit', SOURCE, '-o', app)
     payload = out / 'archive.plist'
 
-    def phase(mode, files):
+    def phase(mode, files, driver=provider, image=identity, root=out):
         home = out / mode
         home.mkdir(mode=0o700)
         for folder in ('tmp', 'mesa', 'aircache', 'spvcache'):
@@ -207,28 +243,36 @@ def run(src, out, translator=None, check_abi=False):
             env['NVMTL_NO_AIR_UNROLL'] = '1'
         if mode == 'lower':
             env['NVMTL_NO_ALIGN_GUARD'] = '1'
-        if hashlib.sha256(provider.read_bytes()).hexdigest() != expected:
+        if hashlib.sha256(driver.read_bytes()).hexdigest() != expected:
             raise SystemExit('Provider changed')
-        subprocess.run([app, mode, provider, payload, *files], cwd=home,
+        subprocess.run([app, mode, driver, payload, *files], cwd=home,
                        timeout=60, check=True, env=env)
-        check_translator(identity, out, home / "driver.log")
+        check_translator(image, root, home / 'driver.log')
+        if hashlib.sha256(driver.read_bytes()).hexdigest() != expected:
+            raise ValueError('Provider changed during archive phase')
 
     phase('write', [])
     files, ok = fixtures(payload)
+    original = payload.read_bytes()
     try:
         phase('read', files)
+        if peer:
+            phase('peer', [], other, second, alternate)
+            writer, reader, rejected = [cache_tag(out / mode / 'driver.log')
+                                        for mode in ('write', 'read', 'peer')]
+            tree = plistlib.loads(original)
+            if (tree.get('version') != 3 or tree.get('translator') != writer or writer != reader
+                    or rejected == writer or payload.read_bytes() != original):
+                raise ValueError('Translator separation or archive integrity check failed')
+            print('PASS intact v3 archive, matched tags and distinct rejected peer', flush=True)
         if check_abi:
             phase('change', [])
             phase('lower', [])
-            tags = []
-            for mode in ('write', 'read', 'change', 'lower'):
-                log = (out / mode / 'driver.log').read_text(errors='replace')
-                tag, = re.findall(r'translate: opened .*? \(cache tag ([^)]+)\)', log)
-                tags.append(tag)
+            tags = [cache_tag(out / mode / 'driver.log') for mode in ('write', 'read', 'change', 'lower')]
             tree = plistlib.loads(payload.read_bytes())
             if tree['version'] != 3 or tree['translator'] != tags[0]:
                 raise ValueError('Archive must identify the selected translator and modes')
-            if tags[0] != tags[1] or tags[0] == tags[2] or tags[0] != tags[3] or 'untagged' in tags:
+            if tags[0] != tags[1] or tags[0] == tags[2] or tags[0] != tags[3]:
                 raise ValueError('Expected one and only one translation mode change')
             print('PASS stable writer and reader tag, distinct translation and lowering modes rejected', flush=True)
     except subprocess.CalledProcessError as exc:
@@ -244,12 +288,15 @@ def main():
     parser.add_argument('--provider', type=Path, required=True)
     parser.add_argument('--output', type=Path, help='new directory for retaining local evidence')
     parser.add_argument('--translator', type=Path, help='signed candidate libnvmtl_translate.dylib')
+    parser.add_argument('--peer-translator', type=Path, help='second signed image for both archive directions')
     args = parser.parse_args()
+    if args.peer_translator and not args.translator:
+        parser.error('--peer-translator requires --translator')
     if args.output:
         args.output.mkdir(mode=0o700)
-        return run(args.provider, args.output.resolve(), args.translator, args.check_abi)
+        return run(args.provider, args.output.resolve(), args.translator, args.check_abi, args.peer_translator)
     with tempfile.TemporaryDirectory(prefix='xe-archive-') as temp:
-        return run(args.provider, Path(temp).resolve(), args.translator, args.check_abi)
+        return run(args.provider, Path(temp).resolve(), args.translator, args.check_abi, args.peer_translator)
 
 
 if __name__ == '__main__':

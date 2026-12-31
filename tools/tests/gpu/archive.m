@@ -79,7 +79,8 @@ static BOOL readback(id<MTLDevice> d, id<MTLComputePipelineState> cs, id<MTLRend
 int main(int argc, char **argv) { @autoreleasepool {
     if (argc < 4 || geteuid() == 0) return 64;
     BOOL write = !strcmp(argv[1], "write");
-    BOOL change = !strcmp(argv[1], "change") || !strcmp(argv[1], "lower");
+    BOOL peer = !strcmp(argv[1], "peer");
+    BOOL change = peer || !strcmp(argv[1], "change") || !strcmp(argv[1], "lower");
     if (!write && !change && strcmp(argv[1], "read")) return 64;
     if (NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious) return 75;
     void *image = NULL;
@@ -93,8 +94,11 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLBinaryArchive> a = openArchive(d, write ? nil : file, &error);
     if (change) {
         check(!a && [error.domain isEqual:MTLBinaryArchiveDomain] && error.code == MTLBinaryArchiveErrorInvalidFile,
+              peer ? "different translator binary rejected" :
               !strcmp(argv[1], "change") ? "different translator mode rejected" : "different lowering rejected");
         check(measured && !stats(end, 5) && end[1] == start[1], "no Vulkan import for incompatible archive");
+        check(measured && end[0] == start[0], "no SPIR-V consumed for incompatible archive");
+        check(singleProvider(), "only the selected provider ran");
         return failed != 0;
     }
     if (!a) return problem("create or reopen archive", error);
