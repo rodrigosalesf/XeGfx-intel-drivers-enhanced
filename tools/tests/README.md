@@ -216,6 +216,16 @@ of a staged plugin.
 
 The `video_planes` host cases simulate reuse, import failure, fallback
 and count and byte limits with the real importer under sanitizers.
+Run `--gpu --video-bin "$dir" --only gpu_player --require gpu_player`
+to check out-of-order seeks with the signed libnmxvt, FFmpeg (libx264
+and libx265) and ffprobe. The silent AVPlayer client requests sixteen
+pictures in each of three local 640x360 movies. It crosses key pictures
+and B pictures, checks exact presentation time, two IOSurface planes,
+and BT.2020/PQ for Main10. Software decode supplies independent hashes
+of the visible samples. The client reads pixels on the CPU only to
+check them. This does not test a physical HDR display or continuous
+playback. Run `player_evidence` without a GPU to exercise refusal cases.
+
 `gpu_video` also retains twelve distinct 4K Main10 output frames, verifies
 their HDR tags and direct copy count, and compares allocations with the
 live import list at invalidation. This case needs about 285 MiB for the

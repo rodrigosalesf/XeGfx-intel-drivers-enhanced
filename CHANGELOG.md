@@ -4,6 +4,8 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Test AVPlayer seeks across reordered H.264 and HEVC pictures, including
+  Main10 colour metadata and bit-exact visible samples on both planes.
 - Honor cancellation requests from LinuxKPI kthreads, notify waiters
   on task removal and restore priority ordering with FIFO for ties.
 - Add a read-only sample of RC6 residency, GuC, SLPC and HuC for

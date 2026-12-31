@@ -42,6 +42,7 @@ class Contracts(unittest.TestCase):
         self.assertIn('provider', by_name['gpu_vfe']['missing'])
         self.assertIn('translator', by_name['gpu_archive']['missing'])
         self.assertIn('runner_contract', by_name)
+        self.assertEqual(set(by_name['gpu_player']['missing']), {'gpu', 'video_bin'})
         self.assertEqual(set(by_name['gpu_callback']['missing']), {'gpu', 'translator', 'vk_include'})
         self.assertEqual(by_name['xifb_hdmi_probe']['kind'], 'cpu')
         self.assertIn('xg_pm_gates', by_name)
