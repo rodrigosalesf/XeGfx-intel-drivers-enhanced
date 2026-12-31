@@ -2084,14 +2084,31 @@ static int nvXeTimeRead SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_debug, OID_AUTO, xeaccel_panel60, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             nullptr, 0, nvXeTimeRead, "A", "Native eDP worker confirmation intervals, cumulative");
 
-static void nvXeTimeStart()
+static bool gXeLazyMap;
+static SInt64 gCntXeNoCpuMap, gCntXeLateMap, gCntXeMapFailed;
+SYSCTL_QUAD(_debug, OID_AUTO, xeaccel_panel_nomap, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXeNoCpuMap,
+            "direct worker swaps without a CPU source mapping");
+SYSCTL_QUAD(_debug, OID_AUTO, xeaccel_panel_latemap, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXeLateMap,
+            "deferred CPU source mappings obtained for fallback");
+SYSCTL_QUAD(_debug, OID_AUTO, xeaccel_panel_mapfailed, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXeMapFailed,
+            "deferred CPU source mappings that failed");
+
+static void nvXePanelOptions()
 {
     int flag = 0;
-    if (!PE_parse_boot_argn("-xegfx_present_trace", &flag, sizeof flag) ||
-        gXeHdmiMirror || !NVAccel::gAccel || gXeTimeLock) return;
+    const bool trace = PE_parse_boot_argn("-xegfx_present_trace", &flag, sizeof flag);
+    const bool lazy = PE_parse_boot_argn("-xegfx_lazy_map", &flag, sizeof flag);
+    if ((!trace && !lazy) || gXeHdmiMirror || !NVAccel::gAccel) return;
     auto *pci = NVAccel::gAccel->fPCI;
     if (!pci || !XifbBoard::pace60(pci->configRead16(0), pci->configRead16(2),
                                    pci->configRead16(0x2c), pci->configRead16(0x2e))) return;
+    if (lazy) {
+        gXeLazyMap = true;
+        sysctl_register_oid(&sysctl__debug_xeaccel_panel_nomap);
+        sysctl_register_oid(&sysctl__debug_xeaccel_panel_latemap);
+        sysctl_register_oid(&sysctl__debug_xeaccel_panel_mapfailed);
+    }
+    if (!trace) return;
     gXeTimeLock = IOLockAlloc();
     if (gXeTimeLock) sysctl_register_oid(&sysctl__debug_xeaccel_panel60);
 }
@@ -2104,7 +2121,7 @@ static bool nvXeFlipHome(IOService *fb);
 static int gIopXeFlip = 1;   // on by default since 032xeflip passed (19/12); boot-arg -xegfxnoflip starts with it off
 static void nvXeVblSysctls(void)
 {
-    nvXeTimeStart();
+    nvXePanelOptions();
     int tune = 0;
     if (!gXeWaitPlane60 && PE_parse_boot_argn("-xegfx_vsync_tune", &tune, sizeof tune))
         gXeWaitPlane60 = OSSymbol::withCStringNoCopy("xgWaitPlane60");
@@ -2749,6 +2766,26 @@ static void nvXeHdmiSend(IOService *fb,IOSurface *s,unsigned head,const void *sr
     const XeHDMI::Frame frame{src,uint64_t(pitch)*h,w,h,pitch,s->getPixelFormat()};
     (void)XeHDMI::send(fb,frame,completed,nvXeTileIs(s),head);
 }
+// A direct flip only needs the driver's wired GGTT mapping. If the arm
+// was declined, obtain the CPU view *before* moving the plane back. The
+// pipe and IOSurface stay retained and no second source can be mapped
+// until this worker has cleared busy. Never copy a changed or short buffer.
+static bool nvXeEnsureSource()
+{
+    if (gXeSwap.src) return true;
+    IOSurface *s = gXeSwap.s;
+    auto *md = s ? s->getMemoryDescriptor() : nullptr;
+    const uint64_t bytes = uint64_t(gXeSwap.pitch) * gXeSwap.h;
+    if (md && s->getPixelFormat() == 0x42475241u && s->getWidth() == gXeSwap.w &&
+        s->getHeight() == gXeSwap.h && s->getBytesPerRow() == gXeSwap.pitch &&
+        md->getLength() >= bytes && gXeSwap.pipe) {
+        gXeSwap.src = static_cast<const unsigned *>(
+            gXeSwap.pipe->iopMapSurface(s->getSurfaceID(), md, bytes));
+    }
+    OSAddAtomic64(1, gXeSwap.src ? &gCntXeLateMap : &gCntXeMapFailed);
+    return gXeSwap.src != nullptr;
+}
+
 static void nvXeSwapRun(void *, void *)
 {
     NVDisplayPipe *pipe = gXeSwap.pipe; IOService *fb = gXeSwap.fb; IOSurface *s = gXeSwap.s;
@@ -2762,7 +2799,8 @@ static void nvXeSwapRun(void *, void *)
     }
     const int fl = nvXeFlipFrame(span);
     bool shown = fl == 0;
-    if (fl == 2) shown = nvXeFlipHome(fb) && nvXeSwapCopy();
+    if (fl == 2) shown = nvXeEnsureSource() && nvXeFlipHome(fb) && nvXeSwapCopy();
+    if (fl == 0 && !gXeSwap.src) OSAddAtomic64(1, &gCntXeNoCpuMap);
     if (gXeTimeLock) {
         if (span && fl == 2 && shown) span->outcome = XePanelTime::Outcome::Copy;
         nvXeTimeNote(span);
@@ -2786,8 +2824,9 @@ static void nvXeSwapRun(void *, void *)
     _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(pipe, nullptr);
     ((OSObject *)s)->release(); fb->release(); pipe->release();
 }
-// src is the pipe's cached mapping (iopMapSurface): it stays while the pipe is retained and no other frame is mapped,
-// and performTransaction waits for the worker before it maps one.
+// src is normally the pipe's cached mapping. Only the qualified deferred
+// path passes null. performTransaction waits for the worker before mapping
+// a different source, and the worker retains both objects through completion.
 static bool nvXeSwapStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOSurface *s, const void *src, unsigned w, unsigned h, unsigned pitch, unsigned turn)
 {
     if (!gXeSwapLock) gXeSwapLock = IOLockAlloc();   // the pipe's work loop serialises performTransaction
@@ -2799,6 +2838,19 @@ static bool nvXeSwapStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOS
     __atomic_store_n(&gXeSwap.busy, 1, __ATOMIC_RELEASE);
     thread_call_enter(gXeSwap.call);
     return true;
+}
+// Called only for the serialized, asynchronous IOSurface route after the
+// format, row pitch and dimensions were checked. Keep the original mapping
+// on test, mirror, scaled and synchronous paths, or on allocation failure.
+static bool nvXeStartDirect(NVDisplayPipe *pipe, IOService *fb, IOSurface *s, unsigned head, unsigned turn,
+                            unsigned w, unsigned h, unsigned pitch, IOMemoryDescriptor *md)
+{
+    if (!gXeLazyMap || !gIopXeFlip || gXeHdmiMirror || head != 4 || !NVAccel::gAccel ||
+        NVAccel::gAccel->fPanelLines != XifbPacing::NativeH ||
+        __atomic_load_n(&gXeFlipTestState, __ATOMIC_ACQUIRE) || !s ||
+        w != XifbPacing::NativeW || h != XifbPacing::NativeH || pitch != XifbPacing::NativeW*4 ||
+        !md || md->getLength() < uint64_t(pitch)*h) return false;
+    return nvXeSwapStart(pipe, fb, head, s, nullptr, w, h, pitch, turn);
 }
 #endif
 IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
@@ -2890,6 +2942,12 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         if (P < 4 * W || (P & 3)) NVIOP_FAIL(kIOReturnBadArgument, "surface %llux%llu: row pitch %llu is under 4*W or not word-aligned", W, H, P);
         IOMemoryDescriptor *md = s->getMemoryDescriptor();
         if (!md) NVIOP_FAIL(kIOReturnNoMemory, "surface 0x%x has no memory descriptor", s->getSurfaceID());
+#ifdef NMX_XEGFX
+        if (worker && nvXeStartDirect(this, fb, s, head, turn.seq, (unsigned)W, (unsigned)H, (unsigned)P, md)) {
+            turn.seq = 0;
+            return kIOReturnSuccess;
+        }
+#endif
         src = (const volatile unsigned int *)iopMapSurface(s->getSurfaceID(), md, H * P);
         if (!src) NVIOP_FAIL(kIOReturnVMError, "surface 0x%x would not prepare/map %llu bytes", s->getSurfaceID(), H * P);
         w = (unsigned)W; h = (unsigned)H; pitch = (unsigned)P;

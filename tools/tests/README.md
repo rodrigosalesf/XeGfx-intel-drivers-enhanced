@@ -28,6 +28,16 @@ framebuffer. It checks repeated mode selection, a delayed MSA, three
 exhausted retries and the negative dither control. Physical resume and a
 camera comparison on the panel are separate tests.
 
+The 46a3 Acer's asynchronous BGRA 1920×1080 scanout can try
+`-xegfx_lazy_map` separately. It defers the CPU view of the source until
+a fallback copy is required. The accelerator keeps its GGTT mapping.
+Track `debug.xeaccel_panel_nomap`, `debug.xeaccel_panel_latemap` and
+`debug.xeaccel_panel_mapfailed`. These describe direct attempts and
+fallback mapping outcomes, not the GPU's upstream rendering traffic.
+`xifb_sim` includes a worker case with real swap, mapping decision,
+fallback and completion functions. The OS, descriptor, mapping primitive,
+copy primitive, GPU and panel remain models.
+
 The CPU job `panel_timing` tests the thresholds and phase counters of
 `-xegfx_present_trace`. This independent observation flag enables
 `debug.xeaccel_panel60` on the target board. Subtract two snapshots.

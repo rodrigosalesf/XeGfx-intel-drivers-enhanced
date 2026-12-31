@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Allow the 46a3 asynchronous 1080p panel worker to defer the CPU
+  source mapping with `-xegfx_lazy_map`. Keep the previous front on a
+  fallback mapping failure. The original mapping remains the default.
 - Measure consecutive 46a3 eDP worker confirmations with the optional
   `-xegfx_present_trace` switch. Break the series on an unconfirmed
   surface. Reusing an address on the tuned path requires a fresh pipe frame.

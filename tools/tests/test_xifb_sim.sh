@@ -35,9 +35,9 @@ run() { perl -e 'alarm 90; exec @ARGV or die' "$@"; }
 # the main image needs the worker. Keep the FB-only mutations independent.
 A=kexts/XeGfxAccel/accel
 cp "$A/xe_panel_timing.h" "$T/inc/" || exit 1
-sed -nE '/^static (void|IOReturn|bool|int) (nvXeTimeNote|nvXeFlipCall|nvXeFlipArm|nvXeFlipLive|nvXeFlipHome|nvXeFlipFrame|nvXeSwapRun|nvXeSwapStart)\(.*\)$/,/^}/p' \
+sed -nE '/^static (void|IOReturn|bool|int) (nvXeTimeNote|nvXeFlipCall|nvXeFlipArm|nvXeFlipLive|nvXeFlipHome|nvXeFlipFrame|nvXeEnsureSource|nvXeSwapRun|nvXeSwapStart|nvXeStartDirect)\([^;]*$/,/^}/p' \
     "$A/nvrm-accel.cpp" > "$T/inc/worker.inc" || exit 1
-[ "$(grep -c '^static ' "$T/inc/worker.inc")" = 8 ] || exit 1
+[ "$(grep -c '^static ' "$T/inc/worker.inc")" = 10 ] || { echo "unexpected Intel swap functions"; exit 1; }
 build "$T/main" "" "-DXIFB_TEST_SWAP -fsanitize=address,undefined -fno-sanitize-recover=undefined" || exit 1
 if [ $# -gt 0 ]; then run "$T/main/sim" "$@"; exit; fi
 
