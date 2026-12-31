@@ -36,7 +36,9 @@ Read `pairs.json` alongside the individual logs. Deltas are two minus three.
 A lower median from just before requesting a drawable to its presentation
 may coexist with unchanged or worse FPS. This includes acquisition,
 submission and scheduling. It is not a measure of pointer or input latency.
-Keep the same boot, build and display settings across the entire set.
+The recorder requires the same boot, build, display power counters and
+sampled registers across every trial of a plan. The resume check also
+requires native timings, stride, layout, size and origin after the transition.
 
 The sampler checks the adapter, display, profile, power policy and diagnostic service. Use the qualified reference visual profile with default panel power settings. It passes fixed offsets to `debug.xefb_reg`. The input selects a diagnostic register, the output reads that register. The service uses a shared selector, so keep register readers exclusive. The two additional frame counter reads cover the entire child process and include warmup. No register values are written. No physical addresses or pixels are collected.
 

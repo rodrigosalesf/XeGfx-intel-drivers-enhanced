@@ -65,7 +65,8 @@ class PanelTests(unittest.TestCase):
         p = 'sleep allowed (-xefbsleep) | state 2 downs 0 ups 0 | last down to 1, up from 1, slept 0 ms'
         r = dict.fromkeys(snap.REGISTERS, '00000000')
         r.update(conf='c0000000', func='8a200102', msa='00000001', misc='01800150',
-                 plane='94000008', htotal='08c9077f', vtotal='046b0437')
+                 plane='94000008', htotal='08c9077f', vtotal='046b0437', source='077f0437',
+                 size='0437077f', stride='00000078', vblank='046b0437')
         driver = ('profile=reference qualified=1 device=46a3 display=13\n'
                   'vendor=0dae product=15f5 bpc=6 iface=5 checksum=1 reference=1')
         a = dict(boot=123, os='26', build='test', power=p, registers=r, reads=2,
@@ -74,11 +75,28 @@ class PanelTests(unittest.TestCase):
                  time='2026-01-01T00:00:02Z')
         self.assertEqual(snap.resume(a, b)['display_cycles'], 1)
         self.assertFalse(snap.resume(a, b)['full_system_sleep_verified'])
+        with self.assertRaises(ValueError):
+            snap.resume({k:v for k,v in a.items() if k != 'boot'}, b)
+        # Colour can be correct with a stale or incorrectly addressed plane.
+        for field, value in dict(size='02cf04ff', stride='0000003c', plane='94001008',
+                                 source='04ff02cf', offset='00000001', htotal='08b8077f',
+                                 vblank='046a0437', vtotal='046a0437').items():
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                snap.resume(a, dict(b, registers=dict(r, **{field: value})))
         for invalid in (dict(b, boot=124), dict(b, power=p), dict(b, power=b['power'].replace('ups 1','ups 0')),
                         dict(b, registers=dict(r, misc='01800140')), dict(b, registers=dict(r, msa='00000021')),
                         dict(b, driver_check=driver.replace('qualified=1','qualified=0'))):
             with self.assertRaises(ValueError):
                 snap.resume(a, invalid)
+
+    def test_reject_between_trial_switches(self):
+        baseline = dict(os='26', build='sample', boot=654, power='active',
+                        registers={'misc':'01800150'}, time='before')
+        record.same_panel(baseline, dict(baseline, time='later'))
+        for change in [dict(os='27'), dict(build='other'), dict(boot=655),
+                       dict(power='changed'), dict(registers={'misc':'01800140'})]:
+            with self.assertRaises(ValueError):
+                record.same_panel(baseline, dict(baseline, **change))
 
     def test_glass_and_real_resizes(self):
         expected = ('composition glass resize 1 changes 280 width_min 544 width_max 640 '

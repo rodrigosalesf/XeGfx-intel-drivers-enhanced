@@ -90,11 +90,20 @@ def mappings():
                 mapfailed=int(snapshot.query('xeaccel_panel_mapfailed')))
 
 
-def run(dest, app, config):
+def same_panel(a, b):
+    # Display mode or power transitions between short-lived processes
+    # can bias a paired comparison even when each trial is stable.
+    require(all(k in a and k in b and a[k] == b[k] for k in ('boot', 'os', 'build', 'power', 'registers')),
+            'boot, display power or mode changed')
+
+
+def run(dest, app, config, baseline=None):
     dest.mkdir(mode=0o700)
     require(b'AC Power' in snapshot.output('/usr/bin/pmset', '-g', 'batt'), 'run on AC power')
     pre = snapshot.snapshot()
     save(dest / 'before.json', pre)
+    if baseline is not None:
+        same_panel(baseline, pre)
     m0 = mappings()
     x = worker()
     env = dict(HOME=os.environ['HOME'], TMPDIR=os.environ['TMPDIR'],
@@ -117,8 +126,7 @@ def run(dest, app, config):
     info['client'] = result
     save(dest / 'run.json', info)
     require(config.split() == [str(result['buffers']), result['scene'], result['policy']], 'client mismatch')
-    require(pre['boot'] == post['boot'] and pre['power'] == post['power'] and
-            pre['registers'] == post['registers'], 'power or mode changed')
+    same_panel(pre, post)
     require(59 <= info['pipe']['hz'] <= 61, 'unexpected pipe rate')
     require(completed.returncode == 0 and result['completed'] == result['presented'] == 240,
             'incomplete presentation series')
@@ -135,7 +143,7 @@ def run(dest, app, config):
                 'check worker coverage before comparing intervals')
     print(dest.name, config, 'Hz', info['pipe']['hz'], 'FPS', result['fps'],
           'p95 ms', result['pacing_ms']['p95'], 'long', result['long_gaps'], flush=True)
-    return result['provider']
+    return result['provider'], pre
 
 
 def buffer_pairs(runs):
@@ -176,10 +184,10 @@ def main():
     dest.mkdir(mode=0o700)
     digest = hashlib.sha256(app.read_bytes()).hexdigest()
     save(dest / 'plan.json', dict(plan=plan, sha256=digest))
-    provider = None
+    provider = baseline = None
     for i, cfg in enumerate(plan, 1):
         require(hashlib.sha256(app.read_bytes()).hexdigest() == digest, 'client changed')
-        current = run(dest / f'p{i:02}', app, cfg)
+        current, baseline = run(dest / f'p{i:02}', app, cfg, baseline)
         require(provider is None or provider == current, 'mixed providers')
         provider = current
     if sys.argv[3] == 'buffers':

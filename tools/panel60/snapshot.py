@@ -98,7 +98,7 @@ def snapshot():
 
 def resume(before, after):
     """Validate a reference-profile display transition, never trigger sleep."""
-    if any(before[k] != after[k] for k in ('boot', 'os', 'build')) or not before['boot']:
+    if any(not before.get(k) or before[k] != after.get(k) for k in ('boot', 'os', 'build')):
         raise ValueError('different or unknown boot')
     if datetime.datetime.fromisoformat(before['time']) >= datetime.datetime.fromisoformat(after['time']):
         raise ValueError('snapshot order')
@@ -115,10 +115,15 @@ def resume(before, after):
         d = decode(r)
         expected = ('profile=reference ', 'qualified=1 ', 'device=46a3 display=13',
                     'vendor=0dae product=15f5 bpc=6 iface=5', 'checksum=1 reference=1')
+        # Same Acer native timing and linear RGB layout as XifbPacing::Mode.
+        # A valid colour register is insufficient if the plane moved or shrank.
         if (not all(t in s['driver_check'] for t in expected) or
                 any(v < 0 or v >= 0xffffffff for v in r.values()) or
                 r['conf'] >> 30 != 3 or (r['func'] & 0xff700000) != 0x8a200000 or
-                d['active'] != [1920,1080] or not d['plane_enabled'] or
+                d['active'] != [1920,1080] or d['total'] != [2250,1132] or
+                r['vblank'] != r['vtotal'] or r['source'] != 0x077f0437 or
+                r['size'] != 0x0437077f or r['offset'] or d['stride_bytes'] != 7680 or
+                (r['plane'] & 0x8f909f13) != 0x84000000 or
                 not d['msa_six_rgb'] or not d['pipe_six_spatial'] or not d['truncation'] or not d['precision']):
             raise ValueError('reference colour, mode or link not confirmed')
     old, new = counters

@@ -2806,9 +2806,9 @@ public:
         wr(XIFB_P1_SURF, rd(XIFB_P1_SURF));   // latches at the next vblank, and makes a panel in self refresh fetch again
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns); gColUs = (int)(ns / 1000);
     }
-    // PIPE_MISC for a desktop, as i915's bdw_set_pipe_misc: rounding by truncation (bit 8, display 12 on) and the full
-    // precision of the pipe with only plane 1 and the cursor (bit 23). Firmware leaves both off and i915 always sets
-    // them; the depth and the dither the firmware chose for the panel stay. Off unless asked (debug.xefb_pipe_misc).
+    // Legacy opt-in desktop profile. In Linux v6.12 bdw_set_pipe_misc selects
+    // truncation (bit 8) on display 12+ and precision (bit 23) conditionally
+    // on is_hdr_mode(). The local two-bit override preserves depth and dither.
     static int gPipeMisc, gPipeMiscWas;
     static constexpr uint32_t kPipeMisc = 0x70030, kMiscBits = 1u << 23 | 1u << 8;
     bool miscCapable() const { return fR && !isMtl() && (isDisplay12() || isDisplay13()); }
