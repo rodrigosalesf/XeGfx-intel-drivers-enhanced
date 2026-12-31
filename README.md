@@ -129,6 +129,7 @@ Do not run `spindump` or `stackshot` while the driver is loaded: they have panic
 | `xegfxboost=0` | turns off a step that is on by default since 0.3.1 (up to 0.3.0 it needs `xegfxboost=1`): the GPU's minimum clock goes up while the desktop's frames are late, and down 200 ms after the last one. Smoother window animations; a load late for more than 10 s, such as a video, does not keep it up |
 | `xegfxpm=0` | does not take the GPU down before a sleep and bring it up after it, as versions up to 0.3.0 did unless `xegfxpm=1` was set. `2` also puts its PCI function in D3 |
 | `xeintelfbhdmiinfo=1` | Optional [HDMI wiring report](harness/hdmi/README.md) from existing Display 13 VBT reads. Disabled by default. Does not enable an output or audio. |
+| `xeintelfbhdmiprobe=1` | Expose a [manual DDI B diagnostic](harness/hdmi/README.md#manual-acer-diagnostic) on `8086:46A3` with subsystem `1025:1616`. Off by default. One privileged request reads EDID over GMBUS and evaluates 1080p60. No output or audio activation. |
 | `xeintelfbhidpi=1` | Optional HiDPI modes. On qualified Display 13 layouts the driver checks the fixed clock and buffer budget. Tested in simulation only. Disabled by default. |
 | `xegfxagdc_fbcapex=0` | Keep colour profile, Night Shift and gamma processing on the GPU. By default AGDC uses each framebuffer's advertised colour stages. A positive mask can override the primary and only restricts secondary outputs. |
 | `xegfxvideo=0` | turns off the Intel video decoders and encoders |

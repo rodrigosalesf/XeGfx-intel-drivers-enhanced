@@ -4,6 +4,12 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Add an opt-in, one-shot EDID diagnostic for the Acer 46A3. Check native
+  VBT wiring, HPD and display ownership, re-read the complete sink data
+  and evaluate a 1080p60 clock and buffer layout without moving the panel.
+  The diagnostic has simulator coverage. External video and sound remain
+  unqualified. The optional `--adlp-status` inventory works independently.
+
 - Protect the Intel panel copy and colour path from secondary and
   unidentified framebuffers. Add an opt-in, passive Display 13 VBT report.
 - Register the [HDMI contracts](harness/hdmi/README.md) and a read-only

@@ -194,9 +194,12 @@ No physical display or sleep transition is involved. Keep the raw logs local.
 
 ### HDMI and audio
 
-The [ten HDMI programs](../../harness/hdmi/README.md) run as `xifb_hdmi`.
+The [eleven HDMI programs](../../harness/hdmi/README.md) run as `xifb_hdmi`.
 Each program must finish exactly once with its own completion record.
 `xifb_hdmi_probe` uses synthetic inputs for privacy and failure checks.
 `k5_scaled` also exercises the Accel panel slot and colour lookup. The
-simulator checks the optional VBT property and catches a corrupted limit.
+simulator checks the optional VBT property and the manual DDC path through
+the framebuffer's sysctl handlers. It injects foreign boards, clocks,
+interrupts, PM transitions, changed blocks, bad segments and ownership loss.
+The `adlp` clock and rollback exercise runs on a separate register model.
 The live inventory is a separate manual read with `python3 -IB tools/hdmi_probe.py`.
