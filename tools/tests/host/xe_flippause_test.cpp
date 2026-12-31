@@ -1,5 +1,6 @@
 // The wait for a flip, on a display that only exists here: how often it wakes, how long it spins, and when it notices the frame.
 #include "xe_flippause.h"
+#include "../../../kexts/XeGfxIntelFB/xifb_pacing.h"
 #include <stdio.h>
 #include <string.h>
 static bool gNew;                                            // false: as in 0.3.1
@@ -48,9 +49,37 @@ static void run(const char *what, unsigned total, unsigned from, unsigned to, do
     bad |= !ok;
 }
 static void eq(const char *w, unsigned a, unsigned b) { printf("%s %s: %u\n", a == b ? "ok " : "BAD", w, a); bad |= a != b; }
+// Deliberately resume the arm worker *after* the hardware latched the
+// target. The older algorithm sees an active line and waits a second time.
+// This comparison measures requested virtual time, excluding real IRQ,
+// scheduling and MMIO costs. It says nothing about the frequency of preemption.
+static void afterLatch() {
+    using namespace XifbPacing;
+    struct Observe {
+        Disp &d;
+        unsigned sequence() { return 0; }
+        Sample sample() { return d.live() ? Sample::Live : Sample::Pending; }
+        bool park(uint32_t, uint64_t) { bad = 1; return false; }
+        void delay() { d.delay(20); }
+    };
+    double worst = 0;
+    for (unsigned line = 0; line < 1080; ++line) {
+        Disp d{1080, 1132, 14721, 0, 0};
+        d.arm(1079);
+        d.now = 6 * d.frame() + line * d.lineNs + 1;
+        const double start = d.now;
+        Observe io{d};
+        if (wait(io, 18000000) != Result::Immediate || d.now != start) bad = 1;
+        flip(d);
+        if (d.now - start > worst) worst = d.now - start;
+    }
+    if (worst < 15000000 || worst > 17000000) bad = 1;
+    printf("46a3 after latch, 1080 lines: legacy max %.3f ms, event path 0 extra simulated waits\n", worst/1e6);
+}
 int main(int c, char **v)
 {
     gNew = !(c > 1 && !strcmp(v[1], "old"));
+    if (gNew) afterLatch();
     const double J[] = { 0, 0.06, 0.125 };
     // the 120 Hz panel of the G15: every slower rate is the same picture with a longer vblank. 24 is a rate it does not have, for the loop
     const struct { unsigned hz, total; } R[] = { { 120, 1144 }, { 90, 1526 }, { 60, 2288 }, { 48, 2860 }, { 24, 5720 } };

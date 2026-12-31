@@ -17,6 +17,8 @@ struct Machine {
 
 struct Hw {
     HdmiWire hdmi;
+    std::function<void()> irqA;
+    bool interruptA=false, holdA=false;
     bool mirror=false, stopStuck=false, freezeB=false, latchStuck=false;
     uint64_t bAt=0;
     uint32_t ignoreWrite=0, unplugAt=0;
@@ -99,7 +101,9 @@ struct Hw {
     }
     void frame() {                                                       // the start of a frame: what was armed is now shown
         frames++; frameAt = sim().ns; r(0x70040) = frames;
-        live = r(0x7019c); r(0x701ac) = live; curLive = r(0x70084); r(0x700ac) = curLive;
+        if (!holdA) { live = r(0x7019c); r(0x701ac) = live; }
+        curLive = r(0x70084); r(0x700ac) = curLive;
+        if (interruptA && irqA) irqA();
         still++;
         const bool can = (r(0x60800) >> 31) && (dpcd[0x170] & 1) && lit && dpcd[0x600] == 1;
         if (can && still > (r(0x60800) & 15) && !psrOn) { psrOn = true; r(0x60840) = 2u << 29; }
@@ -311,6 +315,7 @@ struct Hw {
             in(o,0x49128,0x49180) || in(o,0x61000,0x61424) || in(o,0x71000,0x71800) ||
             in(o,0x6c000,0x6cc00))) return;
         static const std::pair<uint32_t, uint32_t> known[] = {
+            { 0x43208, 0x4320c },
             { 0x42000, 0x42004 }, { 0x42080, 0x42084 }, { 0x420c0, 0x420c4 }, { 0x4421c, 0x44220 }, { 0x44300, 0x44308 }, { 0x4438c, 0x44390 }, { 0x44400, 0x44410 }, { 0x44fe8, 0x44fec },
             { 0x45000, 0x4500c }, { 0x45130, 0x45148 }, { 0x45270, 0x45274 }, { 0x45400, 0x45410 }, { 0x45440, 0x45448 }, { 0x45450, 0x45458 }, { 0x45504, 0x45508 }, { 0x45520, 0x45524 },
             { 0x46000, 0x46018 }, { 0x46070, 0x46074 }, { 0x46140, 0x46150 }, { 0x46430, 0x46438 }, { 0x46520, 0x46550 }, { 0x49000, 0x49060 }, { 0x4a400, 0x4a490 },

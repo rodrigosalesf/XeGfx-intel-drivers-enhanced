@@ -4,6 +4,10 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Add a paired, opt-in IntelFB and Accel worker wait for the native
+  46a3 eDP mode (`-xegfx_vsync_tune`). Borrow VBlank without replacing
+  IOGraphics clients, confirm the armed address and keep mappings on a
+  failed return. Keep linear GGTT scanout distinct from tiled DPT scanout.
 - Recheck opt-in 46a3 pipe colour after the provider resumes and when the
   same mode is selected. Retry a late eDP stream on at most three accepted
   flips, sharing the plane latch. With an eligible visual profile,

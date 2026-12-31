@@ -9,7 +9,8 @@ trap 'rm -rf "$T"' EXIT
 D="$R/kexts/XeGfxIntelFB/intelfb.cpp"
 sed -n -e '/^#define XIFB_VBL_SLOTS /p' \
        -e '/^    struct Vbl /,/^    \/\/ XeGfx keeps pages/p' \
-       -e '/^    bool vblUpdate(/,/^    }/p' \
+       -e '/^    bool vblProgram(/,/^    bool vblUpdate(/p' \
+       -e '/^    bool vblUpdate(/,/^    }/{ /bool vblUpdate(/!p; }' \
        -e '/^    IOReturn registerForInterruptType(/,/^    IOReturn getTimingInfoForDisplayMode(/{ /getTimingInfoForDisplayMode/!p; }' \
        "$D" > "$T/vbl.inc"
 sed '/^#include/d' "$R/xkpi/src/i915/xg_vblank.c" > "$T/irq.inc"

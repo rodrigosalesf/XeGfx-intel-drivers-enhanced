@@ -13,6 +13,11 @@ inline xifb_visual::PanelInfo panel(uint16_t vendor,uint16_t device,const uint8_
     return xifb_visual::parseEdid(edid,length,aci_target(vendor,device) ? &innolux : nullptr);
 }
 
+// Independent of whether the extra port is wired or its VBT is readable.
+inline bool pace60(uint16_t vendor,uint16_t device,uint16_t subvendor,uint16_t subsystem) {
+    return aci_target(vendor,device) && subvendor==0x1025 && subsystem==0x1616;
+}
+
 inline bool ddc(uint16_t vendor,uint16_t device,uint16_t subvendor,uint16_t subsystem) {
     return XifbDisplay::version(vendor,device)==13 &&
            XeHDMI::Acer::board(vendor,device,subvendor,subsystem);

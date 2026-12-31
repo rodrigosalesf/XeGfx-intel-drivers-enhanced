@@ -13,6 +13,8 @@
 #include <mach/mach_time.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
+#include "xifb_pacing.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
 
@@ -701,6 +703,14 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         uint32_t flags() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE); }
     };
     bool fVblArmed = false;
+    // The worker borrows the existing interrupt. It never occupies or
+    // changes an IOGraphics slot. The work-loop reader takes no mutex.
+    bool fVblBlocked = false, fVblLoan = false; // fVblLock
+    uint32_t fVblListen = 0, fVblEdge = 0;
+    void vblPulse() {
+        __atomic_add_fetch(&fVblEdge, 1u, __ATOMIC_RELEASE);
+        IOLockWakeup(fVblLock, &fVblEdge, true);
+    }
     Vbl fVbl[XIFB_VBL_SLOTS] = {};
     IOService *fXe = nullptr;
     const OSSymbol *fXeVblank = nullptr;
@@ -712,6 +722,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     }
     static void vblIrq(void *me_) {
         XeGfxIntelFramebuffer *me = (XeGfxIntelFramebuffer *)me_;
+        if (__atomic_load_n(&me->fVblListen, __ATOMIC_ACQUIRE)) me->vblPulse();
         // The work loop runs with the master interrupt masked. Pin the
         // callback tuple without blocking or holding a lock across a client.
         for (auto &v : me->fVbl) {
@@ -736,9 +747,8 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     }
     // xg_vblank_set acknowledges pending VBL on enable. Only change the
     // hardware when the aggregate request changes. Called with fVblLock held.
-    bool vblUpdate(Vbl &slot, bool enable) {
-        bool on = enable;
-        for (auto &v : fVbl) if (&v != &slot && (v.flags() & Vbl::Enabled)) on = true;
+    bool vblProgram(bool on, const Vbl *skip = nullptr) {
+        for (auto &v : fVbl) if (&v != skip && (v.flags() & Vbl::Enabled)) on = true;
         if (on != fVblArmed) {
             if (!fXe)
                 if (OSDictionary *m = serviceMatching("XeGfxResident")) { fXe = copyMatchingService(m); m->release(); deskSay(); }
@@ -748,6 +758,40 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
                 return false;
             fVblArmed = on;
         }
+        return true;
+    }
+    bool vblTake(bool *blocked = nullptr) {
+        IOLockLock(fVblLock);
+        if (blocked) *blocked = fVblBlocked;
+        // Wait until IOGraphics has actually attached the resident. No
+        // service lookup, allocation or client callback in the flip path.
+        const bool ok = !fVblBlocked && !fVblLoan && fXe && fXeVblank && vblProgram(true);
+        if (ok) {
+            fVblLoan = true;
+            __atomic_store_n(&fVblListen, 1u, __ATOMIC_RELEASE);
+        }
+        IOLockUnlock(fVblLock);
+        return ok;
+    }
+    void vblGive() {
+        IOLockLock(fVblLock);
+        fVblLoan = false;
+        __atomic_store_n(&fVblListen, 0u, __ATOMIC_RELEASE);
+        if (!fVblBlocked) vblProgram(false);
+        IOLockUnlock(fVblLock);
+    }
+    void vblHold(bool hold) {
+        IOLockLock(fVblLock);
+        fVblBlocked = hold;
+        if (hold && fVblLoan) {
+            __atomic_store_n(&fVblListen, 0u, __ATOMIC_RELEASE);
+            vblProgram(false);
+            vblPulse(); // retire the waiter before the pipe goes away
+        }
+        IOLockUnlock(fVblLock);
+    }
+    bool vblUpdate(Vbl &slot, bool enable) {
+        if (!vblProgram(enable || (fVblLoan && !fVblBlocked), &slot)) return false;
         if (enable) __atomic_fetch_or(&slot.state, Vbl::Enabled, __ATOMIC_RELEASE);
         else __atomic_fetch_and(&slot.state, ~Vbl::Enabled, __ATOMIC_RELEASE);
         return true;
@@ -2695,6 +2739,10 @@ public:
             *(uint32_t *)a = fSize[m >> 4].w; *(uint32_t *)b = fSize[m >> 4].h; *(uint32_t *)c = fSize[0].h;
             return kIOReturnSuccess;
         }
+        // Optional paired driver extension. The normal arm precedes this
+        // call. On refusal the accelerator uses the original wait exactly once.
+        if (fn && fn->isEqualTo("xgWaitPlane60"))
+            return panelWait60((uint64_t)(uintptr_t)a, (uint32_t)(uintptr_t)b, (uint32_t *)c);
         // "xgScanoutFlip" (GGTT offset, pitch in bytes, nowait, -): plane 1 of pipe A scans out of that range from the
         // next vblank (PLANE_STRIDE then PLANE_SURF, which arms the latch; with PSR the SURF write also leaves self
         // refresh). Pitch 0 goes back to the GOP's surface. Waits for PLANE_SURFLIVE (at most 100 ms; thread context)
@@ -2913,9 +2961,15 @@ public:
                       gm, (gm >> 31) & 1u, (gm >> 30) & 1u, gm & 3u, cm, (cm >> 31) & 1u, gColSets, gColFlags);
         if (o > 0 && (size_t)o < n) o += snprintf(b + o, n - (size_t)o, "counters: checks=%u changes=%u writes=%u reapplies=%u faults=%u\n",
                       fVis.checks, fVis.changes, fVis.writes, fVis.reapply, fVis.faults);
-        if (o>0 && (size_t)o<n) snprintf(b+o,n-(size_t)o,
+        if (o>0 && (size_t)o<n) o+=snprintf(b+o,n-(size_t)o,
             "aci=" XE_ACI_TAG " enabled=%d owner=%d armed=%d before=%08x restores=%u pipecolour_requested=%d source=last-check\n",
             gPipeMisc,(int)fVis.owns,(int)fAciVisual,fVis.before,fVis.restores,(int)fVis.optionColour);
+        if (fPace60 && o>0 && (size_t)o<n) {
+            auto count = [](const uint32_t &v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); };
+            snprintf(b+o, n-(size_t)o, "wait60: immediate=%u edge=%u late=%u stopped=%u timeout=%u bypass=%u\n",
+                     count(fPace.immediate), count(fPace.edge), count(fPace.late), count(fPace.stopped),
+                     count(fPace.timeout), count(fPace.bypass));
+        }
     }
     static int visualInfoCtl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
         XeGfxIntelFramebuffer *fb=gFb;
@@ -2929,6 +2983,116 @@ public:
         IOLockLock(l); fb->visualInfo(b,n); IOLockUnlock(l);
         const int e=SYSCTL_OUT(req,b,strlen(b)+1);
         IOFree(b,n); return e;
+    }
+    // One swap worker per Intel panel. The producer retains both the old
+    // and new surface until this method has returned. Never sleep with the
+    // flip lock or the interrupt registration lock held.
+    bool fPace60 = false;
+    uint32_t fArmSerial = 0;
+    struct PaceCounters {
+        uint32_t immediate = 0, edge = 0, late = 0, stopped = 0, timeout = 0, bypass = 0;
+    } fPace;
+    bool panelAvailable() const {
+        return fR && !fFlipHold && !fWsAsleep && !fPanelOff && !fBlank && fPwrState == 2 &&
+               !fMux.offline && !fMux.away();
+    }
+    bool panelMode60(uint32_t pitch) {
+        // Called only for the matching board, an active pipe and the exact
+        // BGRA surface just armed. Self refresh and FBC remain firmware owned.
+        if (fPower || fBig || fMirrorWant || fXTile || !fTimingOk ||
+            fT[NVK5_T_HVIS] != 1920 || fT[NVK5_T_VVIS] != 1080 ||
+            rd(XIFB_TRANSCONF) >> 30 != 3 ||
+            (rd(0x60400) & 0xff700000u) != 0x8a200000u || (rd(0x60410) & 0xe6u) ||
+            (rd(XIFB_P1_STRIDE) & 0xfffu) != pitch / 64) return false;
+        const XifbPacing::Mode mode = {
+            rd(XIFB_HTOTAL), rd(XIFB_VTOTAL), rd(XIFB_VBLANK), rd(XIFB_PIPESRC),
+            rd(XIFB_P1_CTL), rd(XIFB_P1_SIZE), rd(XIFB_P1_OFFSET),
+            rd(XIFB_PSR_CTL), rd(XIFB_PSR2_CTL), rd(0x43208)
+        };
+        return mode.eligible(fT[NVK5_T_PCLK]);
+    }
+    struct PanelWait {
+        XeGfxIntelFramebuffer *fb;
+        uint32_t surf, serial;
+        uint32_t sequence() const { return __atomic_load_n(&fb->fVblEdge, __ATOMIC_ACQUIRE); }
+        XifbPacing::Sample sample() {
+            using XifbPacing::Sample;
+            Sample state = Sample::Cancelled;
+            IOLockLock(fb->fFlipLock);
+            if (__atomic_load_n(&fb->fVblListen, __ATOMIC_ACQUIRE) && fb->panelAvailable() &&
+                fb->fFlipped && serial == fb->fArmSerial && surf == (fb->fArmedSurf & ~0xfffu)) {
+                const uint32_t live = fb->rd(0x701ac);
+                if (live != ~0u)
+                    state = (live & ~0xfffu) == surf ? Sample::Live : Sample::Pending;
+            }
+            IOLockUnlock(fb->fFlipLock);
+            return state;
+        }
+        bool park(uint32_t seen, uint64_t deadline) {
+            if (mach_absolute_time() >= deadline) return false;
+            // Register first, then close the check-to-sleep race. The IRQ
+            // cannot take a mutex. Do no blocking work between assert_wait
+            // and thread_block, including on a pulse that raced registration.
+            if (assert_wait_deadline((event_t)&fb->fVblEdge, THREAD_UNINT, deadline) != THREAD_WAITING)
+                return false;
+            if (sequence() != seen) IOLockWakeup(fb->fVblLock, &fb->fVblEdge, true);
+            return thread_block(nullptr) == THREAD_AWAKENED;
+        }
+        void delay() { IODelay(20); }
+    };
+    IOReturn panelWait60(uint64_t off, uint32_t pitch, uint32_t *status) {
+        using namespace XifbPacing;
+        if (!status || !fPace60 || !fVblLock || !fFlipLock ||
+            !dataMapping(Layout::Linear, off, pitch, uint64_t(pitch) * NativeH))
+            return kIOReturnUnsupported;
+        PanelWait io = {this, (uint32_t)off, 0};
+        IOLockLock(fFlipLock);
+        const bool active = panelAvailable() && fFlipped && (fArmedSurf & ~0xfffu) == off;
+        const bool eligible = active && panelMode60(pitch);
+        io.serial = fArmSerial;
+        IOLockUnlock(fFlipLock);
+        if (!active) {
+            *status = Interrupted;
+            __atomic_add_fetch(&fPace.stopped, 1u, __ATOMIC_RELAXED);
+            return kIOReturnSuccess;
+        }
+        bool held = false;
+        if (!eligible || !vblTake(&held)) {
+            // A hold that raced the snapshot must not enter legacy MMIO
+            // polling while power is being removed.
+            if (held) {
+                *status = Interrupted;
+                __atomic_add_fetch(&fPace.stopped, 1u, __ATOMIC_RELAXED);
+                return kIOReturnSuccess;
+            }
+            __atomic_add_fetch(&fPace.bypass, 1u, __ATOMIC_RELAXED);
+            return kIOReturnUnsupported;
+        }
+        uint64_t edgeDeadline, hardDeadline;
+        clock_interval_to_deadline(18, kMillisecondScale, &edgeDeadline);
+        clock_interval_to_deadline(52, kMillisecondScale, &hardDeadline);
+        Result r = XifbPacing::wait(io, edgeDeadline);
+        // Lost IRQ or slow latch. Never pay for another scanline wait, and
+        // never release the old front based on a timer. Keep the original
+        // slow recovery budget, including time already spent asleep.
+        for (unsigned i = 0; r == Result::Deadline && i < 52 && mach_absolute_time() < hardDeadline; ++i) {
+            IOSleep(1);
+            const Sample s = io.sample();
+            if (s == Sample::Live) r = Result::Late;
+            if (s == Sample::Cancelled) r = Result::Cancelled;
+        }
+        vblGive();
+        uint32_t *count = &fPace.edge;
+        *status = Confirmed;
+        switch (r) {
+            case Result::Immediate: count = &fPace.immediate; break;
+            case Result::Edge: break;
+            case Result::Late: count = &fPace.late; break;
+            case Result::Cancelled: *status = Interrupted; count = &fPace.stopped; break;
+            case Result::Deadline: *status = Unconfirmed; count = &fPace.timeout; break;
+        }
+        __atomic_add_fetch(count, 1u, __ATOMIC_RELAXED);
+        return kIOReturnSuccess;
     }
     uint32_t fGopSurf = 0, fGopStride = 0, fArmedSurf = 0; bool fFlipped = false, fFlipHold = false;
     IOLock *fFlipLock = nullptr;
@@ -2956,8 +3120,13 @@ public:
         if (pitch && fFlipped && !scanoutLive()) return kIOReturnBusy;
         if (pitch && (!fFlipped)) { fGopSurf = rd(XIFB_P1_SURF); fGopStride = rd(XIFB_P1_STRIDE); }
         if (!pitch && !fFlipped) return kIOReturnSuccess;
-        if (pitch && ((off & 0x3ffff) || off + 0x1000 > 0x100000000ull || (pitch & (x ? 511u : 63u)) || pitch / 64 > 0x7ffu ||
+        if (pitch && ((off & 0x3ffff) || off > 0xfffff000ull || (pitch & (x ? 511u : 63u)) || pitch / 64 > 0x7ffu ||
                       oddTile(rd(XIFB_P1_CTL)))) return kIOReturnBadArgument;
+        // Reject an out-of-range final row before touching the plane.
+        // Other modes keep their existing pitch rules.
+        if (pitch && fPace60 && rd(XIFB_P1_SIZE) == 0x0437077fu &&
+            !XifbPacing::dataMapping(XifbPacing::Layout::Linear, off, pitch, uint64_t(pitch)*1080))
+            return kIOReturnBadArgument;
         const uint32_t surf = pitch ? ((uint32_t)off | (fGopSurf & 0xfffu)) : fGopSurf;
         const uint32_t stride = pitch ? ((fGopStride & ~0x7ffu) | pitch / (x ? 512u : 64u)) : fGopStride;
         const uint32_t ctl = rd(XIFB_P1_CTL), want = (ctl & ~XIFB_CTL_TILE) | (pitch && x ? XIFB_CTL_TILEX : 0u);
@@ -2972,6 +3141,7 @@ public:
         wr(XIFB_P1_STRIDE, stride);
         wr(XIFB_P1_SURF, surf);
         fFlipped = pitch != 0; fArmedSurf = surf;
+        ++fArmSerial;
         return kIOReturnSuccess;
     }
     IOReturn scanoutFlip(uint64_t off, uint32_t pitch, bool wait, bool x = false) {
@@ -2982,10 +3152,28 @@ public:
         if (!l) return kIOReturnNoMemory;
         IOLockLock(l);
         const bool was = fFlipped;
+        const bool home = fPace60 && !pitch && wait && (was || fArmSerial);
+        if (home && !panelAvailable()) { IOLockUnlock(l); return kIOReturnNotReady; }
         const IOReturn r = scanoutArm(off, pitch, x);
-        const uint32_t surf = fArmedSurf;
+        const uint32_t surf = fArmedSurf, serial = fArmSerial;
         IOLockUnlock(l);
-        if (r != kIOReturnSuccess || !wait || (!pitch && !was)) return r;
+        if (r != kIOReturnSuccess || !wait) return r;
+        if (home) {
+            // fFlipped describes the requested plane. After a timeout it can
+            // already be false with the old buffer still visible. Verify even
+            // a repeat request, including when the firmware address is zero.
+            for (unsigned i = 0; i < 100; ++i) {
+                IOLockLock(l);
+                const bool valid = panelAvailable() && !fFlipped && serial == fArmSerial;
+                const uint32_t live = valid ? rd(0x701ac) : ~0u;
+                IOLockUnlock(l);
+                if (!valid || live == ~0u) return kIOReturnNotReady;
+                if ((live & ~0xfffu) == (surf & ~0xfffu)) return kIOReturnSuccess;
+                IOSleep(1);
+            }
+            return kIOReturnTimeout;
+        }
+        if (!pitch && !was) return r;
         for (int i = 0; i < 100; i++) {
             if ((rd(0x701ac) & ~0xfffu) == (surf & ~0xfffu)) {
                 if (fFlipLogs < 16) { fFlipLogs++; XIFBLOG("scanout flip: plane 1 at %08x%s after %d ms", surf, x ? " in X tiles" : "", i); }
@@ -3001,6 +3189,7 @@ public:
     // so the plane never reads a frame XeGfxAccel may unmap meanwhile; its flips are refused (it copies) while held.
     void scanoutHold(bool on, const char *why) {
         if (on) hdmiHold(fHdmiHeld,true);
+        if (on && fPace60 && fVblLock) vblHold(true);
         IOLock *l = fR ? flipLock() : nullptr;
         if (!l) return;
         IOLockLock(l);
@@ -3019,6 +3208,7 @@ public:
         if (back) scanoutArm(0, 0);
         const uint32_t surf = fArmedSurf;
         IOLockUnlock(l);
+        if (!on && fPace60 && fVblLock) vblHold(false);
         if (!on) hdmiHold(fHdmiHeld,false);
         if (!back) return;
         int i = 0;
@@ -3127,6 +3317,8 @@ public:
         if (IOPCIDevice *d = OSDynamicCast(IOPCIDevice, provider)) {
             fVendor = d->configRead16(kIOPCIConfigVendorID);
             fDevice = d->configRead16(kIOPCIConfigDeviceID);
+            fPace60 = visualArg("-xegfx_vsync_tune") &&
+                      XifbBoard::pace60(fVendor, fDevice, d->configRead16(0x2c), d->configRead16(0x2e));
             int experimental=0;
             const bool wired=XifbBoard::ddc(fVendor,fDevice,d->configRead16(0x2c),d->configRead16(0x2e));
             fMirrorWant=wired && XeHDMI::requested(this);
@@ -3198,6 +3390,8 @@ public:
         if (fR && (isDisplay12() || isDisplay13())) setProperty("XeFBPipeColour", 7, 32);
         powerNote();
         powerStart();
+        fPace60 = fPace60 && fTimingOk && fVis.panel.reference &&
+                  !xifb_visual::panelDepth(fVis.panel, fVbtBpc).conflict;
         if (!fVblLock) fVblLock = IOLockAlloc();
         return IONDRVFramebuffer::start(provider);
     }

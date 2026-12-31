@@ -88,7 +88,26 @@ inline IOSimpleLock *IOSimpleLockAlloc() { auto *l = IOLockAlloc(); l->spin = tr
 using IOThread = void *;
 inline IOThread IOThreadSelf() { return &sim(); }
 #define THREAD_UNINT 0
-inline void IOLockWakeup(IOLock *, void *, bool) {}
+// One registered wait, with a hook before registration to deliver the
+// exact interrupt a naive check-then-sleep implementation would lose.
+using event_t = void *;
+enum { THREAD_WAITING = -1, THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1 };
+struct SimWait {
+    event_t key = nullptr;
+    uint64_t until = 0;
+    bool signalled = false;
+    std::function<void()> race;
+};
+inline SimWait parked;
+inline int assert_wait_deadline(event_t key, int, uint64_t until) {
+    if (parked.key || !locks().held.empty()) fault("nested wait or held lock at registration");
+    if (parked.race) { auto deliver = std::move(parked.race); parked.race = {}; deliver(); }
+    parked.key = key; parked.until = until; parked.signalled = false;
+    return THREAD_WAITING;
+}
+inline void IOLockWakeup(IOLock *, void *event, bool) {
+    if (event && parked.key == event) parked.signalled = true;
+}
 inline void IOLockSleepDeadline(IOLock *, void *, uint64_t, int) { fault("unexpected concurrent wait in single-thread simulator"); }
 inline void IOLockFree(IOLock *l) { if (l->held) fault("a held lock is freed"); delete l; }
 inline void IOLockLock(IOLock *l) { mayBlock("IOLockLock"); lockIt(l); }
@@ -128,6 +147,16 @@ inline void IOSleep(unsigned ms) {
     const uint64_t end = sim().ns + ms * 1000000ull;
     runDue();
     while (sim().ns < end) { pass(std::min<uint64_t>(1000000, end - sim().ns)); runDue(); }
+}
+inline int thread_block(void *) {
+    mayBlock("thread_block");
+    if (!parked.key || !locks().held.empty()) fault("bad wait registration");
+    while (!parked.signalled && sim().ns < parked.until) {
+        pass(std::min<uint64_t>(20000, parked.until-sim().ns));
+        runDue();
+    }
+    parked.key = nullptr;
+    return parked.signalled ? THREAD_AWAKENED : THREAD_TIMED_OUT;
 }
 inline uint64_t mach_absolute_time() { return sim().ns; }
 inline uint64_t mach_continuous_time() { return sim().ns + sim().slept; }

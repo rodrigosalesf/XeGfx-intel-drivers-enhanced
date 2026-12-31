@@ -140,6 +140,27 @@ static void bridge() {
     before = pipe.acknowledgements;
     xg_vblank_resume();
     check(pipe.acknowledgements == before && pipe.reg[IMR] == ~0u, "disabled source stays masked on resume");
+    check(fb.vblTake() && !(pipe.reg[IMR] & 1), "worker alone can borrow a registered source");
+    check(!fb.vblTake(), "only one panel waiter");
+    before = pipe.acknowledgements;
+    check(!fb.add(count, &a, &a, &one) && pipe.acknowledgements == before,
+          "adding a client during a loan preserves pending VBL");
+    pipe.reg[IIR] = GEN8_PIPE_VBLANK;
+    xg_vblank_irq(&pipe);
+    check(a.calls == 2 && fb.fVblEdge == 1, "one hardware event serves both readers");
+    check(!fb.unregisterInterrupt(one) && !(pipe.reg[IMR] & 1), "client can leave first");
+    fb.vblHold(true);
+    check(pipe.reg[IMR] == ~0u && fb.fVblEdge == 2 && !fb.vblTake(), "hold cancels pending worker");
+    fb.vblGive();
+    check(!fb.vblTake(), "blocked pipe stays masked");
+    fb.vblHold(false);
+    check(fb.vblTake(), "rearmed after hold");
+    check(!fb.add(count, &a, &a, &one), "client returns");
+    fb.vblGive();
+    check(!(pipe.reg[IMR] & 1) && !fb.unregisterInterrupt(one) && pipe.reg[IMR] == ~0u,
+          "worker leaving does not turn off the client");
+    fb.gpu.fail = true;
+    check(!fb.vblTake() && !fb.fVblLoan && !fb.fVblListen, "refused enable never publishes a waiter");
     xg_vblank_attach(nullptr);
 }
 static void control() {

@@ -2040,11 +2040,18 @@ extern struct sysctl_oid sysctl__debug_xeaccel_iop_xe_tile_ok, sysctl__debug_xea
 extern struct sysctl_oid sysctl__debug_xeaccel_iop_xe_flip, sysctl__debug_xeaccel_iop_xe_flip_ok, sysctl__debug_xeaccel_iop_xe_flip_fallback, sysctl__debug_xeaccel_iop_xe_flip_busy, sysctl__debug_xeaccel_iop_xe_flip_us, sysctl__debug_xeaccel_iop_xe_flip_us_max;
 extern struct sysctl_oid sysctl__debug_xeaccel_colour, sysctl__debug_xeaccel_colour_vid, sysctl__debug_xeaccel_colour_err, sysctl__debug_xeaccel_colour_dirty;
 extern struct sysctl_oid sysctl__debug_xeaccel_iop_xe_flip_pause, sysctl__debug_xeaccel_iop_xe_flip_pauses, sysctl__debug_xeaccel_iop_xe_flip_pause_late;
+#include "../../XeGfxIntelFB/xifb_pacing.h"
+// Held for the resident lifetime like the framebuffer mode selector.
+// No symbol lookup or allocation on the per-frame wait path.
+static const OSSymbol *gXeWaitPlane60;
 static int gXeFlipPauseOn = 1;   // on by default since 28/12 (G15: 2.7 W less at 60 Hz, none at 120); boot-arg xegfxflippause=0 starts with it off
-static void nvXeFlipHome(IOService *fb);
+static bool nvXeFlipHome(IOService *fb);
 static int gIopXeFlip = 1;   // on by default since 032xeflip passed (19/12); boot-arg -xegfxnoflip starts with it off
 static void nvXeVblSysctls(void)
 {
+    int tune = 0;
+    if (!gXeWaitPlane60 && PE_parse_boot_argn("-xegfx_vsync_tune", &tune, sizeof tune))
+        gXeWaitPlane60 = OSSymbol::withCStringNoCopy("xgWaitPlane60");
     { int v = 0; if (PE_parse_boot_argn("xegfxflippause", &v, sizeof v)) gXeFlipPauseOn = v != 0; }
     sysctl_register_oid(&sysctl__debug_xeaccel_iop_xe_flip_pause); sysctl_register_oid(&sysctl__debug_xeaccel_iop_xe_flip_pauses); sysctl_register_oid(&sysctl__debug_xeaccel_iop_xe_flip_pause_late);
     { int off = 0; if (PE_parse_boot_argn("-xegfxnoflip", &off, sizeof off)) { gIopXeFlip = 0; ALOG("iop: -xegfxnoflip: Intel panel frames are copied"); } }
@@ -2447,15 +2454,22 @@ static void nvXeFlipDrop(int i)
     if (gXeFlipPrev == i) gXeFlipPrev = -1;
 }
 // The plane back on the GOP's surface (waiting for it), before a copy. With the key at 0 the cache is emptied too.
-static void nvXeFlipHome(IOService *fb)
+static bool gXePacedFront; // worker-owned, stays true until a confirmed return
+static bool nvXeFlipHome(IOService *fb)
 {
+    if (!fb && gXePacedFront) return false;
     if (gXeFlipOnPlane && fb) {
         const IOReturn r = nvXeFlipCall(fb, 0, 0);
         if (r != kIOReturnSuccess) nvXeFlipLog("iop: xe flip: way back to the GOP surface answered 0x%x", (unsigned)r);
+        // On the paired path keep both descriptors wired until the driver
+        // has observed the return to the firmware surface, even on retry.
+        if (gXePacedFront && r != kIOReturnSuccess) return false;
+        gXePacedFront = false;
         gXeFlipOnPlane = false;
-        gXeFlipFront = gXeFlipPrev = -1;   // the plane reads none of ours now (a timeout above is the plane's own hang)
+        gXeFlipFront = gXeFlipPrev = -1;
     }
     if (!gIopXeFlip && !gXeFlipOnPlane) for (int i = 0; i < 8; i++) nvXeFlipDrop(i);
+    return true;
 }
 // The cache entry for s, mapped; -1 (logged) when it cannot be one.
 static int nvXeFlipEntry(IOSurface *s, unsigned h, unsigned pitch)
@@ -2561,14 +2575,39 @@ static int nvXeFlipFrame(void)
     gXeFlipOnPlane = true;
     if (x) OSAddAtomic64(1, &gCntXeTileFlip); else nvXeTileShown(fb, s, h, pitch);
     if (gXeFlipFront != k) { gXeFlipPrev = gXeFlipFront; gXeFlipFront = k; }
-    // the SURF write latches at the next vblank: sleep to it, then poll the live address briefly, then by the ms
     const unsigned lines = a->fPanelLines ? a->fPanelLines : h;
-    bool live = nvXeFlipPause(fb, lines);
-    OSAddAtomic64(1, live || nvXeWaitVblank(a->fPCI, lines) ? &gCntIopVblHit : &gCntIopVblMiss);
-    for (unsigned i = 0; !live && i < 100 && !(live = nvXeFlipLive(fb)); i++) IODelay(20);
-    for (unsigned i = 0; i < 50 && !live; i++) { IOSleep(1); live = nvXeFlipLive(fb); }
+    uint32_t status = XifbPacing::Declined;
+    // The plane is already armed once. No second arm and no early
+    // transaction interrupt, even when the client is one refresh late.
+    if (gXeWaitPlane60 && !x && gXeSwap.head == 4 && lines == h &&
+        w == XifbPacing::NativeW && h == XifbPacing::NativeH &&
+        XifbPacing::dataMapping(XifbPacing::Layout::Linear, gXeFlipC[k].off, pitch,
+                                gXeFlipC[k].md->getLength())) {
+        const auto response = fb->callPlatformFunction(gXeWaitPlane60, false,
+            (void *)(uintptr_t)gXeFlipC[k].off, (void *)(uintptr_t)pitch, &status, nullptr);
+        if (response != kIOReturnSuccess) status = XifbPacing::Declined;
+        if (status != XifbPacing::Declined) gXePacedFront = true;
+    }
+    const bool live = XifbPacing::confirmed(status, [&]() {
+        // Missing, disabled or unqualified peer. Preserve the scanline
+        // algorithm and its accounting, including X tiles on display 12.
+        bool landed = nvXeFlipPause(fb, lines);
+        OSAddAtomic64(1, landed || nvXeWaitVblank(a->fPCI, lines) ? &gCntIopVblHit : &gCntIopVblMiss);
+        for (unsigned i = 0; !landed && i < 100 && !(landed = nvXeFlipLive(fb)); i++) IODelay(20);
+        for (unsigned i = 0; i < 50 && !landed; i++) { IOSleep(1); landed = nvXeFlipLive(fb); }
+        return landed;
+    });
+    if (status != XifbPacing::Declined)
+        OSAddAtomic64(1, live ? &gCntIopVblHit : &gCntIopVblMiss);
     gXeFlipUs = (int)nvXeUs(t0);
     if (gXeFlipUs > gXeFlipUsMax) gXeFlipUsMax = gXeFlipUs;
+    // A mode switch or missing live address is a failed presentation.
+    // Keep both mappings pinned. The worker still retires the transaction
+    // exactly once, without counting a success or mirroring stale pixels.
+    if (!live && status != XifbPacing::Declined) {
+        if (status == XifbPacing::Unconfirmed) OSAddAtomic64(1, &gCntXeFlipBusy);
+        return 1;
+    }
     // not live after 50 ms: still armed, so this frame lands later; the next one finds the plane busy and copies
     if (!live) { OSAddAtomic64(1, &gCntXeFlipBusy); nvXeFlipLog("iop: xe flip: surface %u not live after %d us", (unsigned)s->getSurfaceID(), gXeFlipUs); }
     else gXeFlipPrev = -1;   // the frame before is no longer read by the plane
@@ -2654,7 +2693,7 @@ static void nvXeSwapRun(void *, void *)
     NVDisplayPipe *pipe = gXeSwap.pipe; IOService *fb = gXeSwap.fb; IOSurface *s = gXeSwap.s;
     const int fl = nvXeFlipFrame();
     bool shown = fl == 0;
-    if (fl == 2) { nvXeFlipHome(fb); shown = nvXeSwapCopy(); }
+    if (fl == 2) shown = nvXeFlipHome(fb) && nvXeSwapCopy();
     if (shown) {
         if (gXeHdmiMirror)
             nvXeHdmiSend(fb,s,gXeSwap.head,gXeSwap.src,gXeSwap.w,gXeSwap.h,gXeSwap.pitch,
@@ -2802,7 +2841,8 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 
     nvAccelIopHome(fb, head);
 #ifdef NMX_XEGFX
-    if (head == 4) nvXeFlipHome(fb);   // a copy on this thread: the plane back on the GOP's surface first
+    if (head == 4 && !nvXeFlipHome(fb))
+        NVIOP_FAIL(kIOReturnBusy, "waiting for the firmware surface to become live");
 #endif
     const unsigned words = (((pitch < q.pitch) ? pitch : q.pitch) & ~3u) / 4;
     const unsigned spr = pitch / 4, dpr = q.pitch / 4;

@@ -11,7 +11,12 @@ struct FakeXe : IOService {
     bool reserved=false, failMap=false, failUnmap=false;
     IOReturn callPlatformFunction(const OSSymbol *f,bool,void *a,void *b,void *c,void *d) override {
         mayBlock("a call into XeGfx");
-        if (f->isEqualTo("xgVblank") || f->isEqualTo("xgDesktop")) return kIOReturnSuccess;
+        if (f->isEqualTo("xgVblank")) {
+            if (c) hw().irqA = [a,b] { reinterpret_cast<void (*)(void *)>(a)(b); };
+            else hw().irqA = {};
+            return kIOReturnSuccess;
+        }
+        if (f->isEqualTo("xgDesktop")) return kIOReturnSuccess;
         if (!hw().mirror) return kIOReturnUnsupported;
         if (!locks().held.empty()) fault("a resident call with a framebuffer lock held");
         auto *entries=reinterpret_cast<uint64_t *>(hw().bar+0x800000)+(0x02000000>>12);
@@ -513,6 +518,98 @@ static void panelResume() {
     if (G(0x70030) != wanted) fault(str("PIPE_MISC %08x after recovery, expected %08x", G(0x70030), wanted));
 }
 
+static void pacedPanel() {
+    const auto arm = [](uint32_t address, uint32_t pitch=7680) {
+        auto *fn = OSSymbol::withCStringNoCopy("xgScanoutFlip");
+        const auto r = fb->callPlatformFunction(fn,false,(void *)uintptr_t(address),
+                                                (void *)uintptr_t(pitch),(void *)1,nullptr);
+        fn->release();
+        return r;
+    };
+    const auto check = [](uint32_t address, uint32_t expected) {
+        auto *fn = OSSymbol::withCStringNoCopy("xgWaitPlane60");
+        uint32_t status = 0;
+        auto r = fb->callPlatformFunction(fn,false,(void *)uintptr_t(address),(void *)7680,&status,nullptr);
+        fn->release();
+        if (status != expected || (expected ? r != kIOReturnSuccess : r != kIOReturnUnsupported))
+            fault(str("wait status %u (0x%x), wanted %u",status,r,expected));
+        if (expected == 1 && G(0x701ac) != address) fault("retired an unlatched frame");
+        if (parked.key || !locks().held.empty()) fault("leaked wait or lock");
+    };
+    constexpr uint32_t a = 0x10000000, b = 0x14000000;
+    if (opt.count("decline")) { check(G(0x7019c),0); return; }
+    step("paced arm with invalid pitch and end of aperture");
+    if (arm(a,7616) != kIOReturnBadArgument || arm(0xfffc0000) != kIOReturnBadArgument)
+        fault("invalid scanout range accepted");
+    if (G(0x7019c) != b) fault("invalid arm reached the plane");
+    hw().interruptA = true;
+    step("immediate presentation");
+    check(b,1);
+    step("regular vblank");
+    if (arm(a)) fault("valid arm refused");
+    const uint64_t start = sim().ns;
+    check(a,1);
+    if (sim().ns-start > 17000000) fault("wait missed the interrupt");
+    step("IRQ between read and registration");
+    if (arm(b)) fault("second arm refused");
+    parked.race = [] { hw().frame(); };
+    const uint64_t before = sim().ns;
+    check(b,1);
+    if (sim().ns-before > 100000) fault("check-to-sleep race lost a frame");
+    step("early pulse without a latch");
+    if (arm(a)) fault("third arm refused");
+    parked.race = [] { if (hw().irqA) hw().irqA(); };
+    check(a,1);
+    step("missing interrupt, hardware still latches");
+    hw().interruptA = false;
+    if (arm(b)) fault("fourth arm refused");
+    const uint64_t lost = sim().ns;
+    check(b,1);
+    if (sim().ns-lost < 18000000 || sim().ns-lost > 19000000) fault("IRQ timeout outside budget");
+    step("self refresh and FBC must preserve their controls");
+    for (const uint32_t reg : {0x60800u,0x60900u,0x43208u}) {
+        const auto old = G(reg);
+        hw().r(reg) = old | 0x80000000;
+        check(b,0);
+        if (G(reg) != (old|0x80000000)) fault("changed power policy");
+        hw().r(reg) = old;
+    }
+    step("WindowServer blank while waiting");
+    hw().interruptA = true;
+    if (arm(a)) fault("fifth arm refused");
+    parked.race = [] { wsaa(kIOWSAA_Sleep); };
+    check(a,2);
+    wsaa(kIOWSAA_Accelerated);
+    idle(20);
+    step("power hold cancels the pending worker, resume permits another");
+    if (arm(b)) fault("power test arm refused");
+    parked.race = [] { to(1,0); };
+    check(b,2);
+    to(2);
+    if (arm(a)) fault("arm refused after sleep");
+    check(a,1);
+    step("stuck plane cannot be reported as live");
+    hw().holdA = true;
+    if (arm(b)) fault("sixth arm refused");
+    const uint64_t stuck = sim().ns;
+    check(b,3);
+    if (sim().ns-stuck > 54000000 || G(0x701ac) == b) fault("stuck wait exceeded budget or lied");
+    hw().holdA = false;
+    idle(20);
+    check(b,1);
+    step("two returns to a stalled firmware plane");
+    hw().holdA = true;
+    if (flip(0,0) || flip(0,0)) fault("reported home while the old front is still being scanned");
+    hw().holdA = false;
+    idle(20);
+    if (!flip(0,0)) fault("home still refused after the plane recovered");
+    const auto telemetry = sysctlText("xefb_visual");
+    if (telemetry.find("wait60: immediate=2 edge=4 late=1 stopped=2 timeout=1 bypass=3") == std::string::npos)
+        fault("unexpected counters: " + telemetry.substr(telemetry.find("wait60:") == std::string::npos ? 0 : telemetry.find("wait60:")));
+    use();
+    picture();
+}
+
 int main(int argc, char **argv) {
     std::string what = argc > 2 ? argv[2] : ""; for (auto &m : machines()) if (argc > 1 && !strcmp(argv[1], m.name)) M = &m;
     if (!M) { printf("sim <machine> <scenario> [-v] [boot-arg=value]\n"); return 2; }
@@ -524,7 +621,8 @@ int main(int argc, char **argv) {
     }
     boot(); mapped(0x10000000, 0x3000000); mapped(0x14000000, 0x3000000); step("in use"); use(); picture();
     step("a picture in X tiles"); { const bool took = flip(0x10000000, (M->w * 4 + 511) / 512 * 512, true); idle(40); if (took != (M->ver == 12)) fault(took ? "X tiles are taken on a display that cannot read them" : "X tiles are refused"); picture(); use(); picture(); }
-    if (what == "panelresume") panelResume();
+    if (what == "pace60") pacedPanel();
+    else if (what == "panelresume") panelResume();
     else if (what == "mirror") mirror();
     else if (what == "hdmi") hdmi();
     else if (what == "ddc") ddc();

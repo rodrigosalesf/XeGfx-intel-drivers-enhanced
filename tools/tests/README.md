@@ -28,6 +28,23 @@ framebuffer. It checks repeated mode selection, a delayed MSA, three
 exhausted retries and the negative dither control. Physical resume and a
 camera comparison on the panel are separate tests.
 
+The paired `-xegfx_vsync_tune` experiment requires the reference
+46a3 board, its qualified eDP panel, a native 1080p60 linear primary,
+an available display IRQ and default panel power settings. Older peers
+and unsupported modes keep the scanline wait. `debug.xefb_visual` adds a
+`wait60` line on the matching pair. The values count live-at-entry, IRQ,
+late confirmations, cancellations, timeouts and declined waits. They are
+worker counters, not frame intervals. A timer or an IRQ alone never proves
+that the plane switched. An IOSurface in a GGTT data range lacks the DPT
+required for non-linear display 13 scanout. Neither the 7680-byte row
+pitch nor the aligned address certifies a Tile-Y layout.
+
+Require `panel_pacing`, `xifb_vblank`, `xe_flippause`, `xifb_sim`,
+`build_intelfb` and `build_accel` for changes to this path. Simulated
+lost IRQs, power holds, a stalled plane and invalid pitches are covered.
+The simulator measures requested virtual waits, excluding OS preemption,
+IRQ delivery latency, and the cost of service calls and register reads.
+
 ## Installed browsers and the main display
 
 Run these clients as the logged-in user with XeGfx at stage 7. Both

@@ -9,7 +9,7 @@ cd "$(dirname "$0")/../.." || exit 1
 K=${KEXT:-kexts/XeGfxIntelFB}; S=tools/tests/host/fbsim; T=$(mktemp -d "${TMPDIR:-/tmp}/xifbsim.XXXXXX") || exit 1; trap 'rm -rf "$T"' EXIT
 # macOS's kernel headers, empty: kernel.h has what the kext uses of them
 for h in IOKit/{IOBufferMemoryDescriptor,IODeviceTreeSupport,IOLib,IOLocks,IORegistryEntry,IOService}.h IOKit/acpi/IOACPIPlatformDevice.h IOKit/ndrvsupport/IONDRVFramebuffer.h IOKit/pci/IOPCIDevice.h \
-         kern/{clock,thread_call}.h libkern/c++/{OSData,OSString}.h libkern/libkern.h mach/kmod.h pexpert/pexpert.h; do
+         kern/{clock,thread_call,sched_prim}.h libkern/c++/{OSData,OSString}.h libkern/libkern.h mach/kmod.h pexpert/pexpert.h; do
     mkdir -p "$T/inc/$(dirname "$h")"; echo '#pragma once' > "$T/inc/$h"
 done
 # the four functions through which the kext reaches the registers; nothing else is changed
@@ -56,6 +56,11 @@ one acer46a3 start -xegfx_nodither +expect_misc=0x01000050 & N=$((N + 1))
 one acer46a3 start xegfxaci=1 -xegfx-adlp-visual-st1 +expect_misc=0x01800154 & N=$((N + 1))
 one lat7430 start -xegfx-adlp-visual +expect_misc=0 & N=$((N + 1))
 wait
+# The real platform function at the negotiated mode and under IRQ loss.
+one acer46a3 pace60 -xegfx_vsync_tune +acer=1 & N=$((N + 1))
+for a in "+acer=1" "+acer=1 -xegfx_vsync_tune +corrupt=1" "+acer=3 -xegfx_vsync_tune" "+acer=1 -xegfx_vsync_tune -xeintelfbnovbl"; do
+    one acer46a3 pace60 +decline=1 $a & N=$((N + 1))
+done; wait
 # One EDID cache per built-in panel, across valid and corrupt extensions.
 for args in "" "+extension=1" "+corrupt=1" "+extension=1 +corrupt=1"; do
     one acer46a3 ddc $args & N=$((N + 1))
