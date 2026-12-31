@@ -4,6 +4,9 @@
 // https://developer.apple.com/documentation/metal/mtlbinaryarchive
 // https://docs.vulkan.org/refpages/latest/refpages/source/vkGetPipelineCacheData.html
 enum {
+    // Bump the binding ABI on incompatible changes to the Metal-to-Vulkan
+    // pipeline layout that are not reflected by the translator mode tag.
+    XeArchiveVersion = 3, XeArchiveBindingABI = 1,
     XeArchiveEntries = 4096, XeArchiveModule = 16 << 20,
     XeArchiveShaders = 64 << 20, XeArchiveFile = 132 << 20
 };
@@ -124,11 +127,35 @@ static NSString *xe_archive_key(id desc, NSArray<NSData *> *modules)
     return xe_archive_hash([NSJSONSerialization dataWithJSONObject:state options:NSJSONWritingSortedKeys error:NULL]);
 }
 
+static int nvmtl_table_ubo(void);
+static int nvmtl_align_guard_on(void);
+
+// Keep the same lowering pass fingerprint as the lowered-module cache.
+// Capture plugin-wide modes once after nvmtl_xlate_ready finalized the layout.
+static NSString *xe_archive_lowering(void)
+{
+    static dispatch_once_t once;
+    static NSString *identity;
+    dispatch_once(&once, ^{
+#ifdef NVMTL_LOWER_PASSES
+        const char *passes = NVMTL_LOWER_PASSES;
+#else
+        char passes[NVMTL_SPVCACHE_TAG_MAX];
+        if (!nvmtl_translator_uuid_tag((const void *)xe_archive_lowering,passes,sizeof passes)) return;
+#endif
+        identity = [NSString stringWithFormat:@"%s-%d%d%d%d%d%d%d", passes, !!nvmtl_table_ubo(),
+            !!nvmtl_align_guard_on(), !!nvmtl_fc_spec_on(), !!xg_simd32_wanted(),
+            !!getenv("NVMTL_NO_TG_LINEARIZE"), !!getenv("NVMTL_NO_AIR_ALIGN"), !!getenv("NVMTL_NO_WIDE_WORD_LOAD")];
+    });
+    return identity;
+}
+
 // Integrity over deterministic values, independent of property-list key order.
 // This detects truncation and accidental corruption. It is not a signature.
 static NSString *xe_archive_checksum(NSDictionary *entries, NSData *cache, uint32_t driver)
 {
-    NSMutableArray *items = [NSMutableArray arrayWithObjects:@2,@(driver),xe_archive_hash(cache),nil];
+    NSMutableArray *items = [NSMutableArray arrayWithObjects:@(XeArchiveVersion),@(XeArchiveBindingABI),
+        @(gXlateTag),xe_archive_lowering(),@(driver),xe_archive_hash(cache),nil];
     for (NSString *key in [entries.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         NSArray *modules=entries[key];
         [items addObject:key]; [items addObject:@(modules.count)];
@@ -241,7 +268,9 @@ XeArchiveUse *xe_archive_use(id desc, MTLPipelineOption options, NVMTLBinaryArch
     void *raw=xe_cache_copy(_cache,&size);
     if (!raw) return xe_archive_error(err,MTLBinaryArchiveErrorInvalidFile,@"Failed to retrieve Vulkan cache data");
     NSData *cache=[NSData dataWithBytesNoCopy:raw length:size freeWhenDone:YES];
-    NSDictionary *plist=@{@"format":@"NVMTLBinaryArchive",@"version":@2,@"driver":@(_driver),@"modules":entries,
+    NSDictionary *plist=@{@"format":@"NVMTLBinaryArchive",@"version":@(XeArchiveVersion),
+        @"bindingABI":@(XeArchiveBindingABI),@"translator":@(gXlateTag),@"lowering":xe_archive_lowering(),
+        @"driver":@(_driver),@"modules":entries,
         @"native":cache,@"checksum":xe_archive_checksum(entries,cache,_driver)};
     NSData *data=[NSPropertyListSerialization dataWithPropertyList:plist format:NSPropertyListBinaryFormat_v1_0 options:0 error:err];
     if (!data) return NO;
@@ -278,7 +307,10 @@ static BOOL xe_archive_read(NVMTLBinaryArchive *a, NSData *data)
     if (!data) return NO;
     NSDictionary *pl=[NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:NULL];
     if (![pl isKindOfClass:NSDictionary.class] || ![pl[@"format"] isEqual:@"NVMTLBinaryArchive"] ||
-        ![pl[@"version"] isEqual:@2]) return NO;
+        ![pl[@"version"] isEqual:@(XeArchiveVersion)] ||
+        ![pl[@"bindingABI"] isEqual:@(XeArchiveBindingABI)] ||
+        ![pl[@"translator"] isEqual:@(gXlateTag)] ||
+        ![pl[@"lowering"] isEqual:xe_archive_lowering()]) return NO;
     NSDictionary *entries=pl[@"modules"];
     NSNumber *driver=pl[@"driver"];
     NSData *cache=pl[@"native"];
@@ -301,6 +333,13 @@ static BOOL xe_archive_read(NVMTLBinaryArchive *a, NSData *data)
 id nvmtl_new_binary_archive(MTLBinaryArchiveDescriptor *d, NSError **err)
 {
     if (err) *err=nil;
+    // Finalize the same tag the SPIR-V cache uses before accepting even a
+    // native-only archive. Reject stale records before calling into Vulkan.
+    if (!nvmtl_xlate_ready() || !strcmp(gXlateTag,"untagged") || !strncmp(gXlateTag,"private-",8) ||
+        !xe_archive_lowering()) {
+        xe_archive_error(err,MTLBinaryArchiveErrorCompilationFailure,@"No persistent shader translator identity");
+        return nil;
+    }
     NVMTLBinaryArchive *a=[NVMTLBinaryArchive new]; a->_entries=[NSMutableDictionary new];
     if (d.url) {
         if (!xe_archive_read(a,xe_archive_file(d.url))) {
