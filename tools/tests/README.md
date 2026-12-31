@@ -65,6 +65,15 @@ Clients run offscreen with private caches. Their image identities say nothing
 about which plugin another process such as WindowServer has loaded. Use a
 separate directory containing the signed diagnostic clients for `gpu_video`.
 
+Run `--require gpu_archive_abi` on the version 3 provider to test an archive
+across isolated caches in four processes. A positive consumer checks Vulkan
+cache hits and compute and render output. Other readers change AIR unrolling
+or alignment guards independently and must refuse the file before any Vulkan
+import. Foreign driver, GPU, UUID, binding ABI, translator and lowering
+fixtures carry recomputed checksums. Version 2 files lack this identity.
+Recreate the archive from its source descriptors and write it atomically.
+The `gpu_archive` round trip remains available for older providers.
+
 Add `--require gpu_air` to verify integer texture and buffer atomics, SIMD
 and quad operations, and five sets of function constants on the selected
 provider. Repeat the scalar, vector and optional boolean cases with

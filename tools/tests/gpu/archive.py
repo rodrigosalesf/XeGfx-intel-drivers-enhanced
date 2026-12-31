@@ -7,6 +7,8 @@ python3 archive.py --provider /path/to/plugin/NVMTLDriver --output /new/path
 """
 import argparse
 import hashlib
+import json
+import re
 import os
 from pathlib import Path
 import plistlib
@@ -87,6 +89,42 @@ def rewrite(tree, visit):
     return tree
 
 
+def checksum(tree):
+    # Match the documented record order independently of plist encoding.
+    # Update the checksum for *compatible-shaped* negative controls. Otherwise
+    # a test could pass solely because the integrity check noticed the edit.
+    def digest(blob):
+        return hashlib.sha256(blob).hexdigest()
+    fields = [tree['version']]
+    if tree['version'] == 3:
+        fields.extend((tree['bindingABI'], tree['translator'], tree['lowering']))
+    fields.extend((tree['driver'], digest(tree['native'])))
+    for key, modules in sorted(tree['modules'].items()):
+        fields.extend((key, len(modules)))
+        fields.extend(map(digest, modules))
+    return digest(json.dumps(fields, separators=(',', ':')).encode('ascii'))
+
+
+def incompatible(tree):
+    if tree.get('bindingABI') != 1 or tree['checksum'] != checksum(tree):
+        raise ValueError('Unexpected binding ABI or archive checksum')
+    cases = {}
+    for name, pos in (('vendor', 8), ('device', 12), ('uuid', 16)):
+        blob = bytearray(tree['native'])
+        blob[pos] ^= 1
+        cases['foreign-' + name] = dict(tree, native=bytes(blob))
+    cases['foreign-driver'] = dict(tree, driver=tree['driver'] ^ 1)
+    cases['foreign-bindings'] = dict(tree, bindingABI=2)
+    cases['foreign-translator'] = dict(tree, translator='uuid-' + 'f' * 32)
+    cases['foreign-lowering'] = dict(tree, lowering='changed-passes')
+    old = dict(tree, version=2)
+    del old['bindingABI'], old['translator'], old['lowering']
+    cases['legacy-without-identity'] = old
+    for item in cases.values():
+        item['checksum'] = checksum(item)
+    return cases
+
+
 def fixtures(path):
     tree = plistlib.loads(path.read_bytes())
     if not isinstance(tree, dict):
@@ -127,6 +165,8 @@ def fixtures(path):
         # A manifest alone must never satisfy a strict archive lookup.
         # This control is already exercised by the positive round trip.
         cases.pop('without-payloads')
+    if tree.get('version') == 3:
+        cases.update(incompatible(tree))
     paths = []
     for name, data in cases.items():
         p = path.with_name(name)
@@ -143,7 +183,7 @@ def fixtures(path):
     return paths, modules and native
 
 
-def run(src, out, translator=None):
+def run(src, out, translator=None, check_abi=False):
     provider, expected = prepare(src, out)
     identity = stage_translator(translator, provider, out)
     app = out / 'archive-test'
@@ -163,6 +203,10 @@ def run(src, out, translator=None):
                    NVMTL_LOG_PATH=str(home / 'driver.log'), NVMTL_AIRCACHE=str(home / 'aircache'),
                    NVMTL_NO_FAILED_AIR='1', MESA_SHADER_CACHE_DIR=str(home / 'mesa'),
                    CLANG_MODULE_CACHE_PATH=str(home / 'clang'))
+        if mode == 'change':
+            env['NVMTL_NO_AIR_UNROLL'] = '1'
+        if mode == 'lower':
+            env['NVMTL_NO_ALIGN_GUARD'] = '1'
         if hashlib.sha256(provider.read_bytes()).hexdigest() != expected:
             raise SystemExit('Provider changed')
         subprocess.run([app, mode, provider, payload, *files], cwd=home,
@@ -173,6 +217,20 @@ def run(src, out, translator=None):
     files, ok = fixtures(payload)
     try:
         phase('read', files)
+        if check_abi:
+            phase('change', [])
+            phase('lower', [])
+            tags = []
+            for mode in ('write', 'read', 'change', 'lower'):
+                log = (out / mode / 'driver.log').read_text(errors='replace')
+                tag, = re.findall(r'translate: opened .*? \(cache tag ([^)]+)\)', log)
+                tags.append(tag)
+            tree = plistlib.loads(payload.read_bytes())
+            if tree['version'] != 3 or tree['translator'] != tags[0]:
+                raise ValueError('Archive must identify the selected translator and modes')
+            if tags[0] != tags[1] or tags[0] == tags[2] or tags[0] != tags[3] or 'untagged' in tags:
+                raise ValueError('Expected one and only one translation mode change')
+            print('PASS stable writer and reader tag, distinct translation and lowering modes rejected', flush=True)
     except subprocess.CalledProcessError as exc:
         if exc.returncode == 1:
             return 1
@@ -182,15 +240,16 @@ def run(src, out, translator=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--check-abi', action='store_true', help='require translation mode isolation')
     parser.add_argument('--provider', type=Path, required=True)
     parser.add_argument('--output', type=Path, help='new directory for retaining local evidence')
     parser.add_argument('--translator', type=Path, help='signed candidate libnvmtl_translate.dylib')
     args = parser.parse_args()
     if args.output:
         args.output.mkdir(mode=0o700)
-        return run(args.provider, args.output.resolve(), args.translator)
+        return run(args.provider, args.output.resolve(), args.translator, args.check_abi)
     with tempfile.TemporaryDirectory(prefix='xe-archive-') as temp:
-        return run(args.provider, Path(temp).resolve(), args.translator)
+        return run(args.provider, Path(temp).resolve(), args.translator, args.check_abi)
 
 
 if __name__ == '__main__':

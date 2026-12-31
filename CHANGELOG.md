@@ -4,6 +4,8 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Version Metal binary archives by binding ABI, translator build, mode,
+  capabilities and lowering passes. Version 2 archives must be rebuilt.
 - Test a GPU surface round trip through the system Core Image colour
   matrix with the selected Metal producer in a separate process.
 - Preserve hot Metal surface imports when a single image exceeds the keep

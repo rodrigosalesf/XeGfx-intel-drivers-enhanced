@@ -79,7 +79,8 @@ static BOOL readback(id<MTLDevice> d, id<MTLComputePipelineState> cs, id<MTLRend
 int main(int argc, char **argv) { @autoreleasepool {
     if (argc < 4 || geteuid() == 0) return 64;
     BOOL write = !strcmp(argv[1], "write");
-    if (!write && strcmp(argv[1], "read")) return 64;
+    BOOL change = !strcmp(argv[1], "change") || !strcmp(argv[1], "lower");
+    if (!write && !change && strcmp(argv[1], "read")) return 64;
     if (NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious) return 75;
     void *image = NULL;
     id<MTLDevice> d = provider(argv[2], &image);
@@ -90,6 +91,12 @@ int main(int argc, char **argv) { @autoreleasepool {
     Stats stats = (Stats)dlsym(image, "xe_archive_stats_v1");
     BOOL measured = stats && !stats(start, 5);
     id<MTLBinaryArchive> a = openArchive(d, write ? nil : file, &error);
+    if (change) {
+        check(!a && [error.domain isEqual:MTLBinaryArchiveDomain] && error.code == MTLBinaryArchiveErrorInvalidFile,
+              !strcmp(argv[1], "change") ? "different translator mode rejected" : "different lowering rejected");
+        check(measured && !stats(end, 5) && end[1] == start[1], "no Vulkan import for incompatible archive");
+        return failed != 0;
+    }
     if (!a) return problem("create or reopen archive", error);
     id<MTLLibrary> lib = [d newLibraryWithSource:source options:nil error:&error];
     if (!lib) return problem("compile library", error);
@@ -168,6 +175,7 @@ int main(int argc, char **argv) { @autoreleasepool {
 
     for (int i = 4; i < argc; i++) {
         error = nil;
+        if (measured && stats(start, 5)) return problem("read counters before negative control", nil);
         id<MTLBinaryArchive> invalid = openArchive(d, [NSURL fileURLWithPath:@(argv[i])], &error);
         BOOL rejected = !invalid && error;
         if (invalid) {
@@ -179,6 +187,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             id<MTLComputePipelineState> cp = compute(d, c, &e2);
             rejected = !rp && !cp && e1 && e2;
         }
+        if (measured && (stats(end, 5) || end[1] != start[1])) rejected = NO;
         check(rejected, @(argv[i]).lastPathComponent.UTF8String);
     }
     check(singleProvider(), "reader used a single XeGfx provider");

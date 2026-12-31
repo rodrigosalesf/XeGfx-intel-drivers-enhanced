@@ -149,6 +149,9 @@ def jobs(a, out):
               '--provider', a.provider, '--translator', a.translator, '--output', out / 'gpu_coreimage/run'])], require)
     yield Job('gpu_archive', 'gpu', [('roundtrip', python + ['tools/tests/gpu/archive.py',
               '--provider', a.provider, '--translator', a.translator, '--output', out / 'gpu_archive/run'])], require)
+    yield Job('gpu_archive_abi', 'gpu', [('roundtrip', python + ['tools/tests/gpu/archive.py',
+              '--check-abi', '--provider', a.provider, '--translator', a.translator,
+              '--output', out / 'gpu_archive_abi/run'])], require)
     for suite in ('events', 'residency', 'surface', 'air', 'icb'):
         name = 'gpu_' + suite
         yield Job(name, 'gpu', [('client', python + ['tools/tests/gpu/metal.py',
