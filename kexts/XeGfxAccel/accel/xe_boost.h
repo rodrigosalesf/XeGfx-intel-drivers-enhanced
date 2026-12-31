@@ -1,12 +1,16 @@
-// The GPU clock floor for late composites: whether this late one keeps the floor up. A run of late composites with no gap longer than
-// the hold time is one load; past `max` it is not an animation but something steady (a video, a game), and the floor is let go until the
-// run ends. max 0 = no limit. All in the same time unit. Outside the kernel: tools/tests/test_xe_boost.c
+// Clock floor for late composites. Return the time still allowed after this
+// frame, in the same units as now. A gap longer than hold starts a new
+// animation. Track even the refused frames until that gap. max 0 = unlimited.
 #pragma once
 #include <stdint.h>
-struct xe_boost_run { uint64_t last, since; };
-static inline int xe_boost_keep(struct xe_boost_run *r, uint64_t now, uint64_t hold, uint64_t max)
+struct xe_boost_run { uint64_t last, since; int active; };
+static inline uint64_t xe_boost_duration(struct xe_boost_run *r, uint64_t now, uint64_t hold, uint64_t max)
 {
-    if (!r->last || now - r->last > hold) r->since = now;
+    if (!r->active || now - r->last > hold) r->since = now;
+    r->active = 1;
     r->last = now;
-    return !max || now - r->since <= max;
+    if (!max) return hold;
+    const uint64_t elapsed = now - r->since;
+    if (elapsed >= max) return 0;
+    return hold < max - elapsed ? hold : max - elapsed;
 }

@@ -3043,13 +3043,15 @@ static unsigned nvXeSurfMark(unsigned int id, bool pending, bool *owner)
 // 10 s: longer than an animation or a window being dragged. With a video at 3840x2160 every frame is late, and the floor stayed up for nothing: 0.4 to 1 W more on battery (G15, 2026-12-27).
 #include "xe_boost.h"
 static int gXeBoostOn = 1, gXeBoostUs = 4000, gXeBoostHoldMs = 200, gXeBoostMhz = 0, gXeBoostMaxMs = 10000;
-static struct xe_boost_run gXeBoostRunNow;        // WindowServer's waits only; two at once can at worst start a new run
+// gSurfPendLock serializes notes and the worker handoff. Never hold it
+// across timer allocation, scheduling or the calls into the resident.
+static struct xe_boost_run gXeBoostRunNow;
 static SInt64 gCntXeBoostSteady;
 static volatile int gXeBoostNow;                  // MHz of the floor in force, 0 = none
 static SInt64 gCntXeBoosts, gCntXeBoostLate;
 static struct thread_call *gXeBoostCall;
-static volatile SInt32 gXeBoostBusy;              // the call is scheduled or running
-static volatile uint64_t gXeBoostUntil;
+static bool gXeBoostBusy;              // the call is scheduled or running
+static uint64_t gXeBoostUntil;
 static int nvXeGtMin(unsigned mhz, unsigned *was, unsigned *top)
 {
     IOService *res = nvXeResident(); int err = ENXIO;
@@ -3062,38 +3064,61 @@ static void nvXeBoostRun(void *, void *)
 {
     static unsigned saved;
     unsigned was = 0, top = 0;
-    const uint64_t until = __atomic_load_n(&gXeBoostUntil, __ATOMIC_ACQUIRE);
+    IOLockLock(gSurfPendLock);
+    const uint64_t until = gXeBoostUntil;
+    IOLockUnlock(gSurfPendLock);
     if (gXeBoostOn && mach_absolute_time() < until) {
-        if (!gXeBoostNow && !nvXeGtMin(0, &was, &top) && top) {
+        // A zero minimum cannot be restored through xgGtMin: zero means read.
+        if (!gXeBoostNow && !nvXeGtMin(0, &was, &top) && was && top) {
             const unsigned want = gXeBoostMhz > 0 && (unsigned)gXeBoostMhz < top ? (unsigned)gXeBoostMhz : top;
-            if (want > was) {
+            if (want > was && gXeBoostOn && mach_absolute_time() < until) {
                 saved = was;
                 if (!nvXeGtMin(want, &was, &top)) { gXeBoostNow = (int)want; OSAddAtomic64(1, &gCntXeBoosts); }
             }
         }
-        if (gXeBoostNow) { thread_call_enter_delayed(gXeBoostCall, until); return; }
     } else if (gXeBoostNow) {
         // back to what it was, unless someone wrote another minimum meanwhile; a refusal is tried again in a second
         if (!nvXeGtMin(0, &was, &top) && (was != (unsigned)gXeBoostNow || !nvXeGtMin(saved, &was, &top))) gXeBoostNow = 0;
         else { uint64_t dl; clock_interval_to_deadline(1, kSecondScale, &dl); thread_call_enter_delayed(gXeBoostCall, dl); return; }
     }
-    __atomic_store_n(&gXeBoostBusy, 0, __ATOMIC_RELEASE);
+    // A new wait may have completed while the GT was restoring its floor.
+    // Either keep ownership for that note or let the next producer queue it.
+    IOLockLock(gSurfPendLock);
+    const uint64_t next = gXeBoostUntil;
+    const bool raised = gXeBoostNow != 0;
+    const bool again = !raised && gXeBoostOn && next != until && mach_absolute_time() < next;
+    gXeBoostBusy = raised || again;
+    IOLockUnlock(gSurfPendLock);
+    if (raised) thread_call_enter_delayed(gXeBoostCall, next);
+    else if (again) thread_call_enter(gXeBoostCall);
 }
 static void nvXeBoostNote(uint64_t us)
 {
     if (!gXeBoostOn || us < (uint64_t)(gXeBoostUs > 500 ? gXeBoostUs : 500)) return;
     OSAddAtomic64(1, &gCntXeBoostLate);
     const uint32_t hold = (uint32_t)(gXeBoostHoldMs > 20 ? (gXeBoostHoldMs < 5000 ? gXeBoostHoldMs : 5000) : 20);
-    uint64_t until, holdAbs, maxAbs = 0; clock_interval_to_deadline(hold, kMillisecondScale, &until);
+    uint64_t holdAbs, maxAbs = 0;
     clock_interval_to_absolutetime_interval(hold, kMillisecondScale, &holdAbs);
-    if (gXeBoostMaxMs > 0) clock_interval_to_absolutetime_interval((uint32_t)(gXeBoostMaxMs < 60000 ? gXeBoostMaxMs : 60000), kMillisecondScale, &maxAbs);
-    if (!xe_boost_keep(&gXeBoostRunNow, mach_absolute_time(), holdAbs, maxAbs)) { OSAddAtomic64(1, &gCntXeBoostSteady); return; }
-    __atomic_store_n(&gXeBoostUntil, until, __ATOMIC_RELEASE);
-    if (!OSCompareAndSwap(0, 1, &gXeBoostBusy)) return;
+    const int cap = gXeBoostMaxMs;
+    if (cap > 0) clock_interval_to_absolutetime_interval((uint32_t)(cap < 60000 ? cap : 60000), kMillisecondScale, &maxAbs);
+    IOLockLock(gSurfPendLock);
+    const uint64_t now = mach_absolute_time();
+    const uint64_t duration = xe_boost_duration(&gXeBoostRunNow, now, holdAbs, maxAbs);
+    const bool start = duration && !gXeBoostBusy;
+    if (duration) gXeBoostUntil = now + duration;
+    if (start) gXeBoostBusy = true;
+    IOLockUnlock(gSurfPendLock);
+    if (!duration) OSAddAtomic64(1, &gCntXeBoostSteady);
+    if (!start) return;
     if (!gXeBoostCall) gXeBoostCall = thread_call_allocate(nvXeBoostRun, nullptr);
-    if (gXeBoostCall) thread_call_enter(gXeBoostCall); else __atomic_store_n(&gXeBoostBusy, 0, __ATOMIC_RELEASE);
+    if (gXeBoostCall) thread_call_enter(gXeBoostCall);
+    else {
+        IOLockLock(gSurfPendLock);
+        gXeBoostBusy = false;
+        IOLockUnlock(gSurfPendLock);
+    }
 }
-SYSCTL_INT(_debug, OID_AUTO, xeaccel_boost, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeBoostOn, 0, "1 = raise the GPU's minimum clock while composites are late (0 = off, the default)");
+SYSCTL_INT(_debug, OID_AUTO, xeaccel_boost, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeBoostOn, 0, "1 = raise the GPU's minimum clock while composites are late (default on, 0 = off)");
 SYSCTL_INT(_debug, OID_AUTO, xeaccel_boost_us, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeBoostUs, 0, "a composite waited for this long is late, us");
 SYSCTL_INT(_debug, OID_AUTO, xeaccel_boost_hold_ms, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeBoostHoldMs, 0, "the floor stays this long after the last late composite, ms");
 SYSCTL_INT(_debug, OID_AUTO, xeaccel_boost_mhz, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeBoostMhz, 0, "the floor, MHz (0 = the GPU's top clock)");
