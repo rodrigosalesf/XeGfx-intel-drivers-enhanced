@@ -133,6 +133,9 @@ def jobs(a, out):
                                        'XEGFX_DEPS': str(a.deps), 'XEGFX_OUT': str(out / 'build_plugin')})
     yield Job('translator_abi', 'integrity',
               [('abi', ['/bin/bash', 'build/check_xlate.sh', a.translator])], ('translator',))
+    yield Job('gpu_callback', 'gpu', [('compile-run', python + ['tools/tests/gpu/callback_table.py',
+              '--translator', a.translator, '--vk-include', a.vk_include, '--output', out / 'gpu_callback/run'])],
+              ('gpu', 'translator', 'vk_include'))
     probe = out / 'gpu_caps/probe'
     yield Job('gpu_caps', 'gpu', [('compile', ['clang', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
               '-Wno-missing-field-initializers', '-I' + str(a.vk_include), 'tools/tests/gpu/vk_features.c', '-o', probe]),

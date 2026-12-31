@@ -74,6 +74,15 @@ checks per-lane values and unordered atomic tickets on the GPU. The runner check
 compute modules with `spirv-val --target-env vulkan1.3`, and checks the
 operations with `spirv-dis`. Both utilities must be on PATH.
 
+Use `--gpu --translator FILE --deps DIR --only gpu_callback --require gpu_callback`
+for the read-only AIR callback cursor. The job rejects a mutable table,
+validates the translated module and executes the read-only case through the
+XeGfx Vulkan ICD. It needs Vulkan 1.3, shaderInt64 and bufferDeviceAddress.
+Each dispatch uses one invocation and different table and destination offsets
+in a private 4 KiB allocation. All bytes including the decoys are checked.
+This exercises the translator and ANV with the address-table ABI, independently
+of the Metal plugin.
+
 Add `--require gpu_icb` with the provider and translator to run the
 experimental GPU-authored indirect commands. A separate process verifies
 CPU replay. The GPU runs leave all CPU slots unarmed. A compute kernel writes the pipeline, per-slot addresses,
