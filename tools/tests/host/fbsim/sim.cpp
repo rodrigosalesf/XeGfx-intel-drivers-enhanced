@@ -545,6 +545,13 @@ static void pacedPanel() {
     hw().interruptA = true;
     step("immediate presentation");
     check(b,1);
+    step("a repeated surface still needs a refresh after arming");
+    const uint32_t prevFrame = G(0x70040);
+    if (arm(b)) fault("repeated arm refused");
+    parked.race = [] { if (hw().irqA) hw().irqA(); };
+    check(b,1);
+    if (G(0x70040) == prevFrame) fault("repeated surface retired in the old refresh");
+    parked.race = nullptr;
     step("regular vblank");
     if (arm(a)) fault("valid arm refused");
     const uint64_t start = sim().ns;
@@ -604,7 +611,7 @@ static void pacedPanel() {
     idle(20);
     if (!flip(0,0)) fault("home still refused after the plane recovered");
     const auto telemetry = sysctlText("xefb_visual");
-    if (telemetry.find("wait60: immediate=2 edge=4 late=1 stopped=2 timeout=1 bypass=3") == std::string::npos)
+    if (telemetry.find("wait60: immediate=2 edge=5 late=1 stopped=2 timeout=1 bypass=3") == std::string::npos)
         fault("unexpected counters: " + telemetry.substr(telemetry.find("wait60:") == std::string::npos ? 0 : telemetry.find("wait60:")));
     use();
     picture();

@@ -2988,7 +2988,8 @@ public:
     // and new surface until this method has returned. Never sleep with the
     // flip lock or the interrupt registration lock held.
     bool fPace60 = false;
-    uint32_t fArmSerial = 0;
+    uint32_t fArmSerial = 0, fRepeatFrame = 0;
+    bool fRepeatArm = false; // fFlipLock, same base is already visible
     struct PaceCounters {
         uint32_t immediate = 0, edge = 0, late = 0, stopped = 0, timeout = 0, bypass = 0;
     } fPace;
@@ -3022,8 +3023,16 @@ public:
             if (__atomic_load_n(&fb->fVblListen, __ATOMIC_ACQUIRE) && fb->panelAvailable() &&
                 fb->fFlipped && serial == fb->fArmSerial && surf == (fb->fArmedSurf & ~0xfffu)) {
                 const uint32_t live = fb->rd(0x701ac);
-                if (live != ~0u)
-                    state = (live & ~0xfffu) == surf ? Sample::Live : Sample::Pending;
+                if (live != ~0u) {
+                    bool fresh = true;
+                    if (fb->fRepeatArm) {
+                        // An IRQ may predate the write. The live base alone
+                        // cannot prove a refresh when reusing the same page.
+                        const uint32_t frame = fb->rd(0x70040);
+                        fresh = frame != ~0u && frame != fb->fRepeatFrame;
+                    }
+                    state = fresh && (live & ~0xfffu) == surf ? Sample::Live : Sample::Pending;
+                }
             }
             IOLockUnlock(fb->fFlipLock);
             return state;
@@ -3101,7 +3110,11 @@ public:
         return fFlipLock;
     }
     // the last PLANE_SURF written by a flip (or the way back) is the one the plane reads (0: nothing armed)
-    bool scanoutLive() { return !fArmedSurf || (rd(0x701ac) & ~0xfffu) == (fArmedSurf & ~0xfffu); }
+    bool scanoutLive() {
+        if (!fArmedSurf && !(fPace60 && fFlipped)) return true;
+        const uint32_t live = rd(0x701ac);
+        return live != ~0u && (live & ~0xfffu) == (fArmedSurf & ~0xfffu);
+    }
     // Plane 1's tiling, PLANE_CTL bits 12:10: 0 linear, 1 X (512 bytes by 8 rows). X is there only while a flip of ours
     // put it there (fXTile); the firmware's surface is linear, and anything else is not ours to touch. The watermarks are
     // the linear ones: from display 10 on i915 computes the same for both (skl_compute_plane_wm_params).
@@ -3140,6 +3153,11 @@ public:
         fXTile = pitch && x;
         wr(XIFB_P1_STRIDE, stride);
         wr(XIFB_P1_SURF, surf);
+        // A different base is proved by SURFLIVE. For an identical base,
+        // sample FRMCOUNT *after* posting the write, never before it.
+        fRepeatArm = fPace60 && pitch &&
+                     ((fFlipped ? fArmedSurf : fGopSurf) & ~0xfffu) == (surf & ~0xfffu);
+        if (fRepeatArm) fRepeatFrame = rd(0x70040);
         fFlipped = pitch != 0; fArmedSurf = surf;
         ++fArmSerial;
         return kIOReturnSuccess;
