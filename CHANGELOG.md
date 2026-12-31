@@ -5,7 +5,8 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 ## Enhanced development branch (unreleased)
 
 - Add a manual eDP presentation probe, two- and three-drawable comparisons,
-  a fixed register sampler and a display power transition check.
+  a fixed register sampler, native glass and resize scenarios, and a
+  display power transition check.
 - Allow the 46a3 asynchronous 1080p panel worker to defer the CPU
   source mapping with `-xegfx_lazy_map`. Keep the previous front on a
   fallback mapping failure. The original mapping remains the default.

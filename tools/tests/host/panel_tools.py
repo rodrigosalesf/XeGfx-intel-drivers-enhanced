@@ -80,6 +80,20 @@ class PanelTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 snap.resume(a, invalid)
 
+    def test_glass_and_real_resizes(self):
+        expected = ('composition glass resize 1 changes 280 width_min 544 width_max 640 '
+                    'reduced_transparency 0 reduced_motion 0')
+        src = fixture().replace('3 layers', '3 glassresize') + '\n' + expected
+        self.assertEqual(analyze.parse(src)['composition']['changes'], 280)
+        for bad in ('', expected.replace('glass','material'), expected.replace('280','3'),
+                    expected.replace('544','640'), expected.replace('resize 1','resize 0')):
+            with self.assertRaises(ValueError):
+                analyze.parse(src.replace(expected,bad))
+        material = src.replace('glassresize','resize').replace('composition glass','composition material')
+        self.assertEqual(analyze.parse(material)['composition']['effect'], 'material')
+        still = src.replace('glassresize','glass').replace('resize 1','resize 0').replace('280','0')
+        self.assertFalse(analyze.parse(still.replace('544','640'))['composition']['resize'])
+
     def test_one_missed_period(self):
         r=analyze.parse(fixture())
         self.assertEqual((r['presented'],r['intervals'],r['long_gaps'],r['two_cycles']),(240,239,1,1))

@@ -26,7 +26,7 @@ typedef struct {
 static Frame frames[Total];
 static dispatch_semaphore_t refresh;
 static atomic_uint pulses, callbacks;
-static atomic_bool finished, stop;
+static atomic_bool finished, stop, measuring;
 static int result;
 
 // Verify the normal system bundle in this process, without changing plugin
@@ -136,6 +136,7 @@ static int measure(CAMetalLayer *layer, id<MTLCommandQueue> queue, BOOL latest) 
             if (dispatch_semaphore_wait(refresh,dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC))) return 21;
         }
         seen = atomic_load(&pulses);
+        if (i==Warm) atomic_store(&measuring,true);
         if (i==Warm || i==Total-1) globalSample(i);
         Frame *f = &frames[i]; f->tick = seen;
         f->begin = CACurrentMediaTime();
@@ -165,6 +166,7 @@ static int measure(CAMetalLayer *layer, id<MTLCommandQueue> queue, BOOL latest) 
         [cb presentDrawable:d]; [cb commit];
         f->encode = now()-t0;
     }
+    atomic_store(&measuring,false);
     for (unsigned i=0; i<250 && (atomic_load(&callbacks)<Total ||
          !atomic_load(&frames[Total-1].complete)); ++i) usleep(10000);
     unsigned ok=0, visible=0;
@@ -186,12 +188,15 @@ static int measure(CAMetalLayer *layer, id<MTLCommandQueue> queue, BOOL latest) 
 
 int main(int argc, char **argv) { @autoreleasepool {
     if (argc != 4 || (strcmp(argv[1],"2") && strcmp(argv[1],"3")) ||
-        (strcmp(argv[2],"flat") && strcmp(argv[2],"layers")) ||
+        (strcmp(argv[2],"flat") && strcmp(argv[2],"layers") && strcmp(argv[2],"glass") &&
+         strcmp(argv[2],"resize") && strcmp(argv[2],"glassresize")) ||
         (strcmp(argv[3],"fresh") && strcmp(argv[3],"latest"))) {
-        fprintf(stderr,"usage: pace 2|3 flat|layers fresh|latest\n"); return 64;
+        fprintf(stderr,"usage: pace 2|3 flat|layers|glass|resize|glassresize fresh|latest\n"); return 64;
     }
     if (!geteuid()) return 75;
-    const BOOL layered = !strcmp(argv[2],"layers"), latest = !strcmp(argv[3],"latest");
+    const BOOL layered = strcmp(argv[2],"flat")!=0, latest = !strcmp(argv[3],"latest");
+    const BOOL glass = !strcmp(argv[2],"glass") || !strcmp(argv[2],"glassresize");
+    const BOOL resize = !strcmp(argv[2],"resize") || !strcmp(argv[2],"glassresize");
     alarm(25); setbuf(stdout,NULL);
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -221,6 +226,16 @@ int main(int argc, char **argv) { @autoreleasepool {
     base.wantsLayer = YES; base.layer = layer; [root addSubview:base];
     layer.drawableSize = CGSizeMake(640,360);
     if (layered) addLayers(root);
+    // Additional native glass, over the same moving cards. No screenshots
+    // or accessibility actions. Record the system preferences as observed.
+    NSGlassEffectView *effect = nil;
+    if (glass) {
+        effect = [[NSGlassEffectView alloc] initWithFrame:NSMakeRect(100,108,356,108)];
+        effect.style = NSGlassEffectViewStyleRegular;
+        effect.cornerRadius = 24;
+        effect.contentView = [[NSView alloc] initWithFrame:effect.bounds];
+        [root addSubview:effect];
+    }
     [window orderFrontRegardless]; [CATransaction flush];
     printf("config %lu %s %s warm %u frames %u\n",(unsigned long)layer.maximumDrawableCount,
            argv[2],argv[3],Warm,Count);
@@ -236,11 +251,30 @@ int main(int argc, char **argv) { @autoreleasepool {
         result = measure(layer,queue,latest); atomic_store(&finished,true);
     }});
     unsigned visible=0,checks=0,hidden=0;
+    unsigned changed=0, minWidth=640, maxWidth=640, lastWidth=640, lastPulse=0;
+    const NSRect initial = window.frame;
     while (!atomic_load(&finished)) @autoreleasepool {
         NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny
                        untilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]
                           inMode:NSDefaultRunLoopMode dequeue:YES];
         if (e) [NSApp sendEvent:e];
+        if (resize && atomic_load(&measuring)) {
+            const unsigned tick = atomic_load(&pulses);
+            if (tick != lastPulse) {
+                lastPulse = tick;
+                // Change the real NSWindow once at most per display pulse.
+                // Clip the 640x360 base instead of reallocating its storage.
+                const double factor = 0.5-0.5*cos(2*M_PI*(tick%90)/90.0);
+                const double dw = round(96*factor), dh = round(54*factor);
+                NSRect next = initial;
+                next.origin.x += dw; next.size.width -= dw; next.size.height -= dh;
+                [window setFrame:next display:YES];
+                const unsigned width = (unsigned)llround(NSWidth(root.bounds));
+                if (width != lastWidth) ++changed;
+                lastWidth = width;
+                minWidth = MIN(width,minWidth); maxWidth = MAX(width,maxWidth);
+            }
+        }
         [NSApp updateWindows]; [CATransaction flush];
         ++checks;
         if (window.occlusionState & NSWindowOcclusionStateVisible) { ++visible; hidden=0; }
@@ -250,6 +284,14 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     const BOOL active = CGMainDisplayID()==display && !CGDisplayIsAsleep(display) && !atomic_load(&stop);
     printf("visible %u checks %u active %u\n",visible,checks,(unsigned)active);
+    if (glass || resize) {
+        NSWorkspace *ws = NSWorkspace.sharedWorkspace;
+        const BOOL live = effect && effect.window==window && effect.contentView && !effect.hidden;
+        printf("composition %s resize %u changes %u width_min %u width_max %u reduced_transparency %u reduced_motion %u\n",
+               live ? "glass" : "material", (unsigned)resize, changed, minWidth, maxWidth,
+               (unsigned)ws.accessibilityDisplayShouldReduceTransparency, (unsigned)ws.accessibilityDisplayShouldReduceMotion);
+        if (glass != live || (resize && (changed < 60 || minWidth>550 || maxWidth!=640))) result=75;
+    }
     CVDisplayLinkStop(clock); CVDisplayLinkRelease(clock);
     [window orderOut:nil]; [window close];
     return active && visible && visible*100>=checks*95 ? result : 75;

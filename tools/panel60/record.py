@@ -15,7 +15,9 @@ from analyze import parse, require
 import snapshot
 
 FORWARD = ('3 flat fresh', '2 layers fresh', '3 layers fresh', '3 layers latest', '2 layers latest')
-PLANS = {'pair': ('3 flat latest', '3 layers latest'),
+WINDOWS = ('3 layers latest', '3 glass latest', '3 resize latest', '3 glassresize latest')
+PLANS = {'windows': WINDOWS + tuple(reversed(WINDOWS)), 'glassresize': (WINDOWS[-1],),
+         'pair': ('3 flat latest', '3 layers latest'),
          'matrix': FORWARD + tuple(reversed(FORWARD)),
          'control': ('3 flat latest',),
          'load': ('3 layers latest',)}
@@ -134,7 +136,7 @@ def run(dest, app, config):
 
 def main():
     if len(sys.argv) != 4 or sys.argv[3] not in PLANS:
-        raise SystemExit('usage: record.py CLIENT NEW_DIRECTORY control|load|pair|matrix')
+        raise SystemExit('usage: record.py CLIENT NEW_DIRECTORY control|load|pair|matrix|glassresize|windows')
     require(os.geteuid() != 0, 'use a normal user account')
     app, dest, plan = Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]), PLANS[sys.argv[3]]
     snapshot.output('/usr/bin/codesign', '--verify', '--strict', app)

@@ -13,9 +13,20 @@ python3 -IB tools/panel60/snapshot.py > "$lab/before.json"
 python3 -IB tools/panel60/record.py "$lab/pace" "$lab/ab" pair
 python3 -IB tools/panel60/analyze.py "$lab/ab/p02/frames.log"
 python3 -IB tools/panel60/record.py "$lab/pace" "$lab/matrix" matrix
+python3 -IB tools/panel60/record.py "$lab/pace" "$lab/windows" windows
 ```
 
 Use a fresh output directory per run. `control` and `load` run a single scene. `pair` runs both with three drawables and the latest tick. `matrix` runs five configurations in forward, then reverse order. The recorded provider UUID and executable hash should match within comparisons. Each run preserves `before.json`, `after.json`, raw `frames.log`, diagnostics and `run.json`. Only completed sets have `done.json`. Keep raw files local.
+
+The `windows` plan runs the same moving layers alone, with one native
+`NSGlassEffectView`, with repeated changes to the test window's actual
+frame, and with both changes. Repeat in reverse order. These eight
+runs use three drawables and the latest available tick. `glassresize`
+runs just the combined scenario. Only the test window changes size,
+clipping a fixed-size rendering surface. Check the observed width range,
+number of distinct changes and reported accessibility preferences.
+This is a controlled AppKit load, separate from Mission Control and
+interactive user gestures.
 
 The sampler checks the adapter, display, profile, power policy and diagnostic service. Use the qualified reference visual profile with default panel power settings. It passes fixed offsets to `debug.xefb_reg`. The input selects a diagnostic register, the output reads that register. The service uses a shared selector, so keep register readers exclusive. The two additional frame counter reads cover the entire child process and include warmup. No register values are written. No physical addresses or pixels are collected.
 

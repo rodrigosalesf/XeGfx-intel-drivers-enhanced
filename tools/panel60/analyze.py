@@ -32,7 +32,7 @@ def parse(text):
     provider = one('provider', 2)[1]
     require(re.fullmatch(r'[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}', provider), 'provider')
     _, buffers, scene, policy, w, warm, f, count = one('config', 8)
-    require(buffers in ('2', '3') and scene in ('flat', 'layers') and
+    require(buffers in ('2', '3') and scene in ('flat', 'layers', 'glass', 'resize', 'glassresize') and
             policy in ('fresh', 'latest') and (w, warm, f, count) == ('warm','30','frames','240'), 'config')
     warm, count = int(warm), int(count)
     _, num, den = one('period', 3)
@@ -40,7 +40,20 @@ def parse(text):
     period = int(num)*1000/int(den)
     _, visible, label, checks, state, active = one('visible', 6)
     require((label, state) == ('checks', 'active'), 'invalid visibility fields')
-    require(len(rows) == warm + count + 7, 'unexpected log records')
+    composition = None
+    if scene in ('glass', 'resize', 'glassresize'):
+        details = one('composition', 14)
+        require(details[2::2] == ['resize','changes','width_min','width_max',
+                                  'reduced_transparency','reduced_motion'], 'composition fields')
+        effect = 'glass' if 'glass' in scene else 'material'
+        resize, changes, low, high, transparency, motion = map(int, details[3::2])
+        require(details[1] == effect and resize == int('resize' in scene) and
+                transparency in (0,1) and motion in (0,1), 'effect not attached or unexpected preferences')
+        require(high == 640 and (60 <= changes <= int(checks) and 544 <= low <= 550 if resize
+                                 else changes == 0 and low == 640), 'insufficient window motion')
+        composition = dict(effect=effect, resize=bool(resize), changes=changes, min_width=low, max_width=high,
+                           reduced_transparency=bool(transparency), reduced_motion=bool(motion))
+    require(len(rows) == warm + count + 7 + int(composition is not None), 'unexpected log records')
     require(active == '1' and 0 < int(checks)*.95 <= int(visible) <= int(checks), 'not sufficiently visible')
     frames = [r for r in rows if r[0] == 'frame']
     require(len(frames) == warm+count, 'truncated run')
@@ -101,7 +114,7 @@ def parse(text):
                 acquire_ms=stats([int(r[4])/1e6 for r in observed]),
                 through_commit_ms=stats([int(r[5])/1e6 for r in observed]),
                 request_to_screen_ms=stats([(float(r[8])-float(r[9]))*1000 for r in observed if valid(r)]),
-                desktop=desktop)
+                desktop=desktop, composition=composition)
 
 
 if __name__ == '__main__':
