@@ -20,6 +20,8 @@ typedef struct {
     PFN_vkGetMemoryHostPointerPropertiesEXT HostProps;
     struct { const void *surf; uint8_t *base; size_t size, charge; VkBuffer buf; VkDeviceMemory mem; uint64_t used; } e[XEHOST_MAX];
     size_t cachedBytes;
+    uint64_t nextPressureNs;
+    uint32_t pressure;
     uint64_t tick; unsigned direct, refused;
 } XeHost;
 

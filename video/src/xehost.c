@@ -5,6 +5,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <dispatch/dispatch.h>
+#include <sys/sysctl.h>
+#include <time.h>
 
 _Thread_local const void *xehost_surface;
 _Atomic unsigned xehost_copies;
@@ -78,34 +81,65 @@ static bool same_surface(const void *held, const void *current)
     return id && IOSurfaceGetID((IOSurfaceRef)held) == id;
 }
 
+// Serialized by the decoder between completed transfers. Sample at most
+// once per second of active decoding. Avoid an observer calling into an
+// unloaded dylib or releasing a buffer still in use by the transfer queue.
+// XNU kern_memorystatus_notify.c reports dispatch levels on macOS.
+static void update_pressure(XeHost *h)
+{
+    uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now<h->nextPressureNs) return;
+    h->nextPressureNs=now+1000000000ull;
+    uint32_t level;
+    size_t length=sizeof level;
+    if (!sysctlbyname("kern.memorystatus_vm_pressure_level",&level,&length,NULL,0) &&
+        length==sizeof level && (level==DISPATCH_MEMORYPRESSURE_NORMAL ||
+        level==DISPATCH_MEMORYPRESSURE_WARN || level==DISPATCH_MEMORYPRESSURE_CRITICAL))
+        h->pressure=level;
+}
+
 static VkBuffer import(XeHost *h, uint8_t *base, size_t size, size_t capacity)
 {
-    int s=-1;
+    update_pressure(h);
+    int s=-1, hit=-1, live=0;
     for (int i = 0; i < XEHOST_MAX; i++) {
         if (!h->e[i].surf) { s=i; continue; }
+        live++;
         // A host import belongs to an exact virtual range. Even equal IDs
         // cannot justify reusing a buffer mapped at a different address.
         if (h->e[i].base == base && h->e[i].size == size && h->e[i].charge == capacity &&
-            same_surface(h->e[i].surf, xehost_surface)) {
-            h->e[i].used = ++h->tick;
-            return h->e[i].buf;
-        }
+            same_surface(h->e[i].surf, xehost_surface)) hit=i;
     }
     VkMemoryHostPointerPropertiesEXT hp = { VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
     const VkExternalMemoryHandleTypeFlagBits ht = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-    if (h->HostProps(h->dev, ht, base, &hp) != VK_SUCCESS) return VK_NULL_HANDLE;
-    if (!(hp.memoryTypeBits & h->hostTypes)) return VK_NULL_HANDLE;
-    // A retained IOSurface may be much larger than the visible rectangle.
-    // Each copy has completed before the next target is requested. Retire
-    // cold entries until both the count and whole-surface budgets fit.
-    while (s<0 || h->cachedBytes>XEHOST_BYTES-capacity) {
+    if (hit<0 && (h->HostProps(h->dev, ht, base, &hp) != VK_SUCCESS ||
+                  !(hp.memoryTypeBits & h->hostTypes))) return VK_NULL_HANDLE;
+    // Trim on hits as well as misses. Retain the current direct output
+    // even if that surface alone exceeds the reduced budget.
+    int entries=XEHOST_MAX;
+    size_t bytes=XEHOST_BYTES;
+    if (h->pressure==DISPATCH_MEMORYPRESSURE_WARN) {
+        entries=XEHOST_MAX/4;
+        bytes=XEHOST_BYTES/4;
+    } else if (h->pressure==DISPATCH_MEMORYPRESSURE_CRITICAL) {
+        entries=1;
+    }
+    if (bytes<capacity) bytes=capacity;
+    const size_t added=hit<0 ? capacity : 0;
+    while (live+(hit<0)>entries || h->cachedBytes>bytes-added) {
         int oldest=-1;
         for (int i=0;i<XEHOST_MAX;i++)
-            if (h->e[i].surf && (oldest<0 || h->e[i].used<h->e[oldest].used)) oldest=i;
+            if (i!=hit && h->e[i].surf && (oldest<0 || h->e[i].used<h->e[oldest].used)) oldest=i;
         if (oldest<0) return VK_NULL_HANDLE;
         drop(h,oldest);
+        live--;
         s=oldest;
     }
+    if (hit>=0) {
+        h->e[hit].used=++h->tick;
+        return h->e[hit].buf;
+    }
+    if (s<0) return VK_NULL_HANDLE;
     VkExternalMemoryBufferCreateInfo eb = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, NULL, ht };
     VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &eb, 0, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
     if (h->CreateBuffer(h->dev, &bi, NULL, &h->e[s].buf) != VK_SUCCESS) { h->e[s].buf = VK_NULL_HANDLE; return VK_NULL_HANDLE; }

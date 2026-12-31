@@ -29,8 +29,9 @@ static CVPixelBufferRef pixels(unsigned bps)
     return pb;
 }
 
-static unsigned exercise(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysicalDevice gpu,
-                         VkDevice device, VkQueue queue, VkCommandBuffer cb, VkFence fence, unsigned bps)
+static void fill(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkDevice device, VkQueue queue,
+                 VkCommandBuffer cb, VkFence fence, VkBuffer buf, VkBufferImageCopy regions[2],
+                 size_t bytes, unsigned bps, unsigned i, uint32_t pattern[2])
 {
     LOAD(BeginCommandBuffer);
     LOAD(CmdFillBuffer);
@@ -40,6 +41,92 @@ static unsigned exercise(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkP
     LOAD(WaitForFences);
     LOAD(ResetFences);
     LOAD(ResetCommandBuffer);
+    VkCommandBufferBeginInfo begin={VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VK(BeginCommandBuffer(cb,&begin));
+    for (unsigned p=0;p<2;++p) {
+        const uint32_t value=11+7*i+91*p;
+        pattern[p]=bps==1 ? value*0x01010101u : (value<<6)*0x00010001u;
+        CmdFillBuffer(cb,buf,regions[p].bufferOffset,bytes*(Height>>p),pattern[p]);
+    }
+    VkMemoryBarrier barrier={VK_STRUCTURE_TYPE_MEMORY_BARRIER,NULL,
+        VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT};
+    CmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,NULL,0,NULL);
+    VK(EndCommandBuffer(cb));
+    VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cb};
+    VK(QueueSubmit(queue,1,&submit,fence));
+    VK(WaitForFences(device,1,&fence,VK_TRUE,5000000000ull));
+    VK(ResetFences(device,1,&fence));
+    VK(ResetCommandBuffer(cb,0));
+}
+
+// Only the observation is injected. Allocate real two-plane surfaces and
+// finish each transfer before the decoder advances to its next picture.
+static void pressure(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysicalDevice gpu,
+                     VkDevice device, VkQueue queue, VkCommandBuffer cb, VkFence fence, unsigned bps)
+{
+    enum { Pool = 24 };
+    CVPixelBufferRef pool[Pool];
+    uint32_t expected[Pool][2];
+    XeHost host;
+    xehost_open(&host,get,instance,gpu,device);
+    CHECK(host.on);
+    host.nextPressureNs=UINT64_MAX;
+    size_t width=Width*bps, capacity=0;
+    for (unsigned i=0;i<Pool;i++) {
+        pool[i]=pixels(bps);
+        IOSurfaceRef s=CVPixelBufferGetIOSurface(pool[i]);
+        CHECK(s && !IOSurfaceLock(s,0,NULL));
+        if (!i) capacity=IOSurfaceGetAllocSize(s);
+        CHECK(capacity && IOSurfaceGetAllocSize(s)==capacity);
+        for (unsigned p=0;p<2;p++) {
+            CHECK(IOSurfaceGetBytesPerRowOfPlane(s,p)==width);
+            memset(IOSurfaceGetBaseAddressOfPlane(s,p),Guard,width*((Height+Extra)>>p));
+        }
+        CHECK(!IOSurfaceUnlock(s,0,NULL));
+    }
+    unsigned peak=0;
+    for (unsigned i=0;i<2*Pool+3;i++) {
+        unsigned idx=i<Pool ? i : i==Pool ? 0 : i==Pool+1 ? 22 : i==Pool+2 ? 11 : i-(Pool+3);
+        host.pressure=i<Pool ? DISPATCH_MEMORYPRESSURE_NORMAL : i==Pool ? DISPATCH_MEMORYPRESSURE_WARN :
+                      i<=Pool+2 ? DISPATCH_MEMORYPRESSURE_CRITICAL : DISPATCH_MEMORYPRESSURE_NORMAL;
+        IOSurfaceRef s=CVPixelBufferGetIOSurface(pool[idx]);
+        VkBufferImageCopy regions[2];
+        xehost_surface=s;
+        VkBuffer buf=xehost_target(&host,IOSurfaceGetBaseAddressOfPlane(s,0),width,
+            IOSurfaceGetBaseAddressOfPlane(s,1),width,0,0,Width,Height,bps,regions);
+        xehost_surface=NULL;
+        CHECK(buf);
+        fill(get,instance,device,queue,cb,fence,buf,regions,width,bps,i%Frames,expected[idx]);
+        unsigned count=0;
+        for (int j=0;j<XEHOST_MAX;++j) count+=host.e[j].surf!=NULL;
+        if (i==Pool-1 || i==2*Pool+2) CHECK(count==Pool);
+        if (i==Pool) CHECK(count==6);
+        if (i==Pool+1 || i==Pool+2) CHECK(count==1);
+        CHECK(host.cachedBytes==capacity*count);
+        if (count>peak) peak=count;
+    }
+    CHECK(host.direct==2*Pool+3 && !host.refused);
+    xehost_close(&host);
+    CHECK(!host.cachedBytes);
+    for (unsigned i=0;i<Pool;i++) {
+        IOSurfaceRef s=CVPixelBufferGetIOSurface(pool[i]);
+        CHECK(!IOSurfaceLock(s,kIOSurfaceLockReadOnly,NULL));
+        for (unsigned p=0;p<2;p++) {
+            const uint32_t *data=IOSurfaceGetBaseAddressOfPlane(s,p);
+            const size_t end=width*(Height>>p)/4;
+            for (size_t x=0;x<end;x++) CHECK(data[x]==expected[i][p]);
+            for (size_t x=end;x<end+width*(Extra>>p)/4;x++) CHECK(data[x]==Guard*0x01010101u);
+        }
+        CHECK(!IOSurfaceUnlock(s,kIOSurfaceLockReadOnly,NULL));
+        CFRelease(pool[i]);
+    }
+    printf("injected levels format=%s direct=%u entries=%u/6/1/24 residual=0 guards=0\n",
+           bps==1 ? "420v" : "x420",2*Pool+3,peak);
+}
+
+static unsigned exercise(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysicalDevice gpu,
+                         VkDevice device, VkQueue queue, VkCommandBuffer cb, VkFence fence, unsigned bps)
+{
     CVPixelBufferRef pb=pixels(bps);
     IOSurfaceRef parent=CVPixelBufferGetIOSurface(pb), refs[Frames];
     CHECK(parent && IOSurfaceGetPlaneCount(parent)==2);
@@ -75,23 +162,8 @@ static unsigned exercise(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkP
         CHECK(buf);
         if (!i) first=buf;
         if (buf!=first) ++different;
-        VkCommandBufferBeginInfo begin={VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        VK(BeginCommandBuffer(cb,&begin));
         uint32_t pattern[2];
-        for (unsigned p=0;p<2;++p) {
-            const uint32_t value=11+7*i+91*p;
-            pattern[p]=bps==1 ? value*0x01010101u : (value<<6)*0x00010001u;
-            CmdFillBuffer(cb,buf,regions[p].bufferOffset,bytes*(Height>>p),pattern[p]);
-        }
-        VkMemoryBarrier barrier={VK_STRUCTURE_TYPE_MEMORY_BARRIER,NULL,
-            VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT};
-        CmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,NULL,0,NULL);
-        VK(EndCommandBuffer(cb));
-        VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cb};
-        VK(QueueSubmit(queue,1,&submit,fence));
-        VK(WaitForFences(device,1,&fence,VK_TRUE,5000000000ull));
-        VK(ResetFences(device,1,&fence));
-        VK(ResetCommandBuffer(cb,0));
+        fill(get,instance,device,queue,cb,fence,buf,regions,bytes,bps,i,pattern);
         CHECK(IOSurfaceLock(parent,kIOSurfaceLockReadOnly,NULL)==0);
         for (unsigned p=0;p<2;++p) {
             const uint32_t *data=IOSurfaceGetBaseAddressOfPlane(parent,p);
@@ -182,6 +254,7 @@ static int run(void)
     unsigned failed=0;
     for (unsigned bps=1;bps<=2;++bps)
         failed+=exercise(get,instance,gpu,device,queue,cb,fence,bps);
+    for (unsigned bps=1;bps<=2;++bps) pressure(get,instance,gpu,device,queue,cb,fence,bps);
     DestroyFence(device,fence,NULL);
     DestroyCommandPool(device,pool,NULL);
     DestroyDevice(device,NULL);

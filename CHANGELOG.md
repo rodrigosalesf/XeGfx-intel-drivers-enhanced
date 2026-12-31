@@ -4,6 +4,8 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Trim video surface imports between transfers during memory pressure.
+  Keep the current direct output even at the critical level.
 - Test a GPU surface round trip through the system Core Image colour
   matrix with the selected Metal producer in a separate process.
 - Preserve hot Metal surface imports when a single image exceeds the keep
