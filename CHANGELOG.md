@@ -14,6 +14,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 - Recheck outstanding memory pressure after the power-management gate
   refuses reclaim. Limit retries to three and cancel if pressure clears.
   Only the experimental `xegfxreclaim=2` mode acts on pressure.
+- Translate a read-only generic callback cursor loaded from a known
+  device buffer into a 64-bit table address. Preserve the store through
+  the selected device pointer. Reject writes through ambiguous cursors.
 - Skip output allocation and transfers for VideoToolbox pictures marked
   `kVTDecodeFrame_DoNotOutputFrame` while preserving decoder reference state.
 - Reuse the video decoder's direct import when distinct Mach wrappers

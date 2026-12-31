@@ -803,103 +803,68 @@ entry:
     let _ = std::fs::remove_dir_all(tmp);
 }
 
+// The original refusal and ignored regression used identical input. Require
+// the store for the proven read-only table, preserve refusal for mutations.
+const CALLBACK_TABLE: &str = include_str!("callback_table.ll");
+
 #[test]
-fn native_generic_callback_table_cursor_is_refused_not_silently_emptied() {
-    let ll = r#"
-target triple = "spirv-unknown-vulkan1.2"
-@next_buffer = internal addrspace(2) global i32 1
-
-define void @k(ptr %buffers) {
-entry:
-  call void @callback(ptr %buffers)
-  ret void
-}
-
-define internal void @callback(ptr %state) {
-entry:
-  %alias = bitcast ptr %state to ptr
-  %table = load ptr, ptr %alias, align 8
-  %slot = getelementptr inbounds ptr addrspace(1), ptr %table, i64 1
-  %slot_alias = bitcast ptr %slot to ptr
-  %buffer = load ptr addrspace(1), ptr %slot_alias, align 8
-  store i32 7, ptr addrspace(1) %buffer, align 4
-  ret void
-}
-
-!air.kernel = !{!0}
-!0 = !{ptr @k, !1, !2}
-!1 = !{}
-!2 = !{!3}
-!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, ptr addrspace(2) @next_buffer, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"array_ref<void>", !"air.arg_name", !"buffers"}
-"#;
-    let parsed = crate::native::ir::LlModule::parse(ll).expect("parse callback table cursor");
-    assert!(
-        crate::native::emit_tiers::requires_device_address_model(&parsed),
-        "a generic callback cursor over device-pointer elements requires physical addresses"
+fn native_generic_callback_table_cursor_rejects_mutable_slots() {
+    let ll = CALLBACK_TABLE.replace(
+        "store i32 7, ptr addrspace(1) %buffer, align 4",
+        "store i32 7, ptr addrspace(1) %buffer, align 4\n  store ptr addrspace(1) %buffer, ptr %slot_alias, align 8",
     );
+    assert_ne!(ll, CALLBACK_TABLE);
     let tmp = std::env::temp_dir().join(format!(
-        "metal2vulkan_native_generic_callback_table_cursor_{}",
+        "metal2vulkan_native_mutable_callback_cursor_{}",
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let error = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp)
-        .err()
-        .unwrap_or_else(|| {
-            panic!(
-                "the store through the placeholder cannot be emitted, so this must not translate"
-            )
-        });
-    assert!(
-        error.contains("addresses nothing"),
-        "the refusal must name the placeholder that swallowed the store: {error}"
-    );
+    let err = crate::translate_sanitized_native(&ll, Stage::Kernel, &tmp)
+        .expect_err("writes into the table must disqualify the generic cursor");
+    assert!(err.contains("addresses nothing"), "unexpected refusal: {err}");
     let _ = std::fs::remove_dir_all(tmp);
 }
 
 #[test]
-#[ignore = "known defect: the device-address store is refused, not kept; see the doc comment"]
 fn native_generic_callback_table_cursor_keeps_its_store() {
-    let ll = r#"
-target triple = "spirv-unknown-vulkan1.2"
-@next_buffer = internal addrspace(2) global i32 1
-
-define void @k(ptr %buffers) {
-entry:
-  call void @callback(ptr %buffers)
-  ret void
-}
-
-define internal void @callback(ptr %state) {
-entry:
-  %alias = bitcast ptr %state to ptr
-  %table = load ptr, ptr %alias, align 8
-  %slot = getelementptr inbounds ptr addrspace(1), ptr %table, i64 1
-  %slot_alias = bitcast ptr %slot to ptr
-  %buffer = load ptr addrspace(1), ptr %slot_alias, align 8
-  store i32 7, ptr addrspace(1) %buffer, align 4
-  ret void
-}
-
-!air.kernel = !{!0}
-!0 = !{ptr @k, !1, !2}
-!1 = !{}
-!2 = !{!3}
-!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, ptr addrspace(2) @next_buffer, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"array_ref<void>", !"air.arg_name", !"buffers"}
-"#;
+    let parsed = crate::native::ir::LlModule::parse(CALLBACK_TABLE).expect("parse callback");
+    assert!(crate::native::emit_tiers::requires_device_address_model(&parsed));
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_native_callback_table_cursor_store_{}",
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp)
-        .unwrap_or_else(|error| panic!("the translation is refused rather than emitted: {error}"));
+    let spv = crate::translate_sanitized_native(CALLBACK_TABLE, Stage::Kernel, &tmp)
+        .expect("a read-only cursor must reach the device buffer in the second slot");
     let asm = disassemble(&spv).expect("disassemble");
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    let module = load_bytes(&spv).expect("load callback module");
+    let mut physical = HashSet::<Word>::default();
+    let mut sevens = HashSet::<Word>::default();
+    for inst in &module.types_global_values {
+        match (inst.class.opcode, inst.result_id, inst.operands.first()) {
+            (Op::TypePointer, Some(id), Some(Operand::StorageClass(StorageClass::PhysicalStorageBuffer))) => {
+                physical.insert(id);
+            }
+            (Op::Constant, Some(id), Some(Operand::LiteralBit32(7))) => {
+                sevens.insert(id);
+            }
+            _ => {}
+        }
+    }
+    let targets = module.all_inst_iter().filter_map(|inst| {
+        (inst.class.opcode == Op::ConvertUToPtr && physical.contains(&inst.result_type?))
+            .then_some(inst.result_id?)
+    }).collect::<HashSet<_>>();
+    let writes = module.all_inst_iter().filter(|inst| {
+        inst.class.opcode == Op::Store && matches!(
+            inst.operands.as_slice(),
+            [Operand::IdRef(dest), Operand::IdRef(value), ..]
+                if targets.contains(dest) && sevens.contains(value)
+        )
+    }).count();
+    assert_eq!(writes, 1, "expected one physical write of 7:\n{asm}");
     let _ = std::fs::remove_dir_all(tmp);
-    assert!(
-        asm.contains("OpStore"),
-        "the AIR stores 7 through the device pointer it loads from the table, so the module must \
-         contain a store; it contains none:\n{asm}"
-    );
 }
 
 #[test]

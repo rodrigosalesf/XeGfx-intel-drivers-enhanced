@@ -2212,7 +2212,16 @@ impl Emitter {
                     return Ok(());
                 }
                 if self.bda_device_pointers && !self.opaque_resource_pointers.contains(&name) {
-                    if let LlType::Ptr(1 | 2) = result_ty {
+                    // A generic callback can read the cursor of a device pointer
+                    // table through a raw buffer parameter. Use the same read-only
+                    // table proof as local fields. Load the 64-bit address stored
+                    // at this offset before applying the slot GEP to the table.
+                    let cursor = matches!(result_ty, LlType::Ptr(0))
+                        && self.bda_pointer_tables.contains(&name)
+                        && self.raw_buffer_params.contains(&raw.root)
+                        && raw.device_addr_base.is_some()
+                        && !raw.unmodelable;
+                    if matches!(result_ty, LlType::Ptr(1 | 2)) || cursor {
                         let addr = self.result_id(&bda_address_name(&name), &LlType::Int(64))?;
                         self.emit_raw_load(addr, &LlType::Int(64), &raw, load.align, instructions)?;
                         self.bda_address_values.insert(addr);
