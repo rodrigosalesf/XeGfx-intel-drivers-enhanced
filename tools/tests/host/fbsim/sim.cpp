@@ -207,6 +207,8 @@ static void boot() {
         if (opt["wire"]==9) ++v[26];
     }
     fb = new XeGfxIntelFramebuffer; fb->gop = IODeviceMemory::withRange(gop->pa, bytes);
+    if (opt["vlab"]==1) fb->setProperty("XeGfxVBlankLab",kOSBooleanTrue);
+    if (opt["vlab"]==2) fb->setProperty("XeGfxVBlankLab","true");
     if (opt["lab"]==1) fb->setProperty("XeGfxHDMILab",kOSBooleanTrue);
     if (opt["lab"]==2) fb->setProperty("XeGfxHDMILab","true"); // no coercion
     fb->pix.activeWidth = M->w; fb->pix.activeHeight = M->h; fb->pix.bytesPerRow = M->w * 4; fb->pix.bitsPerPixel = 32; fb->pix.bitsPerComponent = 8; fb->pix.componentCount = 3; fb->pix.pixelType = kIORGBDirectPixels;

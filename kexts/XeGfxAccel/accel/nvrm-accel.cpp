@@ -2093,24 +2093,42 @@ SYSCTL_QUAD(_debug, OID_AUTO, xeaccel_panel_latemap, CTLFLAG_RD | CTLFLAG_LOCKED
 SYSCTL_QUAD(_debug, OID_AUTO, xeaccel_panel_mapfailed, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXeMapFailed,
             "deferred CPU source mappings that failed");
 
-static void nvXePanelOptions()
+// This switch samples the wait policy only once per presentation. Returning
+// to the firmware plane still observes every outstanding surface lease.
+static int gXeUseVblank60 = 1;
+static int nvXeVBlankSwitch SYSCTL_HANDLER_ARGS
+{
+    int v = __atomic_load_n(&gXeUseVblank60, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v != 0 && v != 1) return EINVAL;
+    __atomic_store_n(&gXeUseVblank60, v, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, xeaccel_vblank_lab, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            0, 0, nvXeVBlankSwitch, "I", "Panel wait for subsequent frames: 1 VBlank, 0 legacy polling");
+
+static bool nvXePanelOptions()
 {
     int flag = 0;
     const bool trace = PE_parse_boot_argn("-xegfx_present_trace", &flag, sizeof flag);
     const bool lazy = PE_parse_boot_argn("-xegfx_lazy_map", &flag, sizeof flag);
-    if ((!trace && !lazy) || gXeHdmiMirror || !NVAccel::gAccel) return;
+    if (gXeHdmiMirror || !NVAccel::gAccel) return false;
+    const bool lab = NVAccel::gAccel->getProperty("XeGfxVBlankLab") == kOSBooleanTrue;
+    if (!lab && !trace && !lazy) return false;
     auto *pci = NVAccel::gAccel->fPCI;
     if (!pci || !XifbBoard::pace60(pci->configRead16(0), pci->configRead16(2),
-                                   pci->configRead16(0x2c), pci->configRead16(0x2e))) return;
+                                   pci->configRead16(0x2c), pci->configRead16(0x2e))) return false;
     if (lazy) {
         gXeLazyMap = true;
         sysctl_register_oid(&sysctl__debug_xeaccel_panel_nomap);
         sysctl_register_oid(&sysctl__debug_xeaccel_panel_latemap);
         sysctl_register_oid(&sysctl__debug_xeaccel_panel_mapfailed);
     }
-    if (!trace) return;
+    if (!trace && !lab) return false;
     gXeTimeLock = IOLockAlloc();
     if (gXeTimeLock) sysctl_register_oid(&sysctl__debug_xeaccel_panel60);
+    return lab && gXeTimeLock;
 }
 
 // Held for the resident lifetime like the framebuffer mode selector.
@@ -2121,10 +2139,11 @@ static bool nvXeFlipHome(IOService *fb);
 static int gIopXeFlip = 1;   // on by default since 032xeflip passed (19/12); boot-arg -xegfxnoflip starts with it off
 static void nvXeVblSysctls(void)
 {
-    nvXePanelOptions();
+    const bool lab = nvXePanelOptions();
     int tune = 0;
-    if (!gXeWaitPlane60 && PE_parse_boot_argn("-xegfx_vsync_tune", &tune, sizeof tune))
+    if (!gXeWaitPlane60 && (lab || PE_parse_boot_argn("-xegfx_vsync_tune", &tune, sizeof tune)))
         gXeWaitPlane60 = OSSymbol::withCStringNoCopy("xgWaitPlane60");
+    if (lab && gXeWaitPlane60) sysctl_register_oid(&sysctl__debug_xeaccel_vblank_lab);
     { int v = 0; if (PE_parse_boot_argn("xegfxflippause", &v, sizeof v)) gXeFlipPauseOn = v != 0; }
     sysctl_register_oid(&sysctl__debug_xeaccel_iop_xe_flip_pause); sysctl_register_oid(&sysctl__debug_xeaccel_iop_xe_flip_pauses); sysctl_register_oid(&sysctl__debug_xeaccel_iop_xe_flip_pause_late);
     { int off = 0; if (PE_parse_boot_argn("-xegfxnoflip", &off, sizeof off)) { gIopXeFlip = 0; ALOG("iop: -xegfxnoflip: Intel panel frames are copied"); } }
@@ -2652,7 +2671,8 @@ static int nvXeFlipFrame(XePanelTime::Span *span)
     uint32_t status = XifbPacing::Declined;
     // The plane is already armed once. No second arm and no early
     // transaction interrupt, even when the client is one refresh late.
-    if (gXeWaitPlane60 && !x && gXeSwap.head == 4 && lines == h &&
+    if (gXeWaitPlane60 && __atomic_load_n(&gXeUseVblank60, __ATOMIC_ACQUIRE) &&
+        !x && gXeSwap.head == 4 && lines == h &&
         w == XifbPacing::NativeW && h == XifbPacing::NativeH &&
         XifbPacing::dataMapping(XifbPacing::Layout::Linear, gXeFlipC[k].off, pitch,
                                 gXeFlipC[k].md->getLength())) {

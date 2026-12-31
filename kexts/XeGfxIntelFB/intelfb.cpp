@@ -3335,7 +3335,8 @@ public:
         if (IOPCIDevice *d = OSDynamicCast(IOPCIDevice, provider)) {
             fVendor = d->configRead16(kIOPCIConfigVendorID);
             fDevice = d->configRead16(kIOPCIConfigDeviceID);
-            fPace60 = visualArg("-xegfx_vsync_tune") &&
+            fPace60 = (visualArg("-xegfx_vsync_tune") ||
+                       getProperty("XeGfxVBlankLab") == kOSBooleanTrue) &&
                       XifbBoard::pace60(fVendor, fDevice, d->configRead16(0x2c), d->configRead16(0x2e));
             int experimental=0;
             const bool wired=XifbBoard::ddc(fVendor,fDevice,d->configRead16(0x2c),d->configRead16(0x2e));

@@ -52,6 +52,7 @@ static SInt64 gCntXeSwap, gCntXeSwapLost, gXeTimeDrops;
 static XePanelTime::Ledger gXeTimes = {};
 static IOLock *gXeTimeLock, *gXeSwapLock;
 static const OSSymbol *gXeWaitPlane60;
+static int gXeUseVblank60=1;
 static struct {
     NVDisplayPipe *pipe; IOService *fb; IOSurface *s; const unsigned *src;
     unsigned w,h,pitch,head; uint64_t t0; int busy; thread_call_t call; unsigned turn;
@@ -162,6 +163,11 @@ static void exercise() {
     if (polls!=1 || gXeTimes.live!=4 || gXeTimes.intervals!=2) fault("legacy fallback or broken time span");
     gXeWaitPlane60->release();
     gXeWaitPlane60=OSSymbol::withCStringNoCopy("xgWaitPlane60");
+    step("one legacy frame, then re-enable only the wait policy");
+    __atomic_store_n(&gXeUseVblank60, 0, __ATOMIC_RELEASE);
+    submit(1,true);
+    if (polls!=2 || copies!=1) fault("legacy wait was not selected");
+    __atomic_store_n(&gXeUseVblank60, 1, __ATOMIC_RELEASE);
     step("600 swaps under changing arrival phase");
     const auto first=hw().frames;
     const auto gaps=gXeTimes.longGap;
@@ -172,7 +178,7 @@ static void exercise() {
         submit((i/3u)&1u,true);   // same address on two out of three swaps
     }
     if (hw().frames-first!=600 || gXeTimes.longGap!=gaps || gXeTimes.intervals-intervals!=600 ||
-        gCntXeNoCpuMap-direct!=600 || mappings!=3 || copies!=1 || polls!=1)
+        gCntXeNoCpuMap-direct!=600 || mappings!=3 || copies!=1 || polls!=2)
         fault(str("600 swaps missed budget: %u refreshes, %llu gaps",hw().frames-first,
                   (unsigned long long)(gXeTimes.longGap-gaps)));
     gXeWaitPlane60->release();

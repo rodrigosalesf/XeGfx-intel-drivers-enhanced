@@ -66,6 +66,13 @@ wait
 # The real platform function at the negotiated mode and under IRQ loss.
 one acer46a3 worker60 -xegfx_vsync_tune +acer=1 & N=$((N + 1))
 one acer46a3 pace60 -xegfx_vsync_tune +acer=1 & N=$((N + 1))
+one acer46a3 pace60 +vlab=1 +acer=1 & N=$((N + 1))
+one acer46a3 worker60 +vlab=1 +acer=1 & N=$((N + 1))
+one acer46a3 pace60 +vlab=2 +acer=1 +decline=1 & N=$((N + 1))
+one acer46a3 pace60 +vlab=1 +acer=3 +decline=1 & N=$((N + 1))
+one acer46a3 pace60 +vlab=1 +acer=1 +corrupt=1 +decline=1 & N=$((N + 1))
+one acer46a3 pace60 +vlab=1 +acer=1 -xeintelfbnovbl +decline=1 & N=$((N + 1))
+wait
 for a in "+acer=1" "+acer=1 -xegfx_vsync_tune +corrupt=1" "+acer=3 -xegfx_vsync_tune" "+acer=1 -xegfx_vsync_tune -xeintelfbnovbl"; do
     one acer46a3 pace60 +decline=1 $a & N=$((N + 1))
 done; wait
