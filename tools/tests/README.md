@@ -141,6 +141,16 @@ limit is per decoder. The reported allocation sizes do not measure total
 wired memory or process footprint. The client retains all twelve pictures
 until it finishes decoding, regardless of decoder cache eviction.
 
+The GPU job `gpu_video_import` uses `--gpu --deps DIR` or `--gpu --vk-include DIR`.
+It links the production XeHost importer into a test client and loads the
+installed Intel Vulkan driver. It checks twelve distinct Mach wrappers of one
+two-plane CoreVideo allocation per format (420v and x420), with a single
+retained Vulkan buffer per mapping. A transfer on the GPU writes new data on
+both planes before each readback through the original surface. Padding rows
+must remain intact. These fixtures require the same mapped addresses and
+distinct wrapper references. They measure cache entries and charges, not
+physical RAM saved. This job does not select a VideoToolbox dylib.
+
 ### VideoToolbox to Metal
 
 Run `--gpu --provider FILE --translator FILE --video-bin DIR --only gpu_video_metal --require gpu_video_metal`

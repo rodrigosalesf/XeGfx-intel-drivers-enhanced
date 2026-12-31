@@ -69,12 +69,27 @@ void xehost_close(XeHost *h)
     memset(h,0,sizeof *h);
 }
 
+static bool same_surface(const void *held, const void *current)
+{
+    if (held == current) return true;
+    // Mach can deliver a different wrapper for the same IOSurface. The
+    // entry holds a reference until drop(), so its ID cannot be recycled.
+    const IOSurfaceID id = IOSurfaceGetID((IOSurfaceRef)current);
+    return id && IOSurfaceGetID((IOSurfaceRef)held) == id;
+}
+
 static VkBuffer import(XeHost *h, uint8_t *base, size_t size, size_t capacity)
 {
     int s=-1;
     for (int i = 0; i < XEHOST_MAX; i++) {
-        if (h->e[i].surf == xehost_surface && h->e[i].base == base && h->e[i].size == size) { h->e[i].used = ++h->tick; return h->e[i].buf; }
-        if (!h->e[i].surf) s=i;
+        if (!h->e[i].surf) { s=i; continue; }
+        // A host import belongs to an exact virtual range. Even equal IDs
+        // cannot justify reusing a buffer mapped at a different address.
+        if (h->e[i].base == base && h->e[i].size == size && h->e[i].charge == capacity &&
+            same_surface(h->e[i].surf, xehost_surface)) {
+            h->e[i].used = ++h->tick;
+            return h->e[i].buf;
+        }
     }
     VkMemoryHostPointerPropertiesEXT hp = { VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
     const VkExternalMemoryHandleTypeFlagBits ht = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;

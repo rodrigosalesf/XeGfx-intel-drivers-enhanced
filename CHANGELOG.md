@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Reuse the video decoder's direct import when distinct Mach wrappers
+  refer to the same live IOSurface at the same address and extent. Refresh
+  its eviction order without charging the allocation more than once.
 - Let offscreen Metal tests verify the deployed plugin and translator in
   place. Check the bundle signature, file hashes and translator path and
   UUID without modifying the installed files.

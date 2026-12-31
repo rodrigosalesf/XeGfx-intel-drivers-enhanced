@@ -129,6 +129,13 @@ def jobs(a, out):
     yield Job('gpu_caps', 'gpu', [('compile', ['clang', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
               '-Wno-missing-field-initializers', '-I' + str(a.vk_include), 'tools/tests/gpu/vk_features.c', '-o', probe]),
               ('probe', [probe])], ('gpu', 'vk_include'))
+    importer = out / 'gpu_video_import/client'
+    yield Job('gpu_video_import', 'gpu', [('compile', [
+        'clang', '-std=gnu11', '-O1', '-fobjc-arc', '-Wall', '-Wextra', '-Werror',
+        '-Wno-missing-field-initializers', '-I.', '-I' + str(a.vk_include),
+        'tools/tests/gpu/video_import.m', 'video/src/xehost.c', '-framework', 'Foundation',
+        '-framework', 'CoreVideo', '-framework', 'CoreFoundation', '-framework', 'IOSurface',
+        '-o', importer]), ('readback', [importer])], ('gpu', 'vk_include'))
     require = ('gpu', 'provider', 'translator')
     yield Job('gpu_archive', 'gpu', [('roundtrip', python + ['tools/tests/gpu/archive.py',
               '--provider', a.provider, '--translator', a.translator, '--output', out / 'gpu_archive/run'])], require)

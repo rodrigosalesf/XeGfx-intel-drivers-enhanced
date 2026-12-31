@@ -16,6 +16,7 @@ static struct Surface {
     _Alignas(4096) uint8_t backing[16384];
     uint8_t *start;
     size_t size;
+    uint32_t id;
     int refs;
 } surfaces[33];
 static struct {
@@ -39,6 +40,7 @@ static void drop_ref(const void *p) {
 #define CFRetain hold
 #define CFRelease drop_ref
 #define IOSurfaceGetBaseAddress(s) (surf(s)->start)
+#define IOSurfaceGetID(s) (surf(s)->id)
 #define IOSurfaceGetAllocSize(s) (surf(s)->size)
 #include "video/src/xehost.c"
 
@@ -80,6 +82,7 @@ static XeHost fixture(void) {
     for (unsigned i=0; i<33; i++) {
         assert(!surfaces[i].refs);
         surfaces[i].start=surfaces[i].backing;
+        surfaces[i].id=i+1;
         surfaces[i].size=8192;
     }
     xehost_surface=&surfaces[0];
@@ -184,6 +187,48 @@ static VkBuffer frame(XeHost *h, unsigned index, VkBufferImageCopy c[2]) {
     return xehost_target(h,s->start,256,s->start+4096,512,2,4,65,15,2,c);
 }
 
+static void wrappers(void) {
+    XeHost h=fixture();
+    VkBufferImageCopy c[2]={0};
+    VkBuffer original=frame(&h,0,c);
+    surfaces[1].id=surfaces[0].id;
+    surfaces[1].start=surfaces[0].start;
+    verify("distinct wrapper, same retained mapping",original && frame(&h,1,c)==original &&
+           t.imports==1 && t.live==1 && h.cachedBytes==8192 && surfaces[0].refs==1 && !surfaces[1].refs);
+    surfaces[2].id=surfaces[0].id;
+    verify("same ID, different mapping",frame(&h,2,c)!=original && surfaces[2].refs==1);
+    surfaces[3].start=surfaces[0].start;
+    verify("same mapping, different ID",frame(&h,3,c)!=original && surfaces[3].refs==1);
+    surfaces[4].start=surfaces[0].start;
+    surfaces[4].id=surfaces[0].id;
+    surfaces[4].size=12288;
+    verify("different allocation charge",frame(&h,4,c)!=original && surfaces[4].refs==1);
+    // The same backing may be imported for a smaller visible region.
+    // Keep a short import separate from a longer one at the same base.
+    xehost_surface=&surfaces[0];
+    VkBuffer shorter=xehost_target(&h,surfaces[0].start,64,surfaces[0].start+1024,64,0,0,32,8,1,c);
+    verify("same ID and base, different span",shorter && shorter!=original &&
+           surfaces[0].refs==2 && frame(&h,0,c)==original);
+    finish(&h);
+
+    h=fixture();
+    surfaces[0].id=surfaces[1].id=0;
+    surfaces[1].start=surfaces[0].start;
+    original=frame(&h,0,c);
+    verify("unknown IDs cannot merge wrappers",original && frame(&h,1,c)!=original && t.live==2);
+    verify("exact live wrapper still hits",frame(&h,0,c)==original && t.live==2);
+    finish(&h);
+
+    h=fixture();
+    for (unsigned i=0;i<XEHOST_MAX;++i) assert(frame(&h,i,c));
+    surfaces[25].start=surfaces[0].start;
+    surfaces[25].id=surfaces[0].id;
+    assert(frame(&h,25,c) && frame(&h,24,c));
+    verify("wrapper refreshes LRU without retaining a second object",
+           t.imports==XEHOST_MAX+1 && surfaces[0].refs==1 && !surfaces[1].refs && !surfaces[25].refs);
+    finish(&h);
+}
+
 static void budget(void) {
     // The import is small but retaining the surface keeps its *whole*
     // allocation live. Reserve virtual address space only. No GPU touches it.
@@ -239,6 +284,7 @@ int main(void) {
     invalid_cases();
     import_failures();
     lifetime();
+    wrappers();
     budget();
     verify("acquiring or evicting a target is not a completed copy",xehost_copies==0);
     for (uint32_t i=0;i<_dyld_image_count();i++) {
