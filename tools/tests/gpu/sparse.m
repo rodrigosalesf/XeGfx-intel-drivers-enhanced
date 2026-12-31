@@ -125,6 +125,69 @@ static BOOL arrays(id<MTLDevice> d,id<MTLCommandQueue> q,id<MTLHeap> h,MTLSize t
     return !failed;
 }
 
+// The private list has a nonzero byte offset. Its count and all entries are
+// produced by the GPU in the same command buffer as their first use.
+static BOOL private_list(id<MTLDevice> d,id<MTLCommandQueue> q,id<MTLTexture> t,id<MTLHeap> h,NSUInteger page) {
+    struct { uint32_t n; MTLMapIndirectArguments a[3]; } data={
+        3,{{1,0,0,1,1,1,0,0},{0,0,0,1,1,1,0,0},{1,0,0,1,1,1,0,0}}
+    };
+    const NSUInteger offset=4;
+    id<MTLBuffer> from=[d newBufferWithBytes:&data length:sizeof data options:MTLResourceStorageModeShared];
+    id<MTLBuffer> to=[d newBufferWithLength:offset+sizeof data options:MTLResourceStorageModePrivate];
+    if (!from || !to || to.storageMode!=MTLStorageModePrivate) return NO;
+    id<MTLCommandBuffer> cb=[q commandBuffer];
+    id<MTLBlitCommandEncoder> b=[cb blitCommandEncoder];
+    [b copyFromBuffer:from sourceOffset:0 toBuffer:to destinationOffset:offset size:sizeof data];
+    [b endEncoding];
+    id<MTLResourceStateCommandEncoder> e=[cb resourceStateCommandEncoder];
+    [e updateTextureMapping:t mode:MTLSparseTextureMappingModeMap indirectBuffer:to indirectBufferOffset:offset];
+    [e endEncoding];
+    check(finish(cb) && h.usedSize==2*page,"private GPU list at offset, duplicate tile charged once");
+    if (failed) return NO;
+    MTLSize sz=[d sparseTileSizeWithTextureType:MTLTextureType2D pixelFormat:t.pixelFormat sampleCount:1];
+    MTLRegion left=MTLRegionMake2D(0,0,sz.width,sz.height);
+    MTLRegion right=MTLRegionMake2D(sz.width,0,sz.width,sz.height);
+    check(transfer(d,q,t,left,29) && transfer(d,q,t,right,92) &&
+          transfer_at(d,q,t,left,29,0,0,NO),"private mappings address independent pages");
+    cb=[q commandBuffer];
+    e=[cb resourceStateCommandEncoder];
+    [e updateTextureMapping:t mode:MTLSparseTextureMappingModeUnmap indirectBuffer:to indirectBufferOffset:offset];
+    [e endEncoding];
+    check(finish(cb) && !h.usedSize,"private list unmaps once per distinct tile");
+    if (failed) return NO;
+    // Keep three valid entries in the buffer but advertise four. Do not issue
+    // any bind when the list itself is truncated.
+    ((uint32_t *)from.contents)[0]=4;
+    cb=[q commandBuffer];
+    b=[cb blitCommandEncoder];
+    [b copyFromBuffer:from sourceOffset:0 toBuffer:to destinationOffset:offset size:4];
+    [b endEncoding];
+    e=[cb resourceStateCommandEncoder];
+    [e updateTextureMapping:t mode:MTLSparseTextureMappingModeMap indirectBuffer:to indirectBufferOffset:offset];
+    [e endEncoding];
+    check(!finish(cb) && cb.status==MTLCommandBufferStatusError && cb.error && !h.usedSize,
+          "truncated private list refused before mapping");
+    if (failed) return NO;
+    const uint32_t count=4097;
+    const NSUInteger bytes=4+count*sizeof(MTLMapIndirectArguments);
+    from=[d newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    to=[d newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    if (!from.contents || !to) return NO;
+    memcpy(from.contents,&count,4);
+    MTLMapIndirectArguments *items=(MTLMapIndirectArguments *)((uint8_t *)from.contents+4);
+    for (uint32_t i=0;i<count;++i) items[i]=data.a[i==count-1];
+    cb=[q commandBuffer];
+    b=[cb blitCommandEncoder];
+    [b copyFromBuffer:from sourceOffset:0 toBuffer:to destinationOffset:0 size:bytes];
+    [b endEncoding];
+    e=[cb resourceStateCommandEncoder];
+    [e updateTextureMapping:t mode:MTLSparseTextureMappingModeMap indirectBuffer:to indirectBufferOffset:0];
+    [e endEncoding];
+    check(finish(cb) && h.usedSize==2*page && update(q,t,MTLRegionMake2D(0,0,2,1),MTLSparseTextureMappingModeUnmap)
+          && !h.usedSize,"private list crosses the 4096-entry staging boundary");
+    return !failed;
+}
+
 static BOOL ordering(id<MTLDevice> d,id<MTLCommandQueue> q,id<MTLTexture> t,id<MTLHeap> h,NSUInteger page) {
     const MTLRegion tile=MTLRegionMake2D(1,0,1,1);
     @autoreleasepool {
@@ -188,6 +251,35 @@ static BOOL ordering(id<MTLDevice> d,id<MTLCommandQueue> q,id<MTLTexture> t,id<M
     [e endEncoding];
     check(!finish(cb) && cb.status==MTLCommandBufferStatusError && cb.error && !h.usedSize,
           "over-budget region reports failure without partial binding");
+
+    // Intersecting rectangles may not produce overlapping binds in Vulkan.
+    MTLRegion overlap[]={MTLRegionMake2D(0,0,2,1),MTLRegionMake2D(1,0,2,1)};
+    NSUInteger same[]={0,0};
+    for (unsigned bind=0;bind<2;++bind) {
+        cb=[q commandBuffer];
+        e=[cb resourceStateCommandEncoder];
+        [e updateTextureMappings:t mode:bind ? MTLSparseTextureMappingModeUnmap : MTLSparseTextureMappingModeMap
+                         regions:overlap mipLevels:same slices:same numRegions:2];
+        [e endEncoding];
+        check(finish(cb) && h.usedSize==(bind ? 0 : 3*page),"overlapping rectangles count each clipped tile once");
+        if (failed) return NO;
+    }
+
+    // On refusal, earlier valid regions stay bound and the suffix is skipped.
+    // One rectangle spans two tiles. The second would exceed the four-page heap.
+    MTLRegion prefix[3]={MTLRegionMake2D(0,0,2,1),MTLRegionMake2D(0,1,3,1),MTLRegionMake2D(2,0,1,1)};
+    NSUInteger zeros[3]={0};
+    for (int invalid=0;invalid<2;invalid++) {
+        if (invalid) prefix[1].origin.y=2;
+        cb=[q commandBuffer];
+        e=[cb resourceStateCommandEncoder];
+        [e updateTextureMappings:t mode:MTLSparseTextureMappingModeMap regions:prefix mipLevels:zeros slices:zeros numRegions:3];
+        [e endEncoding];
+        check(!finish(cb) && cb.status==MTLCommandBufferStatusError && cb.error && h.usedSize==2*page &&
+              update(q,t,prefix[0],MTLSparseTextureMappingModeUnmap) && !h.usedSize,
+              invalid ? "invalid region preserves only valid prefix" : "over-budget batch preserves only valid prefix");
+        if (failed) return NO;
+    }
 
     MTLRegion regions[2]={tile,MTLRegionMake2D(2,1,1,1)};
     NSUInteger levels[2]={0,0}, slices[2]={0,0};
@@ -259,6 +351,7 @@ int main(int argc,char **argv) { @autoreleasepool {
     if (!t || !t.firstMipmapInTail || h.usedSize) return problem("sparse texture without tail",nil);
     check(t.isSparse && t.heap==h,"texture identifies its backing heap");
     id<MTLCommandQueue> q=[d newCommandQueue];
+    if (!private_list(d,q,t,h,page)) return 1;
     if (!ordering(d,q,t,h,page)) return 1;
     MTLRegion r=MTLRegionMake2D(1,0,1,1);
     if (!update(q,t,r,MTLSparseTextureMappingModeMap) || h.usedSize!=page)

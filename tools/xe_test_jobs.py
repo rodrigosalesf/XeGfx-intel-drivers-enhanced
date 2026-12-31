@@ -101,6 +101,7 @@ def jobs(a, out):
         yield Job(name, 'cpu', [('compile', compiler + flags + [source, '-o', binary]),
                                 ('execute', [binary])])
     for name, script in [('runner_contract', 'tools/tests/host/runner_contract.py'),
+                         ('stream_evidence', 'tools/tests/host/stream_check.py'),
                          ('web_evidence', 'tools/tests/host/web_scene.py'),
                          ('player_evidence', 'tools/tests/host/player.py'),
                          ('video_hdr', 'tools/tests/host/video_hdr.py'),
@@ -164,7 +165,7 @@ def jobs(a, out):
     yield Job('gpu_archive_abi', 'gpu', [('roundtrip', python + ['tools/tests/gpu/archive.py',
               '--check-abi', '--provider', a.provider, '--translator', a.translator,
               '--output', out / 'gpu_archive_abi/run'])], require)
-    for suite in ('events', 'residency', 'surface', 'air', 'icb', 'sparse'):
+    for suite in ('events', 'residency', 'surface', 'air', 'icb', 'sparse', 'stream'):
         name = 'gpu_' + suite
         yield Job(name, 'gpu', [('client', python + ['tools/tests/gpu/metal.py',
                   '--suite', suite, '--provider', a.provider, '--translator', a.translator,

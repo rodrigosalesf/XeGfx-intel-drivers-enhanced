@@ -4,6 +4,8 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Batch sparse Metal texture updates and read private mapping lists after
+  GPU writes. Check scrolling pixels and timing in an offscreen client.
 - Map packed mip levels on demand for each layer of an experimental
   sparse Metal texture. Account for each resident tail in the heap.
 - Check WebGL 2 and Canvas 2D in installed WebKit and Chrome with a local

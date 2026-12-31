@@ -462,4 +462,7 @@ typedef int (^NVMTLSparseUpdate)(void);
 }
 @end
 id nvmtl_sparse_heap_texture(NVMTLHeap *heap, MTLTextureDescriptor *d);
-int nvmtl_sparse_update(id<MTLTexture> tex, MTLSparseTextureMappingMode mode, MTLRegion region, NSUInteger mip, NSUInteger slice);
+typedef struct { MTLRegion region; NSUInteger mip, slice; } NVMTLSparseRequest;
+enum { NVMTLSparseBatchLimit = 4096 };
+int nvmtl_sparse_update_regions(id<MTLTexture> tex, MTLSparseTextureMappingMode mode,
+                                const NVMTLSparseRequest *requests, NSUInteger count);

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """Run an offscreen Metal contract using two explicitly selected, signed images."""
 import argparse
+import json
 from hashlib import sha256
 from pathlib import Path
 import subprocess
@@ -18,7 +19,7 @@ def main():
     cli.add_argument('--provider', type=Path, required=True)
     cli.add_argument('--translator', type=Path, required=True)
     cli.add_argument('--output', type=Path, required=True)
-    cli.add_argument('--suite', choices=['events', 'residency', 'surface', 'air', 'icb', 'sparse'], required=True)
+    cli.add_argument('--suite', choices=['events', 'residency', 'surface', 'air', 'icb', 'sparse', 'stream'], required=True)
     args = cli.parse_args()
     out = args.output.resolve()
     out.mkdir(mode=0o700)
@@ -44,13 +45,25 @@ def main():
                    NVMTL_NO_FAILED_AIR='1', MESA_SHADER_CACHE_DIR=str(home / 'mesa'),
                    CLANG_MODULE_CACHE_PATH=str(home / 'clang'), **options)
         print('RUN', name, flush=True)
-        process = subprocess.run([app, provider], cwd=home, env=env, timeout=60)
+        stream = args.suite == 'stream'
+        process = subprocess.run([app, provider], cwd=home, env=env, timeout=60,
+                                 stdout=subprocess.PIPE if stream else None, text=True)
+        if stream:
+            print(process.stdout, end='', flush=True)
         check_translator(identity, out, log)
         if sha256(provider.read_bytes()).hexdigest() != digest:
             raise ValueError('provider changed during the test')
         if process.returncode:
             raise SystemExit(f'{args.suite}/{name} failed with status {process.returncode}')
+        if stream:
+            from stream_check import summarize
+            summary = summarize(process.stdout)
+            (home / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+            print('summary', json.dumps(summary, sort_keys=True))
 
+    if args.suite == 'stream':
+        run('pan', NVMTL_SPARSE_TEXTURES='1')
+        return
     if args.suite == 'icb':
         from air_check import validate_icb
         run('cpu')

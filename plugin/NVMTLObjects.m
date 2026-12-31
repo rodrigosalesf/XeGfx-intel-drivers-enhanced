@@ -8898,34 +8898,74 @@ static int nvmtl_free_quiet(void) {
 - (void)updateFence:(id<MTLFence>)fence {}
 - (void)waitForFence:(id<MTLFence>)fence {}
 - (void)updateTextureMapping:(id<MTLTexture>)texture mode:(MTLSparseTextureMappingMode)mode region:(MTLRegion)region mipLevel:(NSUInteger)mip slice:(NSUInteger)slice {
+    const NVMTLSparseRequest req={region,mip,slice};
     [self record:^int{
-        return nvmtl_sparse_update(texture, mode, region, mip, slice);
+        return nvmtl_sparse_update_regions(texture,mode,&req,1);
     }];
 }
 - (void)updateTextureMappings:(id<MTLTexture>)texture mode:(MTLSparseTextureMappingMode)mode regions:(const MTLRegion [])regions mipLevels:(const NSUInteger [])mips
                        slices:(const NSUInteger [])slices numRegions:(NSUInteger)n {
-    // Direct inputs belong to the caller. Capture their values now.
-    for (NSUInteger i=0;i<n;++i)
-        [self updateTextureMapping:texture mode:mode region:regions[i] mipLevel:mips[i] slice:slices[i]];
+    // The caller can reuse all input arrays immediately. Keep each captured
+    // chunk alive through submission, even when an earlier event blocks it.
+    if (n && (!regions || !mips || !slices)) {
+        [self record:^int{ return NVMTL_SPARSE_NOT_SUBMITTED; }];
+        return;
+    }
+    for (NSUInteger i=0;i<n;) {
+        const NSUInteger count=MIN(n-i,NVMTLSparseBatchLimit);
+        NSMutableData *storage=[NSMutableData dataWithLength:count*sizeof(NVMTLSparseRequest)];
+        NVMTLSparseRequest *req=storage.mutableBytes;
+        if (!req) { [self record:^int{ return NVMTL_SPARSE_NOT_SUBMITTED; }]; return; }
+        for (NSUInteger j=0;j<count;++j)
+            req[j]=(NVMTLSparseRequest){regions[i+j],mips[i+j],slices[i+j]};
+        [self record:^int{
+            return nvmtl_sparse_update_regions(texture,mode,storage.bytes,count);
+        }];
+        i+=count;
+    }
 }
-// Retain the buffer through submission, then read the count and arguments
-// after the preceding GPU part has completed. Private lists remain unsupported.
+// This executes on the submission worker after prior GPU writers. Stage
+// private arguments with a transfer barrier. Validate the count against
+// the logical buffer length before touching any of the described regions.
 - (void)updateTextureMapping:(id<MTLTexture>)texture mode:(MTLSparseTextureMappingMode)mode
               indirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)off {
     [self record:^int{
-        const uint8_t *p = (const uint8_t *)buffer.contents;
+        if (![(id)buffer isKindOfClass:[NVMTLBuffer class]]) return NVMTL_SPARSE_NOT_SUBMITTED;
+        NVMTLBuffer *ib=(NVMTLBuffer *)buffer;
         const NSUInteger length=buffer.length;
-        if (!p || off>length || length-off<4 || (off&3)) return NVMTL_SPARSE_NOT_SUBMITTED;
+        if (off>length || length-off<4 || (off&3)) return NVMTL_SPARSE_NOT_SUBMITTED;
+        const BOOL stage=buffer.storageMode==MTLStorageModePrivate;
+        const uint8_t *p=stage ? NULL : buffer.contents;
         uint32_t n;
-        memcpy(&n,p+off,4);
+        if (stage) {
+            if (nvmtl_vk_buffer_readback(&ib->_b,off,sizeof n,&n)) return NVMTL_SPARSE_NOT_SUBMITTED;
+        } else {
+            if (!p) return NVMTL_SPARSE_NOT_SUBMITTED;
+            memcpy(&n,p+off,sizeof n);
+        }
         if (n>(length-off-4)/sizeof(MTLMapIndirectArguments)) return NVMTL_SPARSE_NOT_SUBMITTED;
-        for (uint32_t i=0;i<n;i++) {
-            MTLMapIndirectArguments a;
-            memcpy(&a,p+off+4+(size_t)i*sizeof a,sizeof a);
-            const MTLRegion r=MTLRegionMake3D(a.regionOriginX,a.regionOriginY,a.regionOriginZ,
-                                              a.regionSizeWidth,a.regionSizeHeight,a.regionSizeDepth);
-            const int rc=nvmtl_sparse_update(texture,mode,r,a.mipMapLevel,a.sliceId);
-            if (rc!=NVMTL_SPARSE_OK) return rc;
+        for (NSUInteger i=0;i<n;) {
+            @autoreleasepool {
+                const NSUInteger count=MIN(n-i,NVMTLSparseBatchLimit);
+                const NSUInteger at=off+4+i*sizeof(MTLMapIndirectArguments);
+                const NSUInteger bytes=count*sizeof(MTLMapIndirectArguments);
+                NSMutableData *staged=stage ? [NSMutableData dataWithLength:bytes] : nil;
+                if (stage && nvmtl_vk_buffer_readback(&ib->_b,at,bytes,staged.mutableBytes))
+                    return NVMTL_SPARSE_NOT_SUBMITTED;
+                const uint8_t *args=stage ? staged.bytes : p+at;
+                NSMutableData *storage=[NSMutableData dataWithLength:count*sizeof(NVMTLSparseRequest)];
+                NVMTLSparseRequest *req=storage.mutableBytes;
+                if (!req) return NVMTL_SPARSE_NOT_SUBMITTED;
+                for (NSUInteger j=0;j<count;++j) {
+                    MTLMapIndirectArguments a;
+                    memcpy(&a,args+j*sizeof a,sizeof a);
+                    req[j]=(NVMTLSparseRequest){MTLRegionMake3D(a.regionOriginX,a.regionOriginY,a.regionOriginZ,
+                        a.regionSizeWidth,a.regionSizeHeight,a.regionSizeDepth),a.mipMapLevel,a.sliceId};
+                }
+                const int rc=nvmtl_sparse_update_regions(texture,mode,req,count);
+                if (rc!=NVMTL_SPARSE_OK) return rc;
+                i+=count;
+            }
         }
         return NVMTL_SPARSE_OK;
     }];

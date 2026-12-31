@@ -82,6 +82,24 @@ reads unbound pixels. Mapping the first packed mip maps the tail of
 that slice on demand. Resources which cannot isolate layer residency
 are refused. This does not qualify sparse buffers or Metal 4 queues.
 
+For both direct and indirect lists, regions in the same mode may share a
+[queue bind](https://docs.vulkan.org/refpages/latest/refpages/source/vkQueueBindSparse.html).
+The plugin deduplicates overlapping blocks in a batch and keeps the drain
+before unmapping. Private indirect lists use bounded GPU readback after
+prior writers finish. A truncated list has no effect. After a bad region
+or insufficient pages, completed earlier regions remain mapped.
+
+Run `--require gpu_stream` with the same inputs to time a moving 1024 by
+1024 viewport over a 2048 by 1024 sparse atlas on 128 by 128 RGBA8 tiles.
+Each shift evicts eight tiles and admits eight. The measured interval
+covers resource updates, one 512 KiB upload, Metal compute and both GPU
+completions. Input painting and the comparison of every output pixel
+run outside it. The process CPU clock includes all threads. The client
+checks 12 warmups and reports 96 frames. `stream_evidence` exercises the
+parser. Compare the same workload and translator in alternating processes.
+The 60 Hz threshold counts elapsed intervals over 1/60 s. This offscreen
+test does not measure display delivery or WindowServer frame rate.
+
 The [Metal tail rules](https://developer.apple.com/documentation/metal/assigning-memory-to-sparse-textures)
 and [Vulkan sparse requirements](https://docs.vulkan.org/refpages/latest/refpages/source/VkSparseImageMemoryRequirements.html)
 guide the translation. For the ANV layout see the MIT-licensed reference
