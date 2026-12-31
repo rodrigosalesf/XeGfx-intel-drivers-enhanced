@@ -7,6 +7,7 @@ sed -n '/^\/\* --- the gates --- \*\//,/^\/\* --- the GGTT entries in use --- \*
 grep -q '^xg_gates_open' "$T/gates.inc" || { echo "gates not found"; exit 1; }
 cat > "$T/t.c" <<'C'
 #include <pthread.h>
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -43,7 +44,7 @@ static _Atomic long drains[3];
 #define wake_up_all(q) do { drains[*(q)]++; pthread_mutex_lock(&m); pthread_cond_broadcast(&c[*(q)]); pthread_mutex_unlock(&m); } while (0)
 #define XG_RPM_DOWN (-(1 << 30))
 static atomic_t xg_rpm_users = ATOMIC_INIT(0), xg_exec_in = ATOMIC_INIT(0);
-static int xg_exec_closed; static struct task_struct *xg_pm_owner;
+static int xg_exec_closed; static bool xg_pm_gone; static struct task_struct *xg_pm_owner;
 #include "gates.inc"
 static _Atomic int down, inside, inexec, bad, stop; static _Atomic long refs, tries, no, execs, cycles, busy;
 static void hw(void) { inside++; if (down) bad++; for (volatile int i = 0; i < 60; i++) { } if (down) bad++; inside--; }

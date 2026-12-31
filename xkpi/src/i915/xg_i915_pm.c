@@ -128,8 +128,14 @@ xg_exec_enter(void)
 	int err;
 
 	for (;;) {
-		if (likely(xg_exec_try_enter()))
-			return (0);
+		if (likely(xg_exec_try_enter())) {
+			/* A lost PCI function also wakes the waiters. Do not
+			 * enter i915_gem_do_execbuffer() on that device. */
+			if (likely(!READ_ONCE(xg_pm_gone)))
+				return (0);
+			xg_exec_leave();
+			return (-EIO);
+		}
 		err = wait_event_killable(xg_pm_wq, !READ_ONCE(xg_exec_closed));
 		if (err)
 			return (err);
@@ -480,6 +486,10 @@ xg_pm_alive(struct drm_i915_private *i915)
 	unsigned int i;
 
 	for (i = 0; i < 1500; i++) {
+		/* A delayed worker can oversleep the requested 2-3 ms.
+		 * Keep both the probe count and the original 4.5 s budget. */
+		if (ktime_ms_delta(ktime_get(), t0) >= 4500)
+			break;
 		if (raw_reg_read(regs, GEN11_GFX_MSTR_IRQ) != ~0u) {
 			xg_pm_st.alive_ms = (unsigned int)ktime_ms_delta(ktime_get(), t0);
 			return (true);
@@ -515,7 +525,7 @@ xg_i915_pm_resume(void)
 		printf("xegfx: sleep: the GPU does not answer after the sleep\n");
 		for_each_gt(gt, i915, id)
 			set_bit(I915_WEDGED, &gt->reset.flags);
-		xg_pm_gone = true;
+		WRITE_ONCE(xg_pm_gone, true);
 		xg_pm_st.lost++;
 		err = -ENXIO;
 		goto up;

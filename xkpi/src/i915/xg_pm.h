@@ -12,7 +12,7 @@ bool xg_rpm_try_get(void);	/* the same without waiting: false while the GPU is d
 void xg_rpm_get_held(void);	/* one more for a caller that already holds one */
 void xg_rpm_put(void);
 
-int xg_exec_enter(void);	/* 0, or -ERESTARTSYS if the process is killed while it waits */
+int xg_exec_enter(void);	/* 0, -ERESTARTSYS on interruption, -EIO after device loss */
 void xg_exec_leave(void);
 
 void xg_revive_kick(void);	/* somebody got -EIO from a GPU that i915 gave up on: start it again, from a worker. May sleep */

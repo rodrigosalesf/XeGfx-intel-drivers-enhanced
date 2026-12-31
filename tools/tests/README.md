@@ -1,5 +1,11 @@
 # XeGfx regression runner
 
+The host jobs `xg_pm_down`, `xg_pm_gates` and `xg_pm_up` exercise suspension,
+concurrent admission and wake. The wake test extracts the driver functions
+and injects clock delays, a missing PCI response and partial engine failures
+on two model GTs. It never suspends a Mac. The 4.5 s deadline bounds new
+register probes. It cannot bound the scheduler delay of a sleeping worker.
+
 From the repository root on an Intel Mac with Python 3.9+ and the Apple command
 line tools, start with a short selection. Pick a new path for every run.
 
