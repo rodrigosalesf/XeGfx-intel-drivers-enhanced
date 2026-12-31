@@ -1,5 +1,18 @@
 # XeGfx regression runner
 
+Use `--only display_ids --require display_ids --require xifb_tiles
+--require panel_depth --require visual_reference --require colour_writer
+--require xifb_sim` for the display policy. The ID test compares the
+framebuffer's integrated display 12/13 allowlist with the i915-derived
+inventory in `kexts/NMIntelFB/display_ids.inc` across all 16-bit device
+IDs. DG1 is outside both paths. A78B belongs to display 12 even though
+A7A0 and A7A1 use 13. 7D67 uses its independent display 14 path.
+Panel depth remains readable on an unknown ID. A model-specific profile
+requires the selected rule in `xifb_board.h` and the checks at the call
+site. Panel identity cannot enable experimental DDC. The port also
+requires an exact subsystem match, opt-in and trusted firmware wiring.
+An inventory match or a simulation does not demonstrate a real display.
+
 The jobs `taskq_thread` and `taskq_address` extract the shim's taskqueue
 worker, admission, cancellation and drain functions. A live pthread holds
 one callback while another waits on a pending task. Check cancellation

@@ -2,9 +2,8 @@
 // and output rounding, and the EDID that makes the policy apply. Pure C++: no registers, no locks
 // (tools/test_xifb_visual.cpp runs it on the host).
 //
-// Scope: the Acer Aspire A515-57 (8086:46a3, Display13, eDP) with the Innolux N156HGA-EA3 panel,
-// as qualified in the XeGfx-ADLP-VisualFidelity-Patch research. Every other panel, output or GPU
-// gets no policy: plan() refuses and the pipe keeps what the firmware left in it.
+// The board policy supplies an optional exact panel match. Reading the
+// generic bit depth alone must never qualify a panel for register writes.
 //
 // The register meanings used here are public hardware documentation (Intel display programming
 // reference, PIPE_MISC of displays 12 and 13; the field layout is the same one Linux i915 names
@@ -145,28 +144,45 @@ inline Decoded decodePipeMisc(uint32_t v) {
     return d;
 }
 
-// ---- the panel this policy was qualified on: Innolux N156HGA-EA3 (Acer Aspire A515-57) ----
+// ---- EDID base block and caller-selected policy ----
 struct PanelInfo {
     bool valid = false;        // a 128-byte base block with the EDID header
     bool checksumOk = false;
     bool digital = false;
     uint8_t bpc = 0;           // byte 0x14 bits 6:4: 6, 8, 10, 12, 14, 16; 0 when undefined
     uint8_t interface = 0;     // byte 0x14 bits 3:0: 5 is DisplayPort (eDP included)
-    uint16_t vendor = 0;       // bytes 0x08-0x09 big-endian; 0x0DAE Innolux
-    uint16_t product = 0;      // bytes 0x0A-0x0B little-endian; 0x15F5 CMN15F5
+    uint16_t vendor = 0;       // bytes 0x08-0x09 big-endian
+    uint16_t product = 0;      // bytes 0x0A-0x0B little-endian
     char model[14] = {};       // a display-name descriptor (tag 0xFC or 0xFE), trimmed
-    bool reference = false;    // the exact qualified panel, 6 bpc, DisplayPort, good checksum
+    bool reference = false;    // matches the supplied rule and has a good checksum
 };
 
-// A name descriptor whose first 11 text bytes are exactly `want` and whose last two text bytes
-// are the padding or terminator EDID 1.4 allows after a shorter string.
-inline bool namedModel(const uint8_t *d, const char *want, size_t n) {
-    for (size_t i = 0; i < n; i++) if (d[5 + i] != (uint8_t)want[i]) return false;
-    const uint8_t a = d[5 + n], b = d[5 + n + 1];
-    return (b == 0x20 && (a == 0x0a || a == 0x20)) || (a == 0x20 && b == 0x0a);
+struct PanelRule {
+    uint16_t vendor, product;
+    uint8_t bpc, interface;
+    const char *model;
+};
+
+// EDID 1.4 holds up to 13 bytes of text. Accept space padding with
+// at most one LF, never a prefix, NUL padding or an empty policy.
+inline bool namedModel(const uint8_t *d, const char *want) {
+    if (!want || !want[0]) return false;
+    unsigned n=0;
+    while (n<13 && want[n]) {
+        if (d[5+n]!=(uint8_t)want[n]) return false;
+        ++n;
+    }
+    if (want[n]) return false;
+    bool lf=false;
+    for (;n<13;++n) {
+        const uint8_t c=d[5+n];
+        if (c==0x0a && !lf) lf=true;
+        else if (c!=0x20) return false;
+    }
+    return true;
 }
 
-inline PanelInfo parseEdid(const uint8_t *e, size_t len) {
+inline PanelInfo parseEdid(const uint8_t *e, size_t len, const PanelRule *rule=nullptr) {
     PanelInfo p;
     if (!e || len < 128) return p;
     static const uint8_t hdr[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
@@ -183,12 +199,11 @@ inline PanelInfo parseEdid(const uint8_t *e, size_t len) {
     if (!p.checksumOk || !p.digital || e[18] != 1 || e[19] != 4) return p;
     switch ((in >> 4) & 7u) { case 1: p.bpc = 6; break; case 2: p.bpc = 8; break; case 3: p.bpc = 10; break;
                               case 4: p.bpc = 12; break; case 5: p.bpc = 14; break; case 6: p.bpc = 16; break; default: p.bpc = 0; }
-    static const char want[] = "N156HGA-EA3";   // 11 characters
     bool modelOk = false, named = false;
     for (unsigned o = 54; o <= 108; o += 18) {
         const uint8_t *d = e + o;
         if (d[0] || d[1] || d[2] || d[4] || (d[3] != 0xfc && d[3] != 0xfe)) continue;
-        bool same = namedModel(d, want, sizeof(want) - 1);
+        bool same = rule && namedModel(d,rule->model);
         if (same || !named) {
             unsigned k = 0;
             for (unsigned i = 0; i < 13; i++) { const uint8_t c = d[5 + i]; if (c == 0x0a || c == 0x20 || c == 0x00) break; p.model[k++] = (char)c; }
@@ -197,8 +212,9 @@ inline PanelInfo parseEdid(const uint8_t *e, size_t len) {
         }
         if (same) modelOk = true;
     }
-    p.reference = len == 128 && !e[126] && p.vendor == 0x0dae && p.product == 0x15f5 &&
-                  p.bpc == 6 && p.digital && p.interface == 5 && modelOk;
+    p.reference = rule && modelOk && len == 128 && !e[126] && p.vendor == rule->vendor &&
+                  p.product == rule->product && p.bpc && p.bpc == rule->bpc && p.digital &&
+                  p.interface == rule->interface;
     return p;
 }
 

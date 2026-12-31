@@ -33,6 +33,7 @@ HDMI_CASES = {
     'adlp': 'HDMI ADL-P:',
 }
 HOST = {
+    'display_ids': 'tools/tests/host/display_ids.cpp',
     'panel_depth': 'tools/tests/host/panel_depth.cpp',
     'visual_reference': 'tools/test_xifb_visual.cpp',
     'visual_roundtrip': 'aci/tests/visual.cpp',

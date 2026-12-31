@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Select display 12/13 features by exact integrated GPU IDs. Unknown
+  neighbours no longer get X tiles or the colour and power settings of
+  adjacent parts. Keep the opt-in panel profile separate from DDC wiring.
 - Test AVPlayer seeks across reordered H.264 and HEVC pictures, including
   Main10 colour metadata and bit-exact visible samples on both planes.
 - Honor cancellation requests from LinuxKPI kthreads, notify waiters

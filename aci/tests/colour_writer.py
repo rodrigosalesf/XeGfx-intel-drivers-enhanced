@@ -22,12 +22,13 @@ source = r"""
 #include <vector>
 #include "xefb_colour.h"
 #include "xifb_visual.h"
+#include "xifb_display.h"
 
 struct Store { unsigned addr, value; };
 static uint64_t mach_absolute_time(){return 0;}
 static void absolutetime_to_nanoseconds(uint64_t, uint64_t *p){*p=0;}
 struct Panel {
-  unsigned fDevice=0, fGmBoot=0x20000000, fCscBoot=0x20000000, gColUs=0;
+  unsigned fVendor=0x8086, fDevice=0, fGmBoot=0x20000000, fCscBoot=0x20000000, gColUs=0;
   bool fAciVisual=true;
   xefb_colour *fCol;
   std::vector<Store> stores;
@@ -40,8 +41,8 @@ struct Panel {
 static uint32_t word(float v){uint32_t u;memcpy(&u,&v,4);return u;}
 int main(){
     unsigned cases=0, checked=0;
-    for(unsigned dev: {0x46a3u,0x46a8u,0x4680u,0x9a49u,0x7d55u}){
-        const unsigned n=(dev==0x46a3 || dev==0x46a8)?129:33;
+    for(unsigned dev: {0x46a3u,0x46a8u,0x46a6u,0xa7a0u,0xa7a1u,0xa78bu,0x4680u,0x9a49u,0x7d55u,0x7d67u,0x46ffu,0xa7ffu}){
+        const unsigned n=(dev==0x46a3 || dev==0x46a8 || dev==0x46a6 || dev==0xa7a0 || dev==0xa7a1)?129:33;
         for(unsigned flags=0;flags<8;flags++)for(unsigned count:{2u,3u,17u,33u,129u,1025u}){
             xefb_colour col{};
             col.preN=col.postN=count;

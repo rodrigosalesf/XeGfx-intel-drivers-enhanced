@@ -5,23 +5,14 @@
 #pragma once
 #include "xifb_cdclk.h"
 #include "xifb_wm.h"
+#include "xifb_display.h"
 
 namespace XifbHiDPI13 {
 // ADL-P/H/N and RPL-P/H/U, from the i915 display 13 device lists.
 // Explicitly leave ADL-S/RPL-S and unrecognized IDs on the old path.
 static inline bool knownDevice(uint16_t id)
 {
-    switch (id) {
-        case 0x4626: case 0x4628: case 0x462a: case 0x46a0: case 0x46a1: case 0x46a2:
-        case 0x46a3: case 0x46a6: case 0x46a8: case 0x46aa:
-        case 0x46b0: case 0x46b1: case 0x46b2: case 0x46b3:
-        case 0x46c0: case 0x46c1: case 0x46c2: case 0x46c3:
-        case 0x46d0: case 0x46d1: case 0x46d2: case 0x46d3: case 0x46d4:
-        case 0xa720: case 0xa721: case 0xa7a0: case 0xa7a1: case 0xa7a8:
-        case 0xa7a9: case 0xa7aa: case 0xa7ab: case 0xa7ac: case 0xa7ad:
-            return true;
-        default: return false;
-    }
+    return XifbDisplay::version(0x8086, id)==13;
 }
 
 // Read-only subset of adlp_cdclk_table. The low step divides the VCO

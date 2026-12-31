@@ -5,8 +5,12 @@
 #include <cstring>
 #include <cstdint>
 #include <initializer_list>
-#include "../kexts/XeGfxIntelFB/xifb_visual.h"
+#include "../kexts/XeGfxIntelFB/xifb_board.h"
 using namespace xifb_visual;
+
+static xifb_visual::PanelInfo referencePanel(const uint8_t *e, size_t n) {
+    return XifbBoard::panel(0x8086,0x46a3,e,n);
+}
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); if (++failures > 20) return 1; } } while (0)
@@ -44,33 +48,33 @@ int main() {
 
     // --- reference panel identity ---
     {
-        const PanelInfo p = parseEdid(edid, 128);
+        const PanelInfo p = referencePanel(edid, 128);
         CHECK(p.valid && p.checksumOk && p.digital);
         CHECK(p.vendor == 0x0dae && p.product == 0x15f5);
         CHECK(p.bpc == 6 && p.interface == 5);
         CHECK(!strcmp(p.model, "N156HGA-EA3"));
         CHECK(p.reference);
     }
-    CHECK(!parseEdid(nullptr, 128).valid);
-    CHECK(!parseEdid(edid, 127).valid);
-    CHECK(!parseEdid(edid, 0).valid);
-    { uint8_t bad[128]; memcpy(bad, edid, 128); bad[0] = 1; CHECK(!parseEdid(bad, 128).valid && !parseEdid(bad, 128).reference); }
+    CHECK(!referencePanel(nullptr, 128).valid);
+    CHECK(!referencePanel(edid, 127).valid);
+    CHECK(!referencePanel(edid, 0).valid);
+    { uint8_t bad[128]; memcpy(bad, edid, 128); bad[0] = 1; CHECK(!referencePanel(bad, 128).valid && !referencePanel(bad, 128).reference); }
 
     // --- checksum damage: identity is not trusted ---
-    { uint8_t bad[128]; memcpy(bad, edid, 128); bad[127] ^= 1; const PanelInfo p = parseEdid(bad, 128);
+    { uint8_t bad[128]; memcpy(bad, edid, 128); bad[127] ^= 1; const PanelInfo p = referencePanel(bad, 128);
       CHECK(p.valid && !p.checksumOk && !p.reference); }
 
-    { uint8_t e[128]; memcpy(e, edid, 128); e[19]=3; fixChecksum(e); CHECK(!parseEdid(e, 128).reference); }
+    { uint8_t e[128]; memcpy(e, edid, 128); e[19]=3; fixChecksum(e); CHECK(!referencePanel(e, 128).reference); }
     // --- other panels / depths / interfaces are never the reference ---
-    { uint8_t e[128]; memcpy(e, edid, 128); e[8] = 0x0a; e[9] = 0xbc; fixChecksum(e); CHECK(!parseEdid(e, 128).reference); }   // Apple mfg
-    { uint8_t e[128]; memcpy(e, edid, 128); e[10] ^= 1; fixChecksum(e); CHECK(!parseEdid(e, 128).reference); }
+    { uint8_t e[128]; memcpy(e, edid, 128); e[8] = 0x0a; e[9] = 0xbc; fixChecksum(e); CHECK(!referencePanel(e, 128).reference); }   // Apple mfg
+    { uint8_t e[128]; memcpy(e, edid, 128); e[10] ^= 1; fixChecksum(e); CHECK(!referencePanel(e, 128).reference); }
     { uint8_t e[128]; memcpy(e, edid, 128); e[20] = 0xa5; fixChecksum(e);      // 8 bpc
-      const PanelInfo p = parseEdid(e, 128); CHECK(p.valid && p.checksumOk && p.bpc == 8 && !p.reference); }
-    { uint8_t e[128]; memcpy(e, edid, 128); e[20] = 0xb5; fixChecksum(e); CHECK(parseEdid(e, 128).bpc == 10 && !parseEdid(e, 128).reference); }
-    { uint8_t e[128]; memcpy(e, edid, 128); e[20] = 0xc5; fixChecksum(e); CHECK(parseEdid(e, 128).bpc == 12 && !parseEdid(e, 128).reference); }
-    { uint8_t e[128]; memcpy(e, edid, 128); e[20] = 0x85; fixChecksum(e); CHECK(parseEdid(e, 128).bpc == 0 && !parseEdid(e, 128).reference); }
-    { uint8_t e[128]; memcpy(e, edid, 128); e[20] = 0x93; fixChecksum(e); CHECK(parseEdid(e, 128).interface == 3 && !parseEdid(e, 128).reference); }   // HDMI
-    { uint8_t e[128]; memcpy(e, edid, 128); e[20] = 0x15; fixChecksum(e); CHECK(!parseEdid(e, 128).digital && !parseEdid(e, 128).reference); }
+      const PanelInfo p = referencePanel(e, 128); CHECK(p.valid && p.checksumOk && p.bpc == 8 && !p.reference); }
+    { uint8_t e[128]; memcpy(e, edid, 128); e[20] = 0xb5; fixChecksum(e); CHECK(referencePanel(e, 128).bpc == 10 && !referencePanel(e, 128).reference); }
+    { uint8_t e[128]; memcpy(e, edid, 128); e[20] = 0xc5; fixChecksum(e); CHECK(referencePanel(e, 128).bpc == 12 && !referencePanel(e, 128).reference); }
+    { uint8_t e[128]; memcpy(e, edid, 128); e[20] = 0x85; fixChecksum(e); CHECK(referencePanel(e, 128).bpc == 0 && !referencePanel(e, 128).reference); }
+    { uint8_t e[128]; memcpy(e, edid, 128); e[20] = 0x93; fixChecksum(e); CHECK(referencePanel(e, 128).interface == 3 && !referencePanel(e, 128).reference); }   // HDMI
+    { uint8_t e[128]; memcpy(e, edid, 128); e[20] = 0x15; fixChecksum(e); CHECK(!referencePanel(e, 128).digital && !referencePanel(e, 128).reference); }
 
     // --- the model descriptors (the panel lists its name twice, at 72 and 108): every two-byte
     //     terminator in both, and a near miss ---
@@ -79,11 +83,11 @@ int main() {
         e[72 + 16] = (uint8_t)a; e[72 + 17] = (uint8_t)b; e[108 + 16] = (uint8_t)a; e[108 + 17] = (uint8_t)b;
         fixChecksum(e);
         const bool accept = (b == 0x20 && (a == 0x0a || a == 0x20)) || (a == 0x20 && b == 0x0a);
-        if (parseEdid(e, 128).reference != accept) { std::printf("FAIL tail %02x %02x\n", a, b); return 1; }
+        if (referencePanel(e, 128).reference != accept) { std::printf("FAIL tail %02x %02x\n", a, b); return 1; }
     }
-    { uint8_t e[128]; memcpy(e, edid, 128); e[72 + 5 + 10] = '4'; e[108 + 5 + 10] = '4'; fixChecksum(e); CHECK(!parseEdid(e, 128).reference); }   // N156HGA-EA4
+    { uint8_t e[128]; memcpy(e, edid, 128); e[72 + 5 + 10] = '4'; e[108 + 5 + 10] = '4'; fixChecksum(e); CHECK(!referencePanel(e, 128).reference); }   // N156HGA-EA4
     { uint8_t e[128]; memcpy(e, edid, 128); for (unsigned o = 54; o <= 108; o += 18) if (e[o + 3] == 0xfe) e[o + 3] = 0xff; fixChecksum(e);
-      CHECK(!parseEdid(e, 128).reference); }
+      CHECK(!referencePanel(e, 128).reference); }
 
     // --- the profiles, from the word the reference Acer's firmware leaves in PIPE_MISC ---
     {

@@ -179,7 +179,7 @@ static bool xifbReadEdid(uint8_t *edid, int *len)
     return true;
 }
 #include "xifb_vbt.h"
-#include "xefb_hdmi_acer.h"
+#include "xifb_board.h"
 #include "xefb_hdmi_memory.h"
 #include "xifb_wm.h"
 #include "xifb_hidpi13.h"
@@ -552,11 +552,10 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     // Tiger Lake, Rocket Lake and Alder/Raptor Lake-S are display 12, with no SAGV watermark registers
     // (HAS_HW_SAGV_WM is display 13 and later): there 0x70158 is cursor watermark level 6
     bool isDisplay12() const {
-        const uint16_t d = fDevice & 0xfff0;
-        return (fDevice & 0xff00) == 0x9a00 || (fDevice & 0xff00) == 0x4c00 || d == 0x4680 || d == 0x4690 || d == 0xa780;
+        return XifbDisplay::version(fVendor,fDevice)==12;
     }
     // Alder Lake-P/H/N and Raptor Lake-P/H/U
-    bool isDisplay13() const { const uint16_t f = fDevice & 0xff00; return (f == 0x4600 || f == 0xa700) && !isDisplay12(); }
+    bool isDisplay13() const { return XifbDisplay::version(fVendor,fDevice)==13; }
     uint32_t rd(uint32_t o) { return fR[o / 4]; }
     void wr(uint32_t o, uint32_t v) { fR[o / 4] = v; }
     void waitFrame() { uint32_t a = rd(0x70040); for (int i = 0; i < 50 && rd(0x70040) == a; i++) IODelay(500); }
@@ -846,7 +845,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     // ---- PSR1 (i915 intel_psr.c: intel_psr_enable_sink, intel_psr_enable_source, hsw_activate_psr1, intel_psr_exit) ----
     // display 12 and 13 (Tiger Lake to Raptor Lake), where the SRD registers sit in transcoder A and AUX A is at 0x64010
     bool psrCapable() const {
-        return !isMtl() && (isDisplay12() || (fDevice & 0xff00) == 0x4600 || (fDevice & 0xff00) == 0xa700);
+        return !isMtl() && (isDisplay12() || isDisplay13());
     }
     bool fPsrLate = false;                                           // allowed, but only after macOS's first frames: xifbMuxSettle()
     uint8_t fPsrSinkSt = 0, fPsrSinkErr = 0;                         // what the panel last said about it
@@ -2545,7 +2544,7 @@ private:
     // or advertise a mode on the internal framebuffer.
     void reportHdmiRoute(const uint8_t *v, size_t n, bool trusted) {
         fHdmiVbtRead=true;
-        if (fHdmiWant && trusted) fHdmiRoute=XeHDMI::Acer::wiring(v,n);
+        if (fHdmiWant && trusted) fHdmiRoute=XifbBoard::wiring(v,n);
         int enabled = 0;
         if (fVendor != 0x8086 || !isDisplay13() ||
             !PE_parse_boot_argn("xeintelfbhdmiinfo", &enabled, sizeof enabled) || enabled != 1) return;
@@ -2826,7 +2825,7 @@ public:
         const bool explicitValue=PE_parse_boot_argn("xeintelfbpipemisc", &misc, sizeof misc);
         fAciVisual = master==1 && aci_target(fVendor,fDevice) && isDisplay13();
         VisualState &v=fVis;
-        v.panel=parseEdid(fEdid, (size_t)fEdidLen);
+        v.panel=XifbBoard::panel(fVendor,fDevice,fEdid,(size_t)fEdidLen);
         const auto depth=panelDepth(v.panel, fVbtBpc);
         v.qualified=fAciVisual && v.panel.reference && !depth.conflict;
         if (depth.bpc) setProperty("XeFBPanelBPC", (uint64_t)depth.bpc, 32);
@@ -3110,10 +3109,9 @@ public:
             fVendor = d->configRead16(kIOPCIConfigVendorID);
             fDevice = d->configRead16(kIOPCIConfigDeviceID);
             int experimental=0;
-            const bool acer=isDisplay13() &&
-                XeHDMI::Acer::board(fVendor,fDevice,d->configRead16(0x2c),d->configRead16(0x2e));
-            fMirrorWant=acer && XeHDMI::requested(this);
-            fHdmiWant=fMirrorWant || (acer && PE_parse_boot_argn("xeintelfbhdmiprobe",&experimental,sizeof experimental) &&
+            const bool wired=XifbBoard::ddc(fVendor,fDevice,d->configRead16(0x2c),d->configRead16(0x2e));
+            fMirrorWant=wired && XeHDMI::requested(this);
+            fHdmiWant=fMirrorWant || (wired && PE_parse_boot_argn("xeintelfbhdmiprobe",&experimental,sizeof experimental) &&
                       experimental==1);
         }
         // System Profiler names the GPU from the PCI device's "model"; without it About This Mac shows a bare "Display"
@@ -3178,7 +3176,7 @@ public:
         if (fR) { wmSetup(); hidpiSetup(); }
         // XeGfxAGDC announces the pipe's colour stages where this says so: displays 12 and 13, whose tables colourWrite()
         // knows (14 has another linearization table, i915 mtl_degamma_lut)
-        if (fR && (isDisplay12() || (fDevice & 0xff00) == 0x4600 || (fDevice & 0xff00) == 0xa700)) setProperty("XeFBPipeColour", 7, 32);
+        if (fR && (isDisplay12() || isDisplay13())) setProperty("XeFBPipeColour", 7, 32);
         powerNote();
         powerStart();
         if (!fVblLock) fVblLock = IOLockAlloc();
