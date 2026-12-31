@@ -19,6 +19,51 @@ injected failures, and fixture checks without a running XeGfx installation.
   trees at test and verification time. Historical reports from other
   revisions remain available with the integrity-only form.
 
+## Installed browsers and the main display
+
+Run these clients as the logged-in user with XeGfx at stage 7. Both
+browser clients use the installed graphics stack. They do not load a
+candidate passed via `--provider`. Keep the display active throughout
+the measurement.
+
+```sh
+out=$(mktemp -d)/web
+python3 -IB tools/test.py --only web_evidence --gpu \
+  --chrome '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' \
+  --require web_evidence --require gpu_webkit --require gpu_display \
+  --require gpu_chrome --output "$out"
+python3 -IB tools/test.py --verify "$out" --same-revision \
+  --require web_evidence --require gpu_webkit --require gpu_display \
+  --require gpu_chrome
+```
+
+The second command expects a clean checkout at the tested revision.
+Only the CPU controls in `web_evidence` run in the host gate. The GPU
+jobs read the local [scene](gpu/probe.html). No personal browsing data,
+live web page or capture of the desktop is needed.
+
+* `gpu_webkit` uses a nonpersistent WKWebView. A generic Apple GPU
+  string alone cannot identify the renderer or prove Safari compatibility.
+* `gpu_chrome` verifies the Chrome bundle and nested code, requires an
+  explicit browser path and runs a headless instance with a disposable
+  profile. It follows [Chromium's macOS test launcher](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/chrome/test/base/test_launcher_utils.cc#72)
+  by using an in-memory test keychain. The process keeps its normal home
+  directory and never reuses an existing browser profile. Do not reset the
+  macOS keychain for this test. It requires an Intel Metal renderer.
+  A nonzero exit, watchdog,
+  GPU process crash or reported invalid mailbox fails the job even if
+  the DOM already contains valid pixels.
+* Each browser checks all four channels of 128 by 72 pixels over 64
+  frames in WebGL 2 and the vertically flipped Canvas 2D copy. Two
+  deliberate corruptions must be detected. Timing includes synchronous
+  readback. These numbers do not measure the visible frame rate.
+* `gpu_display` records 240 successive Core Video intervals on the main
+  display independently of the browsers. Check the callback, predicted
+  output and video clock separately. The headless browser can report
+  CVDisplayLink errors which are retained in `client.json`. Only code
+  `-6670` from headless Chrome is allowed. A successful panel
+  measurement does not resolve a headless display warning.
+
 ## Sparse textures on the selected provider
 
 Run `sparse_tiles` for host arithmetic and `--require gpu_sparse`
@@ -117,6 +162,7 @@ host jobs, default 3. Cargo and GPU jobs run individually after host work.
 | `--deps DIR` or `--vk-include DIR` | Vulkan headers from `DIR/Vulkan-Headers/include` or an explicit include directory for video host tests and the GPU probe. |
 | `--kext-sdk DIR`, `--ogkm DIR`, `--plugin-sdk DIR`, `--deps DIR`, `--web-deps DIR` | Build IntelFB, AGDC, Accel, the plugin and WebKit when their inputs are present. Supply a kernel SDK, open GPU kernel module sources, a Metal 4 SDK, plugin dependencies and WebKit dependency root, respectively. Each build writes to its own directory. The core kext and active kernel collection are outside this runner. |
 | `--llvm FILE` | Test an original unmodified LLVM library with its sibling zstd. The tool works on copies. |
+| `--chrome FILE` | Optional signed Google Chrome executable for the local-only `gpu_chrome` case. Requires `--gpu`. |
 | `--gpu` | Explicitly opt into local XeGfx GPU tests as the logged-in user. The plugin clients require stage 7 and use `--provider FILE` (standalone driver executable) and `--translator FILE` (signed dylib). Standalone builds are staged privately. The installed pair can be checked in place. The installed Mesa, runtime helpers and kexts are still in use. |
 | `--gpu --video-bin DIR` | Local VideoToolbox dylib and signed clients built by `video/build.sh`. The media matrix also needs ffmpeg with x265, libvpx and libaom. `--long-hdr` adds the long 4K test with a repeated sequence. |
 

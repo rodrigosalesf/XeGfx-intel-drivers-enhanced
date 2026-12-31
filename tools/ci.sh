@@ -22,7 +22,7 @@ for job in runner_contract display_ids xifb_tiles xifb_vblank xifb_hidpi13 xifb_
            xifb_hdmi_probe xifb_sim panel_depth visual_reference visual_roundtrip colour_writer \
            xg_idle xg_pm_gates xg_pm_up xg_pm_down xg_pressure shim_t_taskq_cancel \
            taskq_address taskq_thread feedback_address host_keep_address xe_residency \
-           icb_range shader_modes sparse_tiles spirv_live player_evidence video_hdr translator_fixtures
+           icb_range shader_modes sparse_tiles spirv_live player_evidence web_evidence video_hdr translator_fixtures
 do
     required+=(--require "$job")
 done

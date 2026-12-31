@@ -101,6 +101,7 @@ def jobs(a, out):
         yield Job(name, 'cpu', [('compile', compiler + flags + [source, '-o', binary]),
                                 ('execute', [binary])])
     for name, script in [('runner_contract', 'tools/tests/host/runner_contract.py'),
+                         ('web_evidence', 'tools/tests/host/web_scene.py'),
                          ('player_evidence', 'tools/tests/host/player.py'),
                          ('video_hdr', 'tools/tests/host/video_hdr.py'),
                          ('xifb_hdmi_probe', 'tools/tests/host/hdmi_observation.py'),
@@ -175,6 +176,12 @@ def jobs(a, out):
     yield Job('gpu_video_metal', 'gpu', [('consumer', python + ['tools/tests/gpu/video_metal.py',
               '--provider', a.provider, '--translator', a.translator, '--bin', a.video_bin,
               '--output', out / 'gpu_video_metal/run'])], require + ('video_bin',))
+    for engine in ('display', 'webkit', 'chrome'):
+        name = 'gpu_' + engine
+        extra = ['--chrome', a.chrome] if engine == 'chrome' else []
+        inputs = ('gpu', 'chrome') if engine == 'chrome' else ('gpu',)
+        yield Job(name, 'gpu', [('local', python + ['tools/tests/gpu/web_scene.py', '--engine', engine,
+                  '--output', out / name / 'run'] + extra)], inputs)
     yield Job('gpu_player', 'gpu', [('seeks', python + ['tools/tests/gpu/player.py',
               '--bin', a.video_bin, '--output', out / 'gpu_player/run'])], ('gpu', 'video_bin'))
     for suffix in ('', '_hdr'):

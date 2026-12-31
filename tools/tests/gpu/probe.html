@@ -1,0 +1,79 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'">
+<title>XeGfx local WebGL surface check</title>
+<pre id="result"></pre>
+<script>
+"use strict";
+function probe() {
+    const W=128, H=72, N=64;
+    const make=()=>Object.assign(document.createElement("canvas"), {width:W,height:H});
+    const canvas=make(), two=make().getContext("2d",{willReadFrequently:true});
+    const gl=canvas.getContext("webgl2",{antialias:false,preserveDrawingBuffer:true,alpha:false});
+    if (!gl || !two) throw Error("WebGL2 or Canvas 2D unavailable");
+    const dbg=gl.getExtension("WEBGL_debug_renderer_info");
+    const renderer=gl.getParameter(dbg ? dbg.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+    const program=gl.createProgram();
+    function shader(type,source) {
+        const s=gl.createShader(type);
+        gl.shaderSource(s,source);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw Error("shader compile");
+        gl.attachShader(program,s);
+        gl.deleteShader(s);
+    }
+    shader(gl.VERTEX_SHADER,`#version 300 es
+    void main(){
+        vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);
+        gl_Position=vec4(p*2.0-1.0,0.0,1.0);
+    }`);
+    shader(gl.FRAGMENT_SHADER,`#version 300 es
+    precision highp float;
+    precision highp int;
+    uniform uint frame;
+    out vec4 color;
+    void main(){
+        uvec2 p=uvec2(gl_FragCoord.xy);
+        uvec3 rgb=uvec3(p.x+17u*frame,p.y*5u+3u*frame,(p.x^p.y)+97u*frame);
+        color=vec4(vec3(rgb & uvec3(255u))/255.0,1.0);
+    }`);
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program,gl.LINK_STATUS)) throw Error("link");
+    gl.useProgram(program);
+    gl.disable(gl.DITHER);
+    const frame=gl.getUniformLocation(program,"frame");
+    if (!frame) throw Error("frame uniform");
+    const pixels=new Uint8Array(W*H*4), times=[];
+    let badGL=0,badCopy=0,guards=0;
+    function mismatches(p,flip,n) {
+        let bad=0;
+        for (let y=0;y<H;y++) for (let x=0;x<W;x++) {
+            const i=4*(x+W*(flip ? H-1-y : y));
+            if (p[i]!==((x+17*n)&255) || p[i+1]!==((5*y+3*n)&255) ||
+                p[i+2]!==(((x^y)+97*n)&255) || p[i+3]!==255) bad++;
+        }
+        return bad;
+    }
+    for (let n=0;n<N;n++) {
+        const t=performance.now();
+        gl.uniform1ui(frame,n);
+        gl.drawArrays(gl.TRIANGLES,0,3);
+        gl.readPixels(0,0,W,H,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+        two.drawImage(canvas,0,0);
+        const copy=two.getImageData(0,0,W,H).data;
+        times.push(performance.now()-t);
+        if (gl.getError()!==gl.NO_ERROR || gl.isContextLost()) throw Error("GPU command failed");
+        badGL+=mismatches(pixels,false,n);
+        badCopy+=mismatches(copy,true,n);
+        if (n===32) {
+            pixels[0]^=1;
+            copy[7]^=1;
+            guards=mismatches(pixels,false,n)+mismatches(copy,true,n);
+        }
+    }
+    gl.deleteProgram(program);
+    return {renderer,frames:N,pixels:W*H*N,badGL,badCopy,guards,times};
+}
+try { document.getElementById("result").textContent=JSON.stringify(probe()); }
+catch (e) { document.getElementById("result").textContent=JSON.stringify({error:e.message}); }
+</script>

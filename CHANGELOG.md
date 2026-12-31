@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Check WebGL 2 and Canvas 2D in installed WebKit and Chrome with a local
+  scene. Isolate Chrome's test profile and keychain, reject failed shutdown
+  and invalid shared images, and sample the main display clock separately.
 - Apply sparse mapping in submission order after waits and prior GPU
   writes. An abandoned encoder cannot change page ownership. A rejected
   mapping reports an error on its command buffer.
