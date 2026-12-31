@@ -73,12 +73,23 @@ static int exercise(id<MTLDevice> d) {
             (void)unused;
             dispatch_semaphore_signal(done);
         }];
-        [cb commit];
+        // A surface commit can itself wait for execution. Keep the signal
+        // on a different thread from the commit and bound both waits.
+        dispatch_semaphore_t entered=dispatch_semaphore_create(0);
+        dispatch_semaphore_t returned=dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+            dispatch_semaphore_signal(entered);
+            [cb commit];
+            dispatch_semaphore_signal(returned);
+        });
+        if (dispatch_semaphore_wait(entered,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC)))
+            return problem("commit thread",nil);
         // Release each queue only after a bounded negative completion check.
         if (!dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_MSEC)))
             return problem("producer completed before signal",cb.error);
         gate.signaledValue=i+1;
         if (dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC)) ||
+            dispatch_semaphore_wait(returned,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC)) ||
             cb.status!=MTLCommandBufferStatusCompleted) return problem("producer completion",cb.error);
         const unsigned diff=mismatch(surface,seed);
         if (diff==~0u) return problem("CPU readback",nil);
