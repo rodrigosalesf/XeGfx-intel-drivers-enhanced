@@ -92,6 +92,7 @@ inline void IOLockWakeup(IOLock *, void *, bool) {}
 inline void IOLockSleepDeadline(IOLock *, void *, uint64_t, int) { fault("unexpected concurrent wait in single-thread simulator"); }
 inline void IOLockFree(IOLock *l) { if (l->held) fault("a held lock is freed"); delete l; }
 inline void IOLockLock(IOLock *l) { mayBlock("IOLockLock"); lockIt(l); }
+inline bool IOLockTryLock(IOLock *l) { if (l->held) return false; lockIt(l); return true; }
 inline void IOLockUnlock(IOLock *l) { unlockIt(l); }
 inline IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *l) { lockIt(l); return 0; }
 inline void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *l, IOInterruptState) { unlockIt(l); }
@@ -277,6 +278,9 @@ public:
 class IOBufferMemoryDescriptor : public OSObject {
 public:
     Phys *f = nullptr; uint64_t n = 0;
+    ~IOBufferMemoryDescriptor() override {
+        if (f) { physMap().erase(f->pa); delete f; }
+    }
     static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(int, unsigned, uint64_t bytes, uint64_t) { mayBlock("an allocation"); auto *b = new IOBufferMemoryDescriptor; b->f = physNew(bytes); b->n = bytes; return b; }
     IOReturn prepare() { return kIOReturnSuccess; }
     IOReturn complete() { return kIOReturnSuccess; }

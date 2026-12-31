@@ -16,7 +16,7 @@ static inline bool eq(const uint8_t *p,const char *s,unsigned n) {
 }
 // Unique native DDI B HDMI record, no USB-C/LSPCON/shared DDC.
 // Fail closed rather than guessing a port for malformed firmware.
-struct Route { unsigned pin = 0, limitKHz = 0; };
+struct Route { unsigned pin = 0, limitKHz = 0, level = 0; };
 static inline Route firmwareRoute(const uint8_t *v,size_t n,bool strict=false) {
     if(!v || n<48 || !eq(v,"$VBT",4)) return {};
     const size_t h=le(v+22,2),sz=le(v+24,2),off=le(v+28,4);
@@ -70,7 +70,8 @@ static inline Route firmwareRoute(const uint8_t *v,size_t n,bool strict=false) {
             const unsigned code = chosen[7] >> 5;
             constexpr unsigned limit[] = {0, 297000, 165000, 594000, 340000, 300000};
             if (code >= 6 || (code >= 3 && ver < 249)) return {};
-            route={pin,limit[code]};
+            // VBT child byte 7 bits 4:0 select the HDMI level shifter.
+            route={pin,limit[code],unsigned(chosen[7]&31)};
             if (!strict) return route;
         }
         i+=3+m;

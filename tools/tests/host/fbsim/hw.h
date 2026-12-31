@@ -17,6 +17,10 @@ struct Machine {
 
 struct Hw {
     HdmiWire hdmi;
+    bool mirror=false, stopStuck=false, freezeB=false, latchStuck=false;
+    uint64_t bAt=0;
+    uint32_t ignoreWrite=0, unplugAt=0;
+    std::vector<uint32_t> touched;
     const Machine *m = nullptr; std::vector<uint8_t> store; uint8_t *bar = nullptr; uint32_t *R = nullptr;
     struct Ev { uint64_t at; std::function<void()> f; }; std::vector<Ev> evs;
     std::set<uint32_t> odd;                                              // registers nobody described
@@ -104,6 +108,16 @@ struct Hw {
     void advance() {
         static bool busy = false; if (busy || !m) return; busy = true;
         for (size_t i = 0; i < evs.size();) if (evs[i].at <= sim().ns) { auto f = std::move(evs[i].f); evs.erase(evs.begin() + (long)i); f(); } else i++;
+        if (mirror && !(r(0x71008)>>30)) r(0x711ac)=0;
+        if (mirror && !freezeB && (r(0x71008)>>30)==3 && (r(0x61400)>>31) &&
+            (r(0x64100)>>31) && (r(0x45454)&4) && !(r(0x164280)&0x800)) {
+            const uint64_t frames=(sim().ns-bAt)/16666667;
+            if (frames) {
+                bAt+=frames*16666667;
+                r(0x71040)+=uint32_t(frames);
+                if (!latchStuck) r(0x711ac)=r(0x71180)>>31?r(0x7119c):0;
+            }
+        }
         if (scans() && !psrOn && well(v13() ? 5 : 0)) {
             const uint64_t f = frameNs(); if (sim().ns - frameAt > 40 * f) frameAt = sim().ns - f;
             while (!psrOn && sim().ns - frameAt >= f) { const uint64_t at = frameAt + f; frame(); frameAt = at; }
@@ -182,6 +196,11 @@ struct Hw {
     void write(uint32_t o, uint32_t v) {
         pass(200);
         if (HdmiWire::handles(o)) { hdmi.write(o,v); return; }
+        if (mirror) {
+            touched.push_back(o);
+            if (unplugAt==o) { hdmi.connected=false; unplugAt=0; }
+            if (ignoreWrite==o && v!=r(o)) { ignoreWrite=0; return; }
+        }
         if (o >= 0x800000) { r(o) = v; return; }
         const int w = needs(o);
         if (!well(w)) { fault(str("%05x is written with its power well (%d) off", o, w)); return; }
@@ -189,6 +208,27 @@ struct Hw {
         const uint32_t was = r(o); r(o) = v;
         const bool set = v & ~was & 1u << 31, clr = was & ~v & 1u << 31;
         switch (o) {
+        case 0x6c694:
+            for (unsigned i=0;i<4;++i) r(0x6c894+0x100*i)=v;
+            r(o)=was;
+            break;
+        case 0x71008:
+            if (set && (r(0x46144)!=0x20000000 || r(0x61400)!=0x90030000 ||
+                        (r(0x164280)&0x800) || (r(0x45454)&12)!=12)) fault("pipe B before HDMI clocks");
+            if (clr && r(0x71180)>>31) fault("pipe B stopped with plane enabled");
+            r(o)=(v&~(1u<<30))|(was&(1u<<30));
+            later(160,[this,o] {
+                if (r(o)>>31) r(o)|=1u<<30;
+                else if (!stopStuck) r(o)&=~(1u<<30);
+            });
+            break;
+        case 0x64100:
+            if (set && r(0x71008)>>30!=3) fault("buffer B before transcoder");
+            if (clr && r(0x71008)>>30) fault("buffer B disabled before transcoder stopped");
+            r(o)=(v&~128u)|(was&128);
+            if (set) bAt=sim().ns;
+            later(500,[this,o] { if (r(o)>>31) r(o)&=~128u; else r(o)|=128; });
+            break;
         case 0x45400: case 0x45404: r(o) = (v & REQ) | (was & ~REQ); wells(); break;
         case 0x45440: case 0x45444: r(o) = (v & REQ) | (was & ~REQ); ioWells(0x45440, 0x45444); break;
         case 0x45450: case 0x45454: r(o) = (v & REQ) | (was & ~REQ); ioWells(0x45450, 0x45454); break;
@@ -215,7 +255,9 @@ struct Hw {
         case 0x46010: case 0x46014:
             r(o) = (v & ~(5u << 28 & 1u << 30) & ~(1u << 30 | 1u << 26)) | (was & (1u << 30 | 1u << 26));
             if (set && !(was >> 26 & 1)) fault("the port's PLL is enabled without its power");
-            if (clr && portOn()) fault("the port's PLL is turned off with the port on");
+            if (clr && ((portOn() && o==0x46010+4*pll()) ||
+                (mirror && (r(0x64100)>>31) && o==0x46010+(r(0x164280)&12))))
+                fault("the port's PLL is turned off with the port on");
             if ((was & ~v & 1u << 27) && (was >> 30 & 1)) fault("the port's PLL loses its power while locked");
             later(20, [this, o] { uint32_t &c = r(o); c = (c & ~(1u << 26)) | (c >> 27 & 1) << 26; });
             later(60, [this, o] { uint32_t &c = r(o); c = (c & ~(1u << 30)) | (c >> 31 & (c >> 26 & 1)) << 30; });
@@ -265,6 +307,9 @@ struct Hw {
         if (cmd == 6) d = lat[d & 1]; else if (cmd == 0x23) d = sagv; else if (cmd == 0xe) d = 1; else if (cmd == 0xd) d = 0x100;
     }
     void look(uint32_t o) {
+        if (mirror && (o==0x45274 || o==0x64c04 || o==0x4ac80 || o==0x68980 || o==0x68a80 ||
+            in(o,0x49128,0x49180) || in(o,0x61000,0x61424) || in(o,0x71000,0x71800) ||
+            in(o,0x6c000,0x6cc00))) return;
         static const std::pair<uint32_t, uint32_t> known[] = {
             { 0x42000, 0x42004 }, { 0x42080, 0x42084 }, { 0x420c0, 0x420c4 }, { 0x4421c, 0x44220 }, { 0x44300, 0x44308 }, { 0x4438c, 0x44390 }, { 0x44400, 0x44410 }, { 0x44fe8, 0x44fec },
             { 0x45000, 0x4500c }, { 0x45130, 0x45148 }, { 0x45270, 0x45274 }, { 0x45400, 0x45410 }, { 0x45440, 0x45448 }, { 0x45450, 0x45458 }, { 0x45504, 0x45508 }, { 0x45520, 0x45524 },

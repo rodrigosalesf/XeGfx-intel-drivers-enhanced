@@ -180,7 +180,7 @@ static bool xifbReadEdid(uint8_t *edid, int *len)
 }
 #include "xifb_vbt.h"
 #include "xefb_hdmi_acer.h"
-#include "xefb_hdmi_adlp.h"
+#include "xefb_hdmi_memory.h"
 #include "xifb_wm.h"
 #include "xifb_hidpi13.h"
 #include "xifb_auxbl.h"
@@ -811,6 +811,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         // assert_can_enable_dc5/dc6); without its firmware nothing restores the display on the way out
         if ((v & XIFB_PW_DC) && (!(v & XIFB_PW_PSR) || !(v & XIFB_PW_DMC) || !(v & XIFB_PW_WELLS))) return kIOReturnBadArgument;
         IOLockLock(fPowerLock);
+        if (v && fMirrorWant && !mirrorStop("power")) { IOLockUnlock(fPowerLock); return kIOReturnBusy; }
         IOReturn res = kIOReturnSuccess;
         // DC states off before anything else changes (i915 holds the DC_off well around display programming)
         if (fPower & XIFB_PW_DC) { dcSet(0); fPower &= ~XIFB_PW_DC; }
@@ -1619,6 +1620,8 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         return o;
     }
 public:
+    static int hdmiMirrorCtl(struct sysctl_oid *, void *, int, struct sysctl_req *);
+    static int hdmiStatusCtl(struct sysctl_oid *, void *, int, struct sysctl_req *);
     static int hdmiProbeCtl(struct sysctl_oid *, void *, int, struct sysctl_req *);
     static int hdmiLastCtl(struct sysctl_oid *, void *, int, struct sysctl_req *);
     static int powerCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req);
@@ -2284,12 +2287,24 @@ private:
     void hdmiHold(bool &hold,bool on) {
         if (!fHdmiWant || !fPowerLock) return;
         IOLockLock(fPowerLock);
+        if (on) mirrorStop("transition");
         hold=on;
         IOLockUnlock(fPowerLock);
     }
-    bool hdmiOwner() {
+    bool hdmiClaimed() {
         auto *pci=OSDynamicCast(IOPCIDevice,getProvider());
-        if (!pci || pci->isInactive() || pci->getProperty("nmxgpu-claimed")!=kOSBooleanTrue) return false;
+        return pci && !pci->isInactive() && pci->getProperty("nmxgpu-claimed")==kOSBooleanTrue;
+    }
+    bool hdmiReady(IOService *resident) {
+        if (!resident || resident->isInactive() || !hdmiClaimed()) return false;
+        OSObject *value=resident->copyProperty("XeGfxStage");
+        const auto *stage=OSDynamicCast(OSNumber,value);
+        const bool ready=stage && stage->unsigned32BitValue()==7;
+        if (value) value->release();
+        return ready;
+    }
+    bool hdmiOwner(IOService **keep=nullptr) {
+        if (!hdmiClaimed()) return false;
         // XeGfxResident lives under IOResources. The claim belongs to the
         // framebuffer's own provider. Stage alone cannot identify a GPU.
         auto *matching=serviceMatching("XeGfxResident");
@@ -2297,11 +2312,9 @@ private:
         IOService *resident=copyMatchingService(matching);
         matching->release();
         if (!resident) return false;
-        OSObject *value=resident->copyProperty("XeGfxStage");
-        const auto *stage=OSDynamicCast(OSNumber,value);
-        const bool ready=!resident->isInactive() && stage && stage->unsigned32BitValue()==7;
-        if (value) value->release();
-        resident->release();
+        const bool ready=hdmiReady(resident);
+        if (ready && keep) *keep=resident;
+        else resident->release();
         return ready;
     }
     bool hdmiAvailable() {
@@ -2320,7 +2333,7 @@ private:
         void delay() { IOSleep(1); }
         bool available() { return fb->hdmiAvailable() && msSince(start)<750; }
     };
-    int hdmiSample(bool owner,XeHDMI::Adlp::Scratch *scratch) {
+    int hdmiSample(bool owner,XeHDMI::Adlp::Scratch *scratch,XeHDMI::Adlp::Prepared *plan=nullptr) {
         auto &out=fHdmiLast;
         const uint32_t seq=out.sequence;
         out={};
@@ -2348,13 +2361,182 @@ private:
         lat.sagvUs=fSagvUs;
         HdmiProbeIO io{this,mach_absolute_time()};
         using XeHDMI::Adlp::Outcome;
-        switch (XeHDMI::Adlp::sample(io,fHdmiRoute,xifbCdclkRef(dssm),lat,*scratch,out)) {
+        switch (XeHDMI::Adlp::sample(io,fHdmiRoute,xifbCdclkRef(dssm),lat,*scratch,out,plan)) {
         case Outcome::Prepared: return 0;
         case Outcome::Absent: return ENXIO;
         case Outcome::Busy: return EBUSY;
         case Outcome::Failed: return EIO;
         }
         return EIO;
+    }
+
+    // HDMI is never started from boot, a read, a wake or a hotplug IRQ.
+    // fPowerLock protects the entire B transmitter and in-flight frame copy.
+    // Never enter the resident's GGTT allocator while holding that lock.
+    bool fMirrorWant=false, fMirrorChanging=false, fMirrorAbort=false;
+    unsigned fMirrorMode=0, fMirrorFrames=0, fMirrorDrops=0, fMirrorStalls=0, fMirrorLastFrames=0;
+    const char *fMirrorReason="idle";
+    uint64_t fMirrorStart=0;
+    XeHDMI::Adlp::Mirror fMirror{};
+    XeHDMI::Adlp::Scanout fMirrorMem{};
+    thread_call_t fMirrorCall=nullptr;
+    void mirrorSchedule() {
+        uint64_t deadline;
+        clock_interval_to_deadline(100,1000000,&deadline);
+        thread_call_enter_delayed(fMirrorCall,deadline);
+    }
+    bool mirrorStop(const char *why) {
+        if (!fMirrorWant) return true;
+        if (fMirrorChanging) fMirrorAbort=true;
+        if (!fMirror.ownsResources()) return true;
+        thread_call_cancel(fMirrorCall);
+        HdmiProbeIO io{this,mach_absolute_time()};
+        fMirrorMode=0;
+        if (!fMirror.stop(io)) { fMirrorReason="cleanup"; return false; }
+        fMirrorReason=why;
+        // Power, WSAA and mode callbacks only disarm hardware under the
+        // lock. A worker drains the allocation after the callback returns.
+        if (!fMirrorChanging) thread_call_enter(fMirrorCall);
+        return true;
+    }
+    bool mirrorReap() {
+        IOLockLock(fPowerLock);
+        if (fMirrorChanging || fMirror.ownsResources() || !fMirrorMem.memory) {
+            IOLockUnlock(fPowerLock);
+            return true;
+        }
+        fMirrorChanging=true;
+        auto pool=fMirrorMem;
+        fMirrorMem={};
+        IOLockUnlock(fPowerLock);
+        const bool released=pool.release();
+        IOLockLock(fPowerLock);
+        if (!released) { fMirrorMem=pool; fMirrorReason="unmap"; }
+        fMirrorChanging=false;
+        IOLockUnlock(fPowerLock);
+        return released;
+    }
+    static void mirrorTick(thread_call_param_t arg,thread_call_param_t) {
+        auto *fb=static_cast<XeGfxIntelFramebuffer *>(arg);
+        IOLockLock(fb->fPowerLock);
+        if (fb->fMirror.active) {
+            auto &m=fb->fMirror;
+            HdmiProbeIO io{fb,mach_absolute_time()};
+            const uint32_t elapsed=msSince(fb->fMirrorStart);
+            const char *stop=nullptr;
+            if (!fb->hdmiReady(fb->fMirrorMem.resident) || !m.live(io)) stop="lost";
+            else if (fb->fMirrorMode==2 && elapsed>=10000) stop="expired";
+            else if (fb->fMirrorMode==1 && elapsed>=5000 && !fb->fMirrorFrames) stop="no_frames";
+            else {
+                const uint32_t count=io.read(m.Count);
+                if (count==~0u || count==m.lastCount || (!m.back(io) && fb->fMirrorLastFrames==fb->fMirrorFrames)) ++fb->fMirrorStalls;
+                else fb->fMirrorStalls=0;
+                fb->fMirrorLastFrames=fb->fMirrorFrames;
+                m.lastCount=count;
+                if (fb->fMirrorStalls>=3) stop="stalled";
+            }
+            if (stop) fb->mirrorStop(stop);
+            else fb->mirrorSchedule();
+        }
+        IOLockUnlock(fb->fPowerLock);
+        fb->mirrorReap();
+    }
+    // Reject an occupied output before asking i915 for wired pages. Check
+    // it again in admit() after the blocking allocation and fresh EDID.
+    bool mirrorFree() {
+        const uint32_t wells=rd(XIFB_PWR_DRIVER);
+        if (wells==~0u || (wells&0x1401)!=0x1401 || (rd(XIFB_DC_STATE)&15) ||
+            rd(0x71008)>>30 || rd(0x64100)!=0x80 || (rd(0x71080)&0x3f)) return false;
+        for (unsigned i=0;i<7;++i) if (rd(0x71180+256*i)>>31) return false;
+        return true;
+    }
+    int mirrorCommand(int command) {
+        if (command<0 || command>2) return EINVAL;
+        if (!fMirrorCall || !fMirrorWant || !fPowerLock) return ENXIO;
+        if (command && !hdmiOwner()) return EBUSY;
+        IOLockLock(fPowerLock);
+        if (fMirrorChanging) {
+            if (!command) fMirrorAbort=true;
+            IOLockUnlock(fPowerLock);
+            return EBUSY;
+        }
+        if (!command) {
+            const bool safe=mirrorStop("manual");
+            if (safe) thread_call_cancel(fMirrorCall);
+            IOLockUnlock(fPowerLock);
+            return safe && mirrorReap()?0:EIO;
+        }
+        if (fMirror.ownsResources() || fMirrorMem.memory || !hdmiAvailable() ||
+            fMmio->getLength()<0x164294 || fHdmiRoute.pin!=2 || fHdmiRoute.level>=7) {
+            IOLockUnlock(fPowerLock);
+            return EBUSY;
+        }
+        if (!mirrorFree()) {
+            fMirrorReason="occupied";
+            IOLockUnlock(fPowerLock);
+            return EBUSY;
+        }
+        fMirrorChanging=true;
+        fMirrorAbort=false;
+        fMirrorFrames=fMirrorDrops=fMirrorStalls=fMirrorLastFrames=0;
+        fMirrorReason="reserving";
+        IOLockUnlock(fPowerLock);
+
+        using namespace XeHDMI::Adlp;
+        IOService *resident=nullptr;
+        Scanout pool{};
+        auto *scratch=static_cast<Scratch *>(IOMalloc(sizeof(Scratch)));
+        int error=0;
+        if (!scratch) error=ENOMEM;
+        else if (!hdmiOwner(&resident)) error=ENXIO;
+        else if (!pool.reserve(resident,command==2)) error=ENOMEM;
+        if (resident) resident->release();
+        IOLockLock(fPowerLock);
+        fMirrorMem=pool;
+        Prepared plan{};
+        if (!error && (fMirrorAbort || !hdmiReady(pool.resident))) error=EBUSY;
+        if (error) fMirrorReason=error==ENOMEM?"allocation":"unavailable";
+        else {
+            error=hdmiSample(true,scratch,&plan);
+            fMirrorReason=fHdmiLast.state;
+            if (!error) {
+                HdmiProbeIO io{this,mach_absolute_time()};
+                if (!fMirror.start(io,plan,pool.offset)) {
+                    error=EIO;
+                    fMirrorReason=fMirror.reason;
+                    mirrorStop(fMirrorReason);
+                } else {
+                    fMirrorStart=mach_absolute_time();
+                    fMirrorReason="running";
+                    fMirrorMode=unsigned(command);
+                    mirrorSchedule();
+                }
+            }
+        }
+        fMirrorChanging=false;
+        IOLockUnlock(fPowerLock);
+        if (scratch) IOFree(scratch,sizeof(Scratch));
+        if (error && !mirrorReap()) return EIO;
+        return error;
+    }
+    IOReturn mirrorFrame(const XeHDMI::Frame &frame) {
+        if (!fMirrorWant || !fPowerLock || !frame.valid()) return kIOReturnBadArgument;
+        if (!IOLockTryLock(fPowerLock)) return kIOReturnBusy;
+        IOReturn result=kIOReturnNotReady;
+        if (fMirrorMode==1 && fMirror.active) {
+            HdmiProbeIO io{this,mach_absolute_time()};
+            const uint32_t back=fMirror.back(io);
+            if (!back) { ++fMirrorDrops; result=kIOReturnBusy; }
+            else if (!fMirror.present(io) || !fMirrorMem.write(frame,back) || !fMirror.flip(io,back)) {
+                ++fMirrorDrops;
+                mirrorStop("lost");
+            } else {
+                if (fMirrorFrames!=~0u) ++fMirrorFrames;
+                result=kIOReturnSuccess;
+            }
+        }
+        IOLockUnlock(fPowerLock);
+        return result;
     }
 
     // Optional read-only wiring evidence from the VBT already copied
@@ -2500,6 +2682,8 @@ public:
     }
     // XeGfxAccel asks on every frame: the size on screen and the panel's line count, without entering the boot driver
     IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *a, void *b, void *c, void *d) override {
+        if (fMirrorWant && fn && a && fn->isEqualTo("xgHDMIFrameV1"))
+            return mirrorFrame(*static_cast<const XeHDMI::Frame *>(a));
         if (fn && a && b && c && fn->isEqualTo("xgModeSize")) {
             if (!modesOn()) return kIOReturnUnsupported;
             const uint32_t m = fMode;
@@ -2827,6 +3011,7 @@ public:
             const uint32_t st = (uint32_t)value & 0xf;
             const bool wasSleep = fWsAsleep;
             if (fHdmiWant && fPowerLock) IOLockLock(fPowerLock);
+            if (fMirrorWant && fPowerLock && st!=kIOWSAA_Accelerated) mirrorStop("wsaa");
             fWsaa = (uint32_t)value; fWsAsleep = st == kIOWSAA_Sleep;
             if (fHdmiWant && fPowerLock) IOLockUnlock(fPowerLock);
             if (wasSleep && !fWsAsleep) visualResume();
@@ -2923,9 +3108,12 @@ public:
             fVendor = d->configRead16(kIOPCIConfigVendorID);
             fDevice = d->configRead16(kIOPCIConfigDeviceID);
             int experimental=0;
-            fHdmiWant=PE_parse_boot_argn("xeintelfbhdmiprobe",&experimental,sizeof experimental) &&
-                      experimental==1 && isDisplay13() &&
-                      XeHDMI::Acer::board(fVendor,fDevice,d->configRead16(0x2c),d->configRead16(0x2e));
+            const bool acer=isDisplay13() &&
+                XeHDMI::Acer::board(fVendor,fDevice,d->configRead16(0x2c),d->configRead16(0x2e));
+            fMirrorWant=acer && PE_parse_boot_argn("xeintelfbhdmimirror",&experimental,sizeof experimental) &&
+                        experimental==1;
+            fHdmiWant=fMirrorWant || (acer && PE_parse_boot_argn("xeintelfbhdmiprobe",&experimental,sizeof experimental) &&
+                      experimental==1);
         }
         // System Profiler names the GPU from the PCI device's "model"; without it About This Mac shows a bare "Display"
         if (!provider->getProperty("model")) {
@@ -3176,6 +3364,31 @@ SYSCTL_INT(_debug, OID_AUTO, xefb_restore, CTLFLAG_RW | CTLFLAG_LOCKED, &XeGfxIn
 SYSCTL_INT(_debug, OID_AUTO, xefb_down_wait_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &XeGfxIntelFramebuffer::gDownWaitMs, 0,
            "longest wait, ms, for WindowServer to blank the display before the framebuffer powers down (0: no wait)");
 // No CTLFLAG_ANYBODY. Reading either control never starts a transaction.
+int XeGfxIntelFramebuffer::hdmiMirrorCtl(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req)
+{
+    int command=0;
+    const int err=sysctl_handle_int(oidp,&command,0,req);
+    if (err || !req->newptr) return err;
+    return gFb ? gFb->mirrorCommand(command) : ENXIO;
+}
+int XeGfxIntelFramebuffer::hdmiStatusCtl(struct sysctl_oid *,void *,int,struct sysctl_req *req)
+{
+    auto *fb=gFb;
+    if (!fb || !fb->fMirrorWant || !fb->fPowerLock) return ENXIO;
+    char b[144];
+    IOLockLock(fb->fPowerLock);
+    const char *state=fb->fMirrorChanging?"changing":fb->fMirrorMode==2?"bars":
+                      fb->fMirrorMode==1?"mirror":fb->fMirrorMem.pinned?"retained":"off";
+    snprintf(b,sizeof b,"v1 %s %s %u %u %u %u",state,fb->fMirrorReason,fb->fHdmiLast.sequence,
+             fb->fMirrorFrames,fb->fMirrorDrops,fb->fHdmiRoute.level);
+    IOLockUnlock(fb->fPowerLock);
+    return SYSCTL_OUT(req,b,strlen(b)+1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, xefb_hdmi_mirror, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            XeGfxIntelFramebuffer::hdmiMirrorCtl, "I", "DDI B manual command: 0 stop, 1 mirror, 2 colour bars for 10 s");
+SYSCTL_PROC(_debug, OID_AUTO, xefb_hdmi_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            XeGfxIntelFramebuffer::hdmiStatusCtl, "A", "DDI B state, reason, DDC sequence, armed, dropped, VBT level");
+
 int XeGfxIntelFramebuffer::hdmiProbeCtl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
     int command=0;
@@ -3188,7 +3401,7 @@ int XeGfxIntelFramebuffer::hdmiProbeCtl(struct sysctl_oid *oidp, void *, int, st
     using Scratch=XeHDMI::Adlp::Scratch;
     auto *scratch=static_cast<Scratch *>(IOMalloc(sizeof(Scratch)));
     IOLockLock(fb->fPowerLock);
-    const int result=fb->hdmiSample(owner,scratch);
+    const int result=fb->fMirrorChanging || fb->fMirror.ownsResources() ? EBUSY : fb->hdmiSample(owner,scratch);
     IOLockUnlock(fb->fPowerLock);
     if (scratch) IOFree(scratch,sizeof(Scratch));
     return result;
@@ -3346,6 +3559,10 @@ void XeGfxIntelFramebuffer::powerStart()
     fDownCall = thread_call_allocate(&XeGfxIntelFramebuffer::downWait, this);
     gFb = this; fFwClkreq = rd(XIFB_CLKREQ); fFwDcpr2 = rd(XIFB_DCPR2); fFwWells = rd(XIFB_PWR_DRIVER);
     visualStart();
+    if (fMirrorWant && (fMirrorCall=thread_call_allocate(&XeGfxIntelFramebuffer::mirrorTick,this))) {
+        sysctl_register_oid(&sysctl__debug_xefb_hdmi_status);
+        sysctl_register_oid(&sysctl__debug_xefb_hdmi_mirror);
+    }
     if (fHdmiWant) {
         sysctl_register_oid(&sysctl__debug_xefb_hdmi_last);
         sysctl_register_oid(&sysctl__debug_xefb_hdmi_probe);

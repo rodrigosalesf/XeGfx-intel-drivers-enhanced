@@ -2017,6 +2017,8 @@ static int xeaccel_dpcd_sysctl SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_debug, OID_AUTO, xeaccel_dpcd, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, xeaccel_dpcd_sysctl, "S", "256 DPCD bytes from dpcd_addr, then 16 status bytes");
 
+#include "../../XeGfxIntelFB/xefb_hdmi_frame.h"
+static bool gXeHdmiMirror=false;
 static int gXeSwapAsync = 1;
 static int gXeSwapUs, gXeSwapUsMax;
 static SInt64 gCntXeSwap, gCntXeSwapStuck, gCntXeSwapLost, gCntXeSwapSlow;
@@ -2038,6 +2040,7 @@ static void nvXeFlipHome(IOService *fb);
 static int gIopXeFlip = 1;   // on by default since 032xeflip passed (19/12); boot-arg -xegfxnoflip starts with it off
 static void nvXeVblSysctls(void)
 {
+    { int v=0; gXeHdmiMirror=PE_parse_boot_argn("xeintelfbhdmimirror",&v,sizeof v) && v==1; }
     { int v = 0; if (PE_parse_boot_argn("xegfxflippause", &v, sizeof v)) gXeFlipPauseOn = v != 0; }
     sysctl_register_oid(&sysctl__debug_xeaccel_iop_xe_flip_pause); sysctl_register_oid(&sysctl__debug_xeaccel_iop_xe_flip_pauses); sysctl_register_oid(&sysctl__debug_xeaccel_iop_xe_flip_pause_late);
     { int off = 0; if (PE_parse_boot_argn("-xegfxnoflip", &off, sizeof off)) { gIopXeFlip = 0; ALOG("iop: -xegfxnoflip: Intel panel frames are copied"); } }
@@ -2630,6 +2633,18 @@ static void nvXeColour(IOService *fb, const IOAccelDisplayPipeTransaction2 *txn)
     if (logs < 12) { logs++; ALOG("iop: colour bits %#x: linearization %u, gamma %u (first %08x last %08x), matrix %08x %08x %08x / %08x %08x %08x / %08x %08x %08x + %08x %08x %08x -> 0x%x", d,
         c->preN, c->postN, c->postN ? c->post[0][1] : 0, c->postN ? c->post[c->postN - 1][1] : 0, c->m[0], c->m[1], c->m[2], c->m[4], c->m[5], c->m[6], c->m[8], c->m[9], c->m[10], c->m[3], c->m[7], c->m[11], (unsigned)r); }
 }
+// The transaction keeps the compositor's CPU mapping and IOSurface alive
+// until nvXePanelDone. A flip timeout does not establish scanout completion.
+static void nvXeHdmiSend(IOService *fb,IOSurface *s,unsigned head,const void *src,
+                         unsigned w,unsigned h,unsigned pitch,bool completed)
+{
+    if (!gXeHdmiMirror || !completed || !s || head!=4 || !src ||
+        w!=s->getWidth() || h!=s->getHeight() || pitch!=s->getBytesPerRow()) return;
+    auto *md=s->getMemoryDescriptor();
+    if (!md || md->getLength()<uint64_t(pitch)*h) return;
+    const XeHDMI::Frame frame{src,uint64_t(pitch)*h,w,h,pitch,s->getPixelFormat()};
+    (void)XeHDMI::send(fb,frame,completed,nvXeTileIs(s),head);
+}
 static void nvXeSwapRun(void *, void *)
 {
     NVDisplayPipe *pipe = gXeSwap.pipe; IOService *fb = gXeSwap.fb; IOSurface *s = gXeSwap.s;
@@ -2637,6 +2652,9 @@ static void nvXeSwapRun(void *, void *)
     bool shown = fl == 0;
     if (fl == 2) { nvXeFlipHome(fb); shown = nvXeSwapCopy(); }
     if (shown) {
+        if (gXeHdmiMirror)
+            nvXeHdmiSend(fb,s,gXeSwap.head,gXeSwap.src,gXeSwap.w,gXeSwap.h,gXeSwap.pitch,
+                         fl==2 || nvXeFlipLive(fb));
         if (fl == 2 && __atomic_load_n(&gXeFlipTestState, __ATOMIC_ACQUIRE) == 1) nvXeFlipTestTry(fb, s, gXeSwap.src, gXeSwap.w, gXeSwap.h, gXeSwap.pitch);
         OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[gXeSwap.head]);
         OSAddAtomic64(1, &gCntXeSwap);
@@ -2811,6 +2829,10 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         volatile unsigned int *dp = d + (unsigned long)y * dpr;
         for (unsigned x = 0; x < words; x++) dp[x] = sp[x];
     }
+#ifdef NMX_XEGFX
+    if (gXeHdmiMirror && !fromRes)
+        nvXeHdmiSend(fb,s,head,(const void *)src,w,h,pitch,true);
+#endif
     OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
     const SInt64 n = OSAddAtomic64(1, &gCntIopOk);
     const SInt64 nh = OSAddAtomic64(1, &gCntIopOkHead[head]);

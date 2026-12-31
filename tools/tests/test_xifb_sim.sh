@@ -72,6 +72,19 @@ wait
 # South-display HDMI. No access at boot or on other boards. The accepted
 # path has a real framebuffer and an independently modelled E-DDC wire.
 HD=xeintelfbhdmiprobe=1
+MIRROR=xeintelfbhdmimirror=1
+one acer46a3 mirror $HD +wire=1 +acer=1 +absent=1 & N=$((N + 1))
+one acer46a3 mirror $MIRROR +wire=1 +acer=3 +absent=1 & N=$((N + 1))
+one acer46a3 mirror $MIRROR +wire=1 +acer=1 +level=4 +panelpll1=1 & N=$((N + 1))
+one acer46a3 mirror $MIRROR +wire=1 +acer=1 +level=6 +short=1 & N=$((N + 1))
+wait
+one acer46a3 mirror $MIRROR +wire=1 +acer=1 +level=7 +badlevel=1 & N=$((N + 1))
+one acer46a3 mirror $MIRROR +wire=1 +acer=1 +unclaimed=1 +rejected=1 & N=$((N + 1))
+one acer46a3 mirror $MIRROR +wire=1 +acer=1 +early=1 +rejected=1 & N=$((N + 1))
+one acer46a3 mirror $MIRROR +wire=1 +acer=1 +shortBar=1 +rejected=1 & N=$((N + 1))
+one acer46a3 mirror $MIRROR +wire=2 +acer=1 +rejected=1 & N=$((N + 1))
+one acer46a3 mirror xeintelfbhdmimirror=2 +wire=1 +acer=1 +absent=1 & N=$((N + 1))
+wait
 one acer46a3 hdmi +wire=1 +acer=1 +absent=1 & N=$((N + 1))
 one acer46a3 hdmi xeintelfbhdmiprobe=2 +wire=1 +acer=1 +absent=1 & N=$((N + 1))
 one acer46a3 hdmi xeintelfbhdmiinfo=1 +wire=6 +acer=1 +absent=1 & N=$((N + 1))
@@ -137,6 +150,11 @@ plant hdmi-foreign-board 's/subsystem==0x1616/true/' acer46a3 hdmi $HD +wire=1 +
 plant hdmi-wrong-segment 's/io.write\(G3,segment\)/io.write(G3,segment+1)/' acer46a3 hdmi $HD +wire=1 +acer=1 &
 plant hdmi-stale-extension 's/const bool verifyAll=selection_==Selection::Fhd60 .+;/const bool verifyAll=false;/' acer46a3 hdmi $HD +wire=1 +acer=1 &
 plant hdmi-lost-edge 's/now==initial/true/' acer46a3 hdmi $HD +wire=1 +acer=1 & wait
+BMODE="$MIRROR +wire=1 +acer=1 +level=4 +panelpll1=1 +short=1"
+plant mirror-live-slot 's/return armed==base \? base\+Slot : base;/return armed;/' acer46a3 mirror $BMODE &
+plant mirror-short-row 's/src\+y\*f.pitch,Mirror::Pitch/src+y*f.pitch,Mirror::Pitch-4/' acer46a3 mirror $BMODE &
+plant mirror-csc 's/black=16u<<4/black=15u<<4/' acer46a3 mirror $BMODE &
+plant mirror-training 's/\(e.post1<<12\)/\(e.post1<<13\)/' acer46a3 mirror $BMODE & wait
 plant wrong-hdmi-limit 's/route.pin, route.limitKHz/route.pin, 0/' acer46a3 start xeintelfbhdmiinfo=1 +wire=1 +cap=3 +expect_wire=1 +expect_cap=594000 &
 plant wrong-connector 's/ci != 0 \|\| isInactive\(\) \|\| fMux.offline/isInactive() || fMux.offline/' acer46a3 ddc &
 plant stale-edid 's/ci != 0 \|\| isInactive\(\) \|\| fMux.offline/ci != 0 || fMux.offline/' acer46a3 ddc &

@@ -5,9 +5,45 @@
 #include "machines.h"
 #include "intelfb.sim.cpp"
 
-struct FakeXe : IOService {                                              // XeGfx: takes the vblank interrupt, maps nothing
-    IOReturn callPlatformFunction(const OSSymbol *f, bool, void *, void *, void *, void *) override {
-        mayBlock("a call into XeGfx"); return f->isEqualTo("xgVblank") || f->isEqualTo("xgDesktop") ? kIOReturnSuccess : kIOReturnUnsupported;
+struct FakeXe : IOService {
+    unsigned maps=0, unmaps=0;
+    uint32_t address=0x02000000;
+    bool reserved=false, failMap=false, failUnmap=false;
+    IOReturn callPlatformFunction(const OSSymbol *f,bool,void *a,void *b,void *c,void *d) override {
+        mayBlock("a call into XeGfx");
+        if (f->isEqualTo("xgVblank") || f->isEqualTo("xgDesktop")) return kIOReturnSuccess;
+        if (!hw().mirror) return kIOReturnUnsupported;
+        if (!locks().held.empty()) fault("a resident call with a framebuffer lock held");
+        auto *entries=reinterpret_cast<uint64_t *>(hw().bar+0x800000)+(0x02000000>>12);
+        if (f->isEqualTo("xgScanoutMap")) {
+            if (reserved || !a || !d || uintptr_t(b)!=4096 || uintptr_t(c)!=255)
+                fault("bad GGTT reservation");
+            auto *pages=static_cast<uint64_t *>(a);
+            unsigned long long off=address;
+            memcpy(d,&off,8);
+            int err=failMap?ENOMEM:0;
+            memcpy(static_cast<char *>(d)+8,&err,4);
+            if (err) return kIOReturnSuccess;
+            for (unsigned i=0;i<4096;++i) {
+                if (!physAt(pages[i]) || (pages[i]&4095)) fault("bad physical page");
+                if (address==0x02000000) entries[i]=pages[i]|1;
+            }
+            reserved=true;
+            ++maps;
+            return kIOReturnSuccess;
+        }
+        if (f->isEqualTo("xgScanoutUnmap")) {
+            if (!reserved || uintptr_t(a)!=address || (hw().r(0x71008)>>30) || (hw().r(0x71180)>>31))
+                fault("unmap while scanning or wrong GGTT range");
+            *static_cast<int *>(d)=failUnmap?EBUSY:0;
+            if (!failUnmap) {
+                if (address==0x02000000) memset(entries,0,4096*8);
+                reserved=false;
+                ++unmaps;
+            }
+            return kIOReturnSuccess;
+        }
+        return kIOReturnUnsupported;
     }
 };
 static const Machine *M; static XeGfxIntelFramebuffer *fb; static IOPCIDevice *pci; static std::map<std::string, int> opt;
@@ -152,7 +188,7 @@ static void boot() {
         memcpy(b,"BIOS_DATA_BLOCK ",16);
         b[16]=249; b[18]=22; b[20]=70; b[22]=2; b[23]=45; b[29]=40;
         auto *child=b+30;
-        child[2]=0x12; child[7]=uint8_t(opt["cap"]<<5); child[16]=1; child[19]=2;
+        child[2]=0x12; child[7]=uint8_t((opt["cap"]<<5)|opt["level"]); child[16]=1; child[19]=2;
         if (opt["wire"]==2) child[33]=1;  // USB-C
         if (opt["wire"]==3) child[2]|=4;  // DP capable
         if (opt["wire"]==4) child[23]=4;  // LSPCON
@@ -435,6 +471,8 @@ static void hdmi() {
     }
 }
 
+#include "mirror.h"
+
 int main(int argc, char **argv) {
     std::string what = argc > 2 ? argv[2] : ""; for (auto &m : machines()) if (argc > 1 && !strcmp(argv[1], m.name)) M = &m;
     if (!M) { printf("sim <machine> <scenario> [-v] [boot-arg=value]\n"); return 2; }
@@ -446,7 +484,8 @@ int main(int argc, char **argv) {
     }
     boot(); mapped(0x10000000, 0x3000000); mapped(0x14000000, 0x3000000); step("in use"); use(); picture();
     step("a picture in X tiles"); { const bool took = flip(0x10000000, (M->w * 4 + 511) / 512 * 512, true); idle(40); if (took != (M->ver == 12)) fault(took ? "X tiles are taken on a display that cannot read them" : "X tiles are refused"); picture(); use(); picture(); }
-    if (what == "hdmi") hdmi();
+    if (what == "mirror") mirror();
+    else if (what == "hdmi") hdmi();
     else if (what == "ddc") ddc();
     else if (what == "modes") modes();
     else if (what == "light") light();

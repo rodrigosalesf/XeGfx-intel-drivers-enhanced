@@ -73,9 +73,18 @@ template<class IO> struct Reader {
     }
 };
 
+// Passed directly from a successful probe to a single synchronous modeset.
+// Never cache this in the diagnostic record or reuse it on a retry.
+struct Prepared {
+    LinkPlan link{};
+    FhdPlan b{};
+    uint32_t hotplug=0;
+    unsigned level=0;
+};
 enum class Outcome { Prepared, Absent, Busy, Failed };
 template<class IO> Outcome sample(IO &io, Route route, unsigned refKHz, const Latencies &lat,
-                                  Scratch &buf, Sample &out) {
+                                  Scratch &buf, Sample &out, Prepared *next=nullptr) {
+    if (next) *next={};
     const uint32_t sequence=out.sequence;
     out={};
     out.sequence=sequence;
@@ -114,6 +123,7 @@ template<class IO> Outcome sample(IO &io, Route route, unsigned refKHz, const La
     out.clock=b.pll ? "dpll1" : "dpll0";
     out.sink=sink;
     out.clockKHz=plan->mode.khz;
+    if (next) *next={*plan,b,hotplug,route.level};
     return Outcome::Prepared;
 }
 } } // namespace XeHDMI::Adlp
