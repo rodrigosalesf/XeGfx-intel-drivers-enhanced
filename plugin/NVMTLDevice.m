@@ -1727,24 +1727,25 @@ id nvmtl_sparse_heap_texture(NVMTLHeap *heap, MTLTextureDescriptor *d) {
     nvlog("sparse heap: %lux%lu texture, %u level(s), block %ux%u, tail from level %u -> %p", (unsigned long)d.width, (unsigned long)d.height, si->mips, si->gran[0], si->gran[1], si->first_tail, (__bridge void *)t);
     return t;
 }
-void nvmtl_sparse_update(id<MTLTexture> tex, MTLSparseTextureMappingMode mode, MTLRegion r, NSUInteger mip, NSUInteger slice) {
+int nvmtl_sparse_update(id<MTLTexture> tex, MTLSparseTextureMappingMode mode, MTLRegion r, NSUInteger mip, NSUInteger slice) {
     NVMTLTexture *t = [(id)tex isKindOfClass:[NVMTLTexture class]] ? (NVMTLTexture *)tex : nil;
     NVMTLHeap *heap = t ? t->_sparseHeap : nil; const nvmtl_vk_sparse_info *si = t ? t->_i.sparse : NULL;
-    if (!heap || !si) { nvlog("updateTextureMapping: not a texture of a sparse heap - ignored"); return; }
+    if (!heap || !si) { nvlog("updateTextureMapping: not a texture of a sparse heap - refused"); return NVMTL_SPARSE_NOT_SUBMITTED; }
     const uint32_t org[3] = { (uint32_t)r.origin.x, (uint32_t)r.origin.y, 0 }, size[3] = { (uint32_t)r.size.width, (uint32_t)r.size.height, 1 };
     if (r.origin.x > UINT32_MAX || r.origin.y > UINT32_MAX || r.size.width > UINT32_MAX || r.size.height > UINT32_MAX || r.origin.z || r.size.depth != 1 ||
         mip >= si->mips || slice >= si->layers ||
         (mode != MTLSparseTextureMappingModeMap && mode != MTLSparseTextureMappingModeUnmap)) {
-        nvlog("updateTextureMapping: region/level/slice outside what a 2D sparse texture has - ignored"); return; }
+        nvlog("updateTextureMapping: region/level/slice outside what a 2D sparse texture has - refused"); return NVMTL_SPARSE_NOT_SUBMITTED; }
     const char *why = nvmtl_sparse_region_refusal(si->w, si->h, 1, (uint32_t)mip, si->first_tail, si->gran, org, size);
-    if (why) { nvlog("updateTextureMapping: %s - ignored", why); return; }
+    if (why) { nvlog("updateTextureMapping: %s - refused", why); return NVMTL_SPARSE_NOT_SUBMITTED; }
     const uint64_t count = (uint64_t)size[0] * size[1];
-    if (count > 65536) { nvlog("updateTextureMapping: %llu tile blocks in one call is over the 65536 limit - ignored", (unsigned long long)count); return; }
+    if (count > 65536) { nvlog("updateTextureMapping: %llu tile blocks in one call is over the 65536 limit - refused", (unsigned long long)count); return NVMTL_SPARSE_NOT_SUBMITTED; }
     nvmtl_sparse_tile *tiles = calloc((size_t)count, sizeof *tiles);
     nvmtl_vk_sparse_blk *blk = calloc((size_t)count, sizeof *blk); uint64_t *keys = calloc((size_t)count, sizeof *keys); int *pages = calloc((size_t)count, sizeof *pages);
-    if (!tiles || !blk || !keys || !pages) { free(tiles); free(blk); free(keys); free(pages); return; }
+    if (!tiles || !blk || !keys || !pages) { free(tiles); free(blk); free(keys); free(pages); return NVMTL_SPARSE_NOT_SUBMITTED; }
     const int n = nvmtl_sparse_tiles(si->w, si->h, 1, (uint32_t)mip, si->gran, org, size, tiles, (int)count);
     const BOOL map = mode == MTLSparseTextureMappingModeMap;
+    int result=n==(int)count ? NVMTL_SPARSE_OK : NVMTL_SPARSE_NOT_SUBMITTED;
     @synchronized (heap) {
         int m = 0;
         for (int i = 0; i < n; i++) {
@@ -1754,6 +1755,7 @@ void nvmtl_sparse_update(id<MTLTexture> tex, MTLSparseTextureMappingMode mode, M
             int page = map ? nvmtl_page_alloc(&heap->_pool) : have.intValue;
             if (page < 0) {
                 // No binding has been submitted. Preserve the old region as a unit.
+                result=NVMTL_SPARSE_NOT_SUBMITTED;
                 while (m) nvmtl_page_free(&heap->_pool,(uint32_t)pages[--m]);
                 nvlog("updateTextureMapping: sparse heap full (%u pages), region unchanged", heap->_pool.npages);
                 break;
@@ -1764,14 +1766,25 @@ void nvmtl_sparse_update(id<MTLTexture> tex, MTLSparseTextureMappingMode mode, M
         for (int off = 0; off < m; off += 4096) {
             const int chunk = m - off < 4096 ? m - off : 4096;
             const int rc = nvmtl_vk_image_sparse_bind(&t->_i, map ? heap->_hm.mem : NULL, blk + off, (uint32_t)chunk, 0, 0);
-            for (int k = off; k < off + chunk; k++) {
-                if (rc == 0) { if (map) t->_sparseTiles[@(keys[k])] = @(pages[k]); else { [t->_sparseTiles removeObjectForKey:@(keys[k])]; nvmtl_page_free(&heap->_pool, (uint32_t)pages[k]); } }
-                else if (map) nvmtl_page_free(&heap->_pool, (uint32_t)pages[k]);   // the bind failed: the page goes back
+            if (rc != NVMTL_SPARSE_OK) {
+                result=rc;
+                // Return only pages that definitely never reached the queue.
+                int unused=rc==NVMTL_SPARSE_FAILED ? off+chunk : off;
+                if (map) for (int k=unused;k<m;++k) nvmtl_page_free(&heap->_pool,(uint32_t)pages[k]);
+                break;
+            }
+            for (int k=off;k<off+chunk;++k) {
+                if (map) t->_sparseTiles[@(keys[k])] = @(pages[k]);
+                else {
+                    [t->_sparseTiles removeObjectForKey:@(keys[k])];
+                    nvmtl_page_free(&heap->_pool,(uint32_t)pages[k]);
+                }
             }
         }
         heap->_used = (NSUInteger)heap->_pool.used * NVMTL_SPARSE_BLOCK_BYTES;
     }
     free(tiles); free(blk); free(keys); free(pages);
+    return result;
 }
 static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLTexture *t) {
     const char *on = getenv("NVMTL_YUV422");

@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Apply sparse mapping in submission order after waits and prior GPU
+  writes. An abandoned encoder cannot change page ownership. A rejected
+  mapping reports an error on its command buffer.
 - Map sparse Metal texture coordinates as tiles with clipped Vulkan edges.
   Report the owning heap and sparse state, reject mismatched page geometry,
   and implement both tile / pixel conversion methods. Opt-in only.

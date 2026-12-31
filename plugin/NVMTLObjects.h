@@ -454,6 +454,12 @@ id nvmtl_tile_compute_pipeline(NVMTLRenderPipelineState *tp, uint32_t tw, uint32
 // sparse textures and heaps (NVMTL_SPARSE_TEXTURES=1)
 @interface NVMTLHeap () { @public BOOL _sparse; nvmtl_page_pool _pool; uint64_t *_poolBits; } @end
 @interface NVMTLTexture () { @public NVMTLHeap *_sparseHeap; NSMutableDictionary *_sparseTiles; int _sparseTailFirst; uint32_t _sparseTailPages; } @end
-@interface NVMTLResourceStateCommandEncoder : NSObject <MTLResourceStateCommandEncoder> { @public NVMTLCommandBuffer *_cb; NSString *_label; } @end
+typedef int (^NVMTLSparseUpdate)(void);
+@interface NVMTLResourceStateCommandEncoder : NSObject <MTLResourceStateCommandEncoder> {
+    @public NVMTLCommandBuffer *_cb;
+    NSString *_label;
+    NSMutableArray<NVMTLSparseUpdate> *_updates;
+}
+@end
 id nvmtl_sparse_heap_texture(NVMTLHeap *heap, MTLTextureDescriptor *d);
-void nvmtl_sparse_update(id<MTLTexture> tex, MTLSparseTextureMappingMode mode, MTLRegion region, NSUInteger mip, NSUInteger slice);
+int nvmtl_sparse_update(id<MTLTexture> tex, MTLSparseTextureMappingMode mode, MTLRegion region, NSUInteger mip, NSUInteger slice);

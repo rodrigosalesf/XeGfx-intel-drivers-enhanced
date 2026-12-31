@@ -8874,36 +8874,59 @@ static int nvmtl_free_quiet(void) {
 - (NSUInteger)maxCommandBufferCount { return nvmtl_async_commit_on() && _capacityCount ? _capacityCount : 64; }
 @end
 
-// Sparse mapping is applied when the call is made, not at its place on the GPU timeline: a bind waits for the queue before it removes
-// anything, so work already submitted is safe, and work encoded earlier in this same command buffer sees the new mapping.
 @implementation NVMTLResourceStateCommandEncoder
 - (id<MTLDevice>)device { return (id<MTLDevice>)gNVMTLMainDevice; }
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
-- (void)endEncoding { if (_cb) { _cb->_nEnd++; _cb = nil; } }
+- (void)endEncoding {
+    if (!_cb) return;
+    [_cb nvmtlRecordSparseUpdates:_updates];
+    _updates = nil;
+    _cb->_nEnd++;
+    _cb = nil;
+}
+- (void)record:(NVMTLSparseUpdate)update {
+    if (!_cb || _cb->_committed) return;
+    if (!_updates) _updates = [NSMutableArray new];
+    [_updates addObject:[update copy]];
+}
 - (void)insertDebugSignpost:(NSString *)s {}
 - (void)pushDebugGroup:(NSString *)s {}
 - (void)popDebugGroup {}
 - (void)updateFence:(id<MTLFence>)fence {}
 - (void)waitForFence:(id<MTLFence>)fence {}
 - (void)updateTextureMapping:(id<MTLTexture>)texture mode:(MTLSparseTextureMappingMode)mode region:(MTLRegion)region mipLevel:(NSUInteger)mip slice:(NSUInteger)slice {
-    nvmtl_sparse_update(texture, mode, region, mip, slice);
+    [self record:^int{
+        return nvmtl_sparse_update(texture, mode, region, mip, slice);
+    }];
 }
 - (void)updateTextureMappings:(id<MTLTexture>)texture mode:(MTLSparseTextureMappingMode)mode regions:(const MTLRegion [])regions mipLevels:(const NSUInteger [])mips
                        slices:(const NSUInteger [])slices numRegions:(NSUInteger)n {
-    for (NSUInteger i = 0; i < n; i++) nvmtl_sparse_update(texture, mode, regions[i], mips[i], slices[i]);
+    // Direct inputs belong to the caller. Capture their values now.
+    for (NSUInteger i=0;i<n;++i)
+        [self updateTextureMapping:texture mode:mode region:regions[i] mipLevel:mips[i] slice:slices[i]];
 }
-// MTLMapIndirectBufferFormat: a count, then that many MTLMapIndirectArguments. Read when this is encoded, so it only works for a
-// buffer the CPU wrote (a GPU-written list is not carried).
-- (void)updateTextureMapping:(id<MTLTexture>)texture mode:(MTLSparseTextureMappingMode)mode indirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)off {
-    const uint8_t *p = (const uint8_t *)buffer.contents;
-    if (!p || off > buffer.length || buffer.length - off < 4) { nvlog("updateTextureMapping:indirectBuffer: the buffer is not CPU-readable - REFUSED"); return; }
-    uint32_t n; memcpy(&n, p + off, 4);
-    if ((uint64_t)n * sizeof(MTLMapIndirectArguments) + 4 > buffer.length - off) { nvlog("updateTextureMapping:indirectBuffer: %u mappings do not fit the buffer - REFUSED", n); return; }
-    for (uint32_t i = 0; i < n; i++) {
-        MTLMapIndirectArguments a; memcpy(&a, p + off + 4 + (size_t)i * sizeof a, sizeof a);
-        nvmtl_sparse_update(texture, mode, MTLRegionMake3D(a.regionOriginX, a.regionOriginY, a.regionOriginZ, a.regionSizeWidth, a.regionSizeHeight, a.regionSizeDepth), a.mipMapLevel, a.sliceId);
-    }
+// Retain the buffer through submission, then read the count and arguments
+// after the preceding GPU part has completed. Private lists remain unsupported.
+- (void)updateTextureMapping:(id<MTLTexture>)texture mode:(MTLSparseTextureMappingMode)mode
+              indirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)off {
+    [self record:^int{
+        const uint8_t *p = (const uint8_t *)buffer.contents;
+        const NSUInteger length=buffer.length;
+        if (!p || off>length || length-off<4 || (off&3)) return NVMTL_SPARSE_NOT_SUBMITTED;
+        uint32_t n;
+        memcpy(&n,p+off,4);
+        if (n>(length-off-4)/sizeof(MTLMapIndirectArguments)) return NVMTL_SPARSE_NOT_SUBMITTED;
+        for (uint32_t i=0;i<n;i++) {
+            MTLMapIndirectArguments a;
+            memcpy(&a,p+off+4+(size_t)i*sizeof a,sizeof a);
+            const MTLRegion r=MTLRegionMake3D(a.regionOriginX,a.regionOriginY,a.regionOriginZ,
+                                              a.regionSizeWidth,a.regionSizeHeight,a.regionSizeDepth);
+            const int rc=nvmtl_sparse_update(texture,mode,r,a.mipMapLevel,a.sliceId);
+            if (rc!=NVMTL_SPARSE_OK) return rc;
+        }
+        return NVMTL_SPARSE_OK;
+    }];
 }
 @end
 @implementation NVMTLEvent

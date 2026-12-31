@@ -30,6 +30,15 @@ It compares interior and clipped-edge transfers including row padding,
 repeated mapping and heap accounting. This checks 2D textures, without
 reading unbound pixels or assuming sparse buffers or a Metal 4 queue.
 
+The resource-state encoder records a submission boundary. It captures
+direct regions by value and retains shared indirect lists through the
+preceding GPU work. The test drops an unsubmitted mapping, holds one
+behind an unsignalled event, fills a shared list with a GPU blit, and
+checks that a mapping exceeding the heap budget leaves the region
+unchanged. A failed individual region stops the remaining operations.
+Earlier completed regions are not rolled back. Private indirect lists
+and Metal 4 mapping commands are outside this path.
+
 The [Metal mapping contract](https://developer.apple.com/documentation/metal/mtlresourcestatecommandencoder/updatetexturemapping%28_%3Amode%3Aregion%3Amiplevel%3Aslice%3A%29)
 uses tile coordinates. Region conversion follows MTLDevice.h in the macOS
 26.5 SDK. Vulkan block dimensions and tail limits come from the driver.

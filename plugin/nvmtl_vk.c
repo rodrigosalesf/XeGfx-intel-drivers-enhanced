@@ -2008,9 +2008,6 @@ static int nvmtl_vk_sparse_on(void)
 //                   the same queue every command buffer uses, so after this the process is finished -
 //                   there is no repair to attempt and nothing useful left to submit.
 // Both failures are non-zero, so a caller that only tests for failure keeps working.
-#define NVMTL_SPARSE_OK            0
-#define NVMTL_SPARSE_NOT_SUBMITTED 1
-#define NVMTL_SPARSE_FAILED        2
 static int nvmtl_vk_sparse_bind(VkBuffer b, int unbind_first, VkDeviceMemory mem, VkDeviceSize size)
 {
     VkSparseMemoryBind mb[2]; uint32_t n = 0;

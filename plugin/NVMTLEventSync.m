@@ -17,6 +17,7 @@
     uint64_t value;
     unsigned encoders;
     NSArray *signals;
+    NSArray<NVMTLSparseUpdate> *sparseUpdates;
     nvmtl_inflight *inflight;
     int aheadFailed;
     BOOL waitFolded;
@@ -516,6 +517,16 @@ static int nvmtl_skip_empty_on(void) {
             userInfo:@{NSLocalizedDescriptionKey:@"Could not allocate recording after event boundary"}];
     }
 }
+// Make the mapping a worker-only part. Commands before this boundary must
+// retire before a GPU-produced indirect list is read. A part without a
+// Vulkan command buffer stops submit-ahead for the rest of this queue.
+- (void)nvmtlRecordSparseUpdates:(NSArray<NVMTLSparseUpdate> *)updates {
+    if (_committed || !updates.count) return;
+    [self nvmtlSealPartWithSignal:nil value:0 restart:YES];
+    NVMTLSubmissionPart *part = [NVMTLSubmissionPart new];
+    part->sparseUpdates = [updates copy];
+    [_parts addObject:part];
+}
 - (void)nvmtlRecordWait:(id)event value:(uint64_t)value {
     if (!event || _committed) return;
     if (nvmtl_g79_on(NVMTL_G79_EV)) {
@@ -907,6 +918,20 @@ static void nvmtl_gsub_ahead_pass1(void) {
         }
         uint64_t have = ((uint64_t(*)(id,SEL))objc_msgSend)(part->waitEvent,@selector(signaledValue));
         if (have < part->value) { @synchronized ([NVMTLCommandBuffer class]) { part->claimed = NO; } return NO; }
+    }
+    for (NVMTLSparseUpdate update in part->sparseUpdates) {
+        int rc = update();
+        if (rc == NVMTL_SPARSE_OK) continue;
+        if (rc == NVMTL_SPARSE_FAILED) {
+            // The queue cannot prove the bind completed. Keep the captured
+            // image, heap and list alive, as for an indeterminate submission.
+            if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
+            [nvmtl_quarantined_parts addObject:part];
+        }
+        [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain
+            code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:
+            rc == NVMTL_SPARSE_FAILED ? @"Sparse image bind did not complete" : @"Sparse image mapping refused"}]];
+        return YES;
     }
     if (!ahead && part->commands.cb && !part->encoders && !part->resources.count && !part->surfaces.count && !part->scratch.count && nvmtl_skip_empty_on()) {
         [self nvmtlMarkScheduled];

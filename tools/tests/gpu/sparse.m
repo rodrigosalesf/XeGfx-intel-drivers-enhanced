@@ -53,6 +53,83 @@ static BOOL transfer(id<MTLDevice> d,id<MTLCommandQueue> q,id<MTLTexture> t,MTLR
     return !bad && !padding;
 }
 
+static BOOL ordering(id<MTLDevice> d,id<MTLCommandQueue> q,id<MTLTexture> t,id<MTLHeap> h,NSUInteger page) {
+    const MTLRegion tile=MTLRegionMake2D(1,0,1,1);
+    @autoreleasepool {
+        id<MTLCommandBuffer> dropped=[q commandBuffer];
+        id<MTLResourceStateCommandEncoder> e=[dropped resourceStateCommandEncoder];
+        if (!e) return NO;
+        [e updateTextureMapping:t mode:MTLSparseTextureMappingModeMap region:tile mipLevel:0 slice:0];
+        [e endEncoding];
+        check(!h.usedSize,"recording a mapping has no effect before commit");
+    }
+    check(!h.usedSize,"abandoned mapping never allocates");
+    if (failed) return NO;
+
+    // An unsignalled wait must delay the mapping. A signal encoded after it
+    // cannot publish a partially executed mapping to the next consumer.
+    id<MTLSharedEvent> gate=[d newSharedEvent];
+    id<MTLCommandBuffer> cb=[q commandBuffer];
+    [cb encodeWaitForEvent:gate value:1];
+    id<MTLResourceStateCommandEncoder> e=[cb resourceStateCommandEncoder];
+    if (!cb || !gate || !e) return NO;
+    [e updateTextureMapping:t mode:MTLSparseTextureMappingModeMap region:tile mipLevel:0 slice:0];
+    [e endEncoding];
+    [cb encodeSignalEvent:gate value:2];
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        [cb commit];
+        [cb waitUntilCompleted];
+        dispatch_semaphore_signal(done);
+    });
+    for (int i=0;i<1000 && cb.status<MTLCommandBufferStatusCommitted;i++) usleep(1000);
+    usleep(20000);
+    BOOL waited=cb.status>=MTLCommandBufferStatusCommitted && cb.status<MTLCommandBufferStatusCompleted &&
+                !h.usedSize && !gate.signaledValue;
+    gate.signaledValue=1;
+    if (dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC))) _exit(75);
+    check(waited && cb.status==MTLCommandBufferStatusCompleted && gate.signaledValue==2 && h.usedSize==page,
+          "wait, bind and signal obey queue order");
+    if (failed || !update(q,t,tile,MTLSparseTextureMappingModeUnmap) || h.usedSize) return NO;
+
+    // The indirect count starts at zero. A GPU blit supplies it and the
+    // arguments after encoding. A CPU read at encoding time cannot pass.
+    struct { uint32_t n; MTLMapIndirectArguments entry; } data={1,{1,0,0,1,1,1,0,0}};
+    id<MTLBuffer> from=[d newBufferWithBytes:&data length:sizeof data options:MTLResourceStorageModeShared];
+    id<MTLBuffer> to=[d newBufferWithLength:sizeof data options:MTLResourceStorageModeShared];
+    if (!from || !to.contents) return NO;
+    memset(to.contents,0,sizeof data);
+    cb=[q commandBuffer];
+    id<MTLBlitCommandEncoder> b=[cb blitCommandEncoder];
+    [b copyFromBuffer:from sourceOffset:0 toBuffer:to destinationOffset:0 size:sizeof data];
+    [b endEncoding];
+    e=[cb resourceStateCommandEncoder];
+    [e updateTextureMapping:t mode:MTLSparseTextureMappingModeMap indirectBuffer:to indirectBufferOffset:0];
+    [e endEncoding];
+    check(finish(cb) && h.usedSize==page && !memcmp(to.contents,&data,sizeof data),
+          "GPU-written mapping arguments read after the blit");
+    if (failed || !update(q,t,tile,MTLSparseTextureMappingModeUnmap) || h.usedSize) return NO;
+
+    cb=[q commandBuffer];
+    e=[cb resourceStateCommandEncoder];
+    [e updateTextureMapping:t mode:MTLSparseTextureMappingModeMap region:MTLRegionMake2D(0,0,3,2) mipLevel:0 slice:0];
+    [e endEncoding];
+    check(!finish(cb) && cb.status==MTLCommandBufferStatusError && cb.error && !h.usedSize,
+          "over-budget region reports failure without partial binding");
+
+    MTLRegion regions[2]={tile,MTLRegionMake2D(2,1,1,1)};
+    NSUInteger levels[2]={0,0}, slices[2]={0,0};
+    cb=[q commandBuffer];
+    e=[cb resourceStateCommandEncoder];
+    [e updateTextureMappings:t mode:MTLSparseTextureMappingModeMap regions:regions mipLevels:levels slices:slices numRegions:2];
+    [e endEncoding];
+    regions[1]=tile; levels[0]=31; slices[1]=7;
+    check(!h.usedSize && finish(cb) && h.usedSize==2*page,"batched updates captured by value");
+    check(update(q,t,MTLRegionMake2D(0,0,3,2),MTLSparseTextureMappingModeUnmap) && !h.usedSize,
+          "release all remaining mappings");
+    return !failed;
+}
+
 int main(int argc,char **argv) { @autoreleasepool {
     if (argc!=2 || geteuid()==0) return 64;
     if (NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious) return 75;
@@ -110,6 +187,7 @@ int main(int argc,char **argv) { @autoreleasepool {
     if (!t || !t.firstMipmapInTail || h.usedSize) return problem("sparse texture without tail",nil);
     check(t.isSparse && t.heap==h,"texture identifies its backing heap");
     id<MTLCommandQueue> q=[d newCommandQueue];
+    if (!ordering(d,q,t,h,page)) return 1;
     MTLRegion r=MTLRegionMake2D(1,0,1,1);
     if (!update(q,t,r,MTLSparseTextureMappingModeMap) || h.usedSize!=page)
         return problem("one tile at a nonzero origin",nil);
