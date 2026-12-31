@@ -1829,6 +1829,9 @@ public:
             IOLockLock(fPowerLock); dcSet(fPower & XIFB_PW_DC6 ? 2 : 1); IOLockUnlock(fPowerLock);
         }
         if (fMuxLock) IOLockUnlock(fMuxLock);
+        // The provider can reprogram the stream *after* scanoutHold(false).
+        // Recheck outside the mux lock. A gated stream is retried at arm time.
+        if (up && !away && r == kIOPMAckImplied) visualResume();
         if (ord==2) hdmiHold(fHdmiDown,false);
         if (up && (away || fPsrLate) && fMuxCall) thread_call_enter(fMuxCall);   // asked back while asleep, the firmware moved the mux, or self refresh still to come
         return r;
@@ -2007,7 +2010,8 @@ private:
     }
     IOReturn modeSet(uint32_t m) {
         const uint32_t old = fMode;
-        if (m == old) return kIOReturnSuccess;
+        // A repeated mode ID does not prove that the pipe kept its colour state.
+        if (m == old) { visualResume(); return kIOReturnSuccess; }
         if (fBig && fFixed13 && fSize[m >> 4].w > fSize[0].w &&
             (!fPlan13[m >> 4].count || !fixedLayout13())) return kIOReturnNotReady;
         if (fBig && !bigShow()) return kIOReturnNotReady;
@@ -2760,7 +2764,7 @@ public:
     static int gPipeMisc, gPipeMiscWas;
     static constexpr uint32_t kPipeMisc = 0x70030, kMiscBits = 1u << 23 | 1u << 8;
     bool miscCapable() const { return fR && !isMtl() && (isDisplay12() || isDisplay13()); }
-    void miscWrite(bool colourWillArm=false) {   // flipLock held
+    void miscWrite(bool colourWillArm=false, bool retry=false) {   // flipLock held
         if (fAciVisual) {
             const bool ready = fR && !fFlipHold && !fWsAsleep && !fPanelOff && !fBlank &&
                                fPwrState == 2 && !fMux.offline && !fMux.away();
@@ -2773,6 +2777,13 @@ public:
             if (ready && v.state == xifb_visual::Applied) {
                 v.gm=rd(XIFB_GAMMA_MODE); v.cm=rd(XIFB_CSC_MODE);
             }
+            // A link can become usable later than PM / WSAA. Check once at
+            // the first accepted flip, up to three if still gated. Never turn
+            // a failed readback into a per-frame rewrite or an unbounded poll.
+            if (!retry) v.recheck = v.qualified && (gPipeMisc || v.owns) ? 3 : 0;
+            if (v.state == xifb_visual::Mismatch || v.state == xifb_visual::Refused ||
+                v.state == xifb_visual::Disabled || (retry && v.state == xifb_visual::Applied))
+                v.recheck = 0;
             if (!v.published || was != v.state || changes != v.changes || v.flags.debug) visualTelemetry();
             return;
         }
@@ -2815,6 +2826,7 @@ public:
         xifb_visual::PanelInfo panel;
         bool conflict=false, qualified=false, published=false, optionColour=false;
         uint32_t gm=0, cm=0;
+        unsigned recheck=0;  // remaining opportunities, serialized by flipLock
     } fVis;
     static bool visualArg(const char *name) { int v = 0; return PE_parse_boot_argn(name, &v, sizeof v); }
     void visualStart() {
@@ -2836,6 +2848,7 @@ public:
         f.linux=visualArg("-xegfx-adlp-visual-linux");
         f.st1=visualArg("-xegfx-adlp-visual-st1");
         f.round=visualArg("-xegfx-adlp-visual-round");
+        f.noDither=visualArg("-xegfx_nodither");
         Flags profile=f; profile.master=fAciVisual;
         v.profile=resolveProfile(profile,&v.conflict);
         // AGDC consults this property only when the operator did not explicitly
@@ -2865,7 +2878,7 @@ public:
         uint32_t a[26] = {};
         a[0] = 1; a[1] = fVis.state;
         a[2] = (fVis.flags.master ? 1u : 0u) | (fVis.flags.debug ? 2u : 0u) | (fVis.flags.spatial ? 4u : 0u) |
-               (fVis.flags.linux ? 8u : 0u) | (fVis.flags.st1 ? 16u : 0u) | (fVis.flags.round ? 32u : 0u);
+               (fVis.flags.linux ? 8u : 0u) | (fVis.flags.st1 ? 16u : 0u) | (fVis.flags.round ? 32u : 0u) | (fVis.flags.noDither ? 64u : 0u);
         a[3] = (uint32_t)fVis.profile; a[4] = fVis.qualified ? 1u : 0u; a[5] = fDevice;
         a[6] = (uint32_t)fEdidLen; a[7] = ((uint32_t)fVis.panel.vendor << 16) | fVis.panel.product;
         a[8] = fVis.panel.bpc; a[9] = fVis.panel.interface;
@@ -2949,6 +2962,12 @@ public:
         const uint32_t stride = pitch ? ((fGopStride & ~0x7ffu) | pitch / (x ? 512u : 64u)) : fGopStride;
         const uint32_t ctl = rd(XIFB_P1_CTL), want = (ctl & ~XIFB_CTL_TILE) | (pitch && x ? XIFB_CTL_TILEX : 0u);
         if ((fXTile || x) && ctl != want) wr(XIFB_P1_CTL, want);   // latched with the stride by the PLANE_SURF write below
+        // All refusals precede this point. Use this same PLANE_SURF write
+        // for colour and pixels so an old address cannot supersede the flip.
+        if (pitch && fAciVisual && fVis.recheck) {
+            --fVis.recheck;
+            miscWrite(true, true);
+        }
         fXTile = pitch && x;
         wr(XIFB_P1_STRIDE, stride);
         wr(XIFB_P1_SURF, surf);

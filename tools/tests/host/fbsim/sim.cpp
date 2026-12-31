@@ -475,6 +475,44 @@ static void hdmi() {
 
 #include "mirror.h"
 
+// The boot driver may report the same mode or finish restoring the link
+// after the WSAA callback. Mutate only the model. The real arm must repair
+// the dither bits, never an unqualified MSA, and preserve unrelated bits.
+static void panelResume() {
+    const bool late = opt.count("late");
+    const uint32_t wanted = sim().args.count("-xegfx_nodither") ? 0x41800140 : 0x41800150;
+    if (late) {
+        step("panel wakes before the eDP stream is ready");
+        to(1);
+        hw().r(0x60410) = 0x21;
+    }
+    hw().r(0x70030) = 0x41000040;
+    if (late) {
+        to(2);
+        if (G(0x70030) != 0x41000040) fault("wrote PIPE_MISC for an incompatible MSA");
+        if (opt.count("exhaust")) {
+            // Keep the incompatible link for all three arm opportunities.
+            use();
+            if (G(0x70030) != 0x41000040) fault("changed an incompatible stream");
+            hw().r(0x60410) = 1;
+            use();
+            if (G(0x70030) != 0x41000040) fault("unbounded colour retries");
+            wsaa(kIOWSAA_Sleep);
+            wsaa(kIOWSAA_Accelerated);
+        }
+        hw().r(0x60410) = 1;
+        step("first valid flip after stream recovery");
+        if (!flip(0x14000000, 7680)) fault("first flip rejected");
+        idle(20);
+    } else {
+        step("IOGraphics repeats the current mode after a reset");
+        IODisplayModeID id; IOIndex depth;
+        if (fb->getCurrentDisplayMode(&id, &depth) || fb->setDisplayMode(id, depth))
+            fault("repeated mode rejected");
+    }
+    if (G(0x70030) != wanted) fault(str("PIPE_MISC %08x after recovery, expected %08x", G(0x70030), wanted));
+}
+
 int main(int argc, char **argv) {
     std::string what = argc > 2 ? argv[2] : ""; for (auto &m : machines()) if (argc > 1 && !strcmp(argv[1], m.name)) M = &m;
     if (!M) { printf("sim <machine> <scenario> [-v] [boot-arg=value]\n"); return 2; }
@@ -486,7 +524,8 @@ int main(int argc, char **argv) {
     }
     boot(); mapped(0x10000000, 0x3000000); mapped(0x14000000, 0x3000000); step("in use"); use(); picture();
     step("a picture in X tiles"); { const bool took = flip(0x10000000, (M->w * 4 + 511) / 512 * 512, true); idle(40); if (took != (M->ver == 12)) fault(took ? "X tiles are taken on a display that cannot read them" : "X tiles are refused"); picture(); use(); picture(); }
-    if (what == "mirror") mirror();
+    if (what == "panelresume") panelResume();
+    else if (what == "mirror") mirror();
     else if (what == "hdmi") hdmi();
     else if (what == "ddc") ddc();
     else if (what == "modes") modes();

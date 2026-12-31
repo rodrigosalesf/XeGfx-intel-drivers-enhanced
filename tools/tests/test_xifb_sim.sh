@@ -48,6 +48,11 @@ done; wait
 for c in start sleep s3 "modes xeintelfbhidpi=1 +modesleep=2"; do
     one acer46a3 $c $ALL -xegfx-adlp-visual +expect_misc=0x01800150 & N=$((N + 1))
 done; wait
+for a in "" "+late=1" "-xegfx_nodither" "-xegfx_nodither +late=1"; do
+    one acer46a3 panelresume -xegfx-adlp-visual $a & N=$((N + 1))
+done; wait
+one acer46a3 panelresume xegfxaci=1 +late=1 +exhaust=1 & N=$((N + 1))
+one acer46a3 start -xegfx_nodither +expect_misc=0x01000050 & N=$((N + 1))
 one acer46a3 start xegfxaci=1 -xegfx-adlp-visual-st1 +expect_misc=0x01800154 & N=$((N + 1))
 one lat7430 start -xegfx-adlp-visual +expect_misc=0 & N=$((N + 1))
 wait

@@ -19,6 +19,15 @@ injected failures, and fixture checks without a running XeGfx installation.
   trees at test and verification time. Historical reports from other
   revisions remain available with the integrity-only form.
 
+## Internal panel recovery
+
+Run `--only visual_reference --require visual_reference --require panel_depth
+--require visual_roundtrip --require xifb_sim --require build_intelfb` with a
+kernel SDK. The simulator changes the hardware model behind the real
+framebuffer. It checks repeated mode selection, a delayed MSA, three
+exhausted retries and the negative dither control. Physical resume and a
+camera comparison on the panel are separate tests.
+
 ## Installed browsers and the main display
 
 Run these clients as the logged-in user with XeGfx at stage 7. Both

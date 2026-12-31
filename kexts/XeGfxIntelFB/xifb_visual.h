@@ -56,6 +56,7 @@ enum class Profile : uint8_t {
     Reference,   // + HDR mode precision: ...150, the word of WhateverXe's CI201/CI203 reference
     St1,         // Reference with the ST1 dither type: ...154, the word of WhateverXe's CI258 Group 1
     Round,       // Reference without truncation: ...050, a negative control (WhateverXe's round arm was worse)
+    NoDither,    // Reference with bit 4 cleared for a diagnostic A/B comparison
 };
 
 inline const char *profileName(Profile p) {
@@ -65,23 +66,25 @@ inline const char *profileName(Profile p) {
     case Profile::Reference: return "reference";
     case Profile::St1:       return "st1";
     case Profile::Round:     return "round";
+    case Profile::NoDither:  return "nodither";
     default:                 return "off";
     }
 }
 
 // Which boot arguments asked for what. Presence-only flags, as the other -xegfx... arguments of
 // this framebuffer: a master switch, at most one profile modifier and a debug note.
-struct Flags { bool master = false, debug = false, spatial = false, linux = false, st1 = false, round = false; };
+struct Flags { bool master = false, debug = false, spatial = false, linux = false, st1 = false, round = false, noDither = false; };
 
 inline Profile resolveProfile(const Flags &f, bool *conflict = nullptr) {
     if (conflict) *conflict = false;
     if (!f.master) return Profile::Off;
-    const unsigned n = (unsigned)f.spatial + (unsigned)f.linux + (unsigned)f.st1 + (unsigned)f.round;
+    const unsigned n = (unsigned)f.spatial + (unsigned)f.linux + (unsigned)f.st1 + (unsigned)f.round + (unsigned)f.noDither;
     if (n > 1) { if (conflict) *conflict = true; return Profile::Off; }   // ambiguous: refuse, keep the firmware's word
     if (f.spatial) return Profile::Spatial;
     if (f.linux) return Profile::Linux;
     if (f.st1) return Profile::St1;
     if (f.round) return Profile::Round;
+    if (f.noDither) return Profile::NoDither;
     return Profile::Reference;
 }
 
@@ -97,6 +100,7 @@ inline Override profileOverride(Profile p) {
     case Profile::Reference: return { dither | quant, kDitherEnable | kDitherTypeSpatial | quant };
     case Profile::St1:       return { dither | quant, kDitherEnable | kDitherTypeSt1 | quant };
     case Profile::Round:     return { dither | quant, kDitherEnable | kDitherTypeSpatial | kHdrModePrecision };
+    case Profile::NoDither:  return { dither | quant, kDitherTypeSpatial | quant };
     case Profile::Off:       break;
     }
     return { 0, 0 };

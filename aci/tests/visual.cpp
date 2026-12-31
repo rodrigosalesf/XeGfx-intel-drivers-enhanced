@@ -35,6 +35,24 @@ int main(){
     assert(aci_target(0x8086,0x46a3)); assert(!aci_target(0x1002,0x46a3));
     assert(!aci_target(0x8086,0xffff)); assert(!aci_target(0x8086,0x46a6));
     const auto p=Profile::Reference;
+    // Negative control toggles bit 4 alone relative to Reference. Link
+    // negotiation, the BPC field and the original restore mask are identical.
+    Flags flags;
+    flags.noDither=true;
+    assert(resolveProfile(flags)==Profile::Off);
+    flags.master=true;
+    assert(resolveProfile(flags)==Profile::NoDither);
+    flags.linux=true;
+    bool conflict=false;
+    assert(resolveProfile(flags,&conflict)==Profile::Off && conflict);
+    for (uint32_t word : {0x01000050u,0x41000040u,0x01800154u,0x0180015cu}) {
+        Pipe io; VisualPolicy s; io.live=word;
+        const auto ref=planPipeMisc(word,p);
+        s.step(io,Profile::NoDither,true,true,true,false);
+        assert(ref.applicable && s.state==Applied && (io.live^ref.target)==0x10u);
+        s.step(io,Profile::NoDither,true,true,false,false);
+        assert(io.live==word && !s.owns);
+    }
     for(int i=0;i<16;i++) {
         Pipe io; VisualPolicy s;
         bool ready=true, target=true;

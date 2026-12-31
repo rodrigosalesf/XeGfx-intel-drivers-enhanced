@@ -4,6 +4,11 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Recheck opt-in 46a3 pipe colour after the provider resumes and when the
+  same mode is selected. Retry a late eDP stream on at most three accepted
+  flips, sharing the plane latch. With an eligible visual profile,
+  `-xegfx_nodither` isolates spatial dithering for comparison with Reference.
+
 - Reject Intel object-stage pipelines before submission. The previous
   indirect sequence lost the device and a bounded laboratory variant
   failed pixel readback. Keep the latter out of release builds. Move
