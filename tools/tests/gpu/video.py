@@ -117,6 +117,23 @@ def main():
             for direct in (0, 1):
                 decode(f'{codec}-{direct}', 'xevtmovdylib', codec + '.mp4', codec + '.md5', 60, direct)
 
+        hevc10('3840x2160', 12, 'pool.mp4')
+        txt = run('hdr-pool', [exe / 'xevtmovdylib', 'pool.mp4', 'check'], XEVT_REQUIRE_HDR10='1',
+                  NOMD5='1', XEVIDEO_DIRECT='1', XEVT_HOLD_PICTURES='1')
+        require('xevt: decoder image ' + str(lib) + '\n' in txt and 'hardware yes' in txt and
+                'output 12 pictures, 12 IOSurface, 12 HDR10, 0 errors' in txt and
+                '12 frames, 0 errors; 12 direct copies in the process' in txt, 'pool fixture')
+        held = re.findall(r'client held 12 distinct surfaces, (\d+) IOSurface bytes', txt)
+        cached = re.findall(r'xehost: released (\d+) cached imports, (\d+) IOSurface bytes', txt)
+        require(len(held) == len(cached) == 1, 'pool accounting')
+        count, retained = map(int, cached[0])
+        extent = int(held[0])
+        require(extent % 12 == 0 and extent > 256 << 20 and
+                count == (256 << 20) // (extent // 12) and retained == count * (extent // 12),
+                f'pool retained {count} imports using {retained} bytes of {extent}')
+        summary['pool'] = {'surfaces': 12, 'client_bytes': extent, 'cached_surfaces': count, 'cached_bytes': retained}
+        passed('hdr-pool', f'12 direct, {count} cached, {retained} IOSurface bytes')
+
         if args.long_hdr:
             hevc10('3840x2160', 90, 'short.mp4')
             ffmpeg('loop', ['-stream_loop', '99', '-i', 'short.mp4', '-c', 'copy', '-tag:v', 'hvc1', 'long.mp4'])

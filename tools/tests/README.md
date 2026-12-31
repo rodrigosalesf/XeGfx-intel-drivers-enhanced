@@ -79,6 +79,19 @@ checks that a recent import survives eviction ahead of a cold one, and
 observes its later release with weak references. This measures reuse and
 the bound on the cache. Frame rate and energy require separate measurements.
 
+### Video memory budget
+
+The `video_planes` host cases simulate reuse, import failure, fallback
+and count and byte limits with the real importer under sanitizers.
+`gpu_video` also retains twelve distinct 4K Main10 output frames, verifies
+their HDR tags and direct copy count, and compares allocations with the
+live import list at invalidation. This case needs about 285 MiB for the
+pictures in addition to the decoder and encoder working sets. Rebuild
+both the library and the movie client with `video/build.sh`. The cache
+limit is per decoder. The reported allocation sizes do not measure total
+wired memory or process footprint. The client retains all twelve pictures
+until it finishes decoding, regardless of decoder cache eviction.
+
 ### VideoToolbox to Metal
 
 Run `--gpu --provider FILE --translator FILE --video-bin DIR --only gpu_video_metal --require gpu_video_metal`

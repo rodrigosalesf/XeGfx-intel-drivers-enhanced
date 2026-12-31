@@ -2,6 +2,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOSurface/IOSurface.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -45,22 +46,51 @@ static void drop(XeHost *h, int i)
 {
     if (h->e[i].buf) h->DestroyBuffer(h->dev, h->e[i].buf, NULL);
     if (h->e[i].mem) h->FreeMemory(h->dev, h->e[i].mem, NULL);
-    if (h->e[i].surf) CFRelease(h->e[i].surf);
+    if (h->e[i].surf) {
+        h->cachedBytes-=h->e[i].charge;
+        CFRelease(h->e[i].surf);
+    }
     memset(&h->e[i], 0, sizeof h->e[i]);
 }
-void xehost_close(XeHost *h) { if (h->dev) for (int i = 0; i < XEHOST_MAX; i++) drop(h, i); memset(h, 0, sizeof *h); }
-
-static VkBuffer import(XeHost *h, uint8_t *base, size_t size)
+void xehost_close(XeHost *h)
 {
-    int s = 0;   // a surface already mapped, else the least recently used place. Every copy is waited for, so none is in use
+    const bool report=h->dev && getenv("XEVT_LOG")!=NULL;
+    size_t capacity=0;
+    unsigned entries=0;
+    if (h->dev) for (int i=0;i<XEHOST_MAX;i++) {
+        if (report && h->e[i].surf) {
+            capacity+=IOSurfaceGetAllocSize((IOSurfaceRef)h->e[i].surf);
+            ++entries;
+        }
+        drop(h,i);
+    }
+    if (entries)
+        fprintf(stderr,"xehost: released %u cached imports, %zu IOSurface bytes\n",entries,capacity);
+    memset(h,0,sizeof *h);
+}
+
+static VkBuffer import(XeHost *h, uint8_t *base, size_t size, size_t capacity)
+{
+    int s=-1;
     for (int i = 0; i < XEHOST_MAX; i++) {
         if (h->e[i].surf == xehost_surface && h->e[i].base == base && h->e[i].size == size) { h->e[i].used = ++h->tick; return h->e[i].buf; }
-        if (h->e[i].used < h->e[s].used) s = i;
+        if (!h->e[i].surf) s=i;
     }
-    drop(h, s);
     VkMemoryHostPointerPropertiesEXT hp = { VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
     const VkExternalMemoryHandleTypeFlagBits ht = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
     if (h->HostProps(h->dev, ht, base, &hp) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (!(hp.memoryTypeBits & h->hostTypes)) return VK_NULL_HANDLE;
+    // A retained IOSurface may be much larger than the visible rectangle.
+    // Each copy has completed before the next target is requested. Retire
+    // cold entries until both the count and whole-surface budgets fit.
+    while (s<0 || h->cachedBytes>XEHOST_BYTES-capacity) {
+        int oldest=-1;
+        for (int i=0;i<XEHOST_MAX;i++)
+            if (h->e[i].surf && (oldest<0 || h->e[i].used<h->e[oldest].used)) oldest=i;
+        if (oldest<0) return VK_NULL_HANDLE;
+        drop(h,oldest);
+        s=oldest;
+    }
     VkExternalMemoryBufferCreateInfo eb = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, NULL, ht };
     VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &eb, 0, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
     if (h->CreateBuffer(h->dev, &bi, NULL, &h->e[s].buf) != VK_SUCCESS) { h->e[s].buf = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
@@ -71,6 +101,8 @@ static VkBuffer import(XeHost *h, uint8_t *base, size_t size)
     if (!t || r.size > size || h->AllocateMemory(h->dev, &ai, NULL, &h->e[s].mem) != VK_SUCCESS) { h->e[s].mem = VK_NULL_HANDLE; drop(h, s); return VK_NULL_HANDLE; }
     if (h->BindBufferMemory(h->dev, h->e[s].buf, h->e[s].mem, 0) != VK_SUCCESS) { drop(h, s); return VK_NULL_HANDLE; }
     h->e[s].surf = CFRetain(xehost_surface); h->e[s].base = base; h->e[s].size = size; h->e[s].used = ++h->tick;
+    h->e[s].charge=capacity;
+    h->cachedBytes+=capacity;
     return h->e[s].buf;
 }
 
@@ -92,7 +124,7 @@ VkBuffer xehost_target(XeHost *h, uint8_t *y, size_t ystride, uint8_t *uv, size_
     const uintptr_t addr=(uintptr_t)IOSurfaceGetBaseAddress(surface), ya=(uintptr_t)y, ua=(uintptr_t)uv;
     const size_t capacity=IOSurfaceGetAllocSize(surface), mask=(size_t)h->align-1;
     const uintptr_t start=ya & ~(uintptr_t)mask;
-    if (!addr || start<addr || ua<ya || ua-ya>((size_t)1<<28) || ((ya-start)|(ua-start))%4 ||
+    if (!addr || capacity>XEHOST_BYTES || start<addr || ua<ya || ua-ya>((size_t)1<<28) || ((ya-start)|(ua-start))%4 ||
         capacity>UINTPTR_MAX-addr || ua-addr>capacity) return VK_NULL_HANDLE;
     const size_t split=ua-ya, remaining=capacity-(ua-addr);
     if (split<ybytes || hgt-1>(split-ybytes)/ystride ||
@@ -102,7 +134,7 @@ VkBuffer xehost_target(XeHost *h, uint8_t *y, size_t ystride, uint8_t *uv, size_
     const size_t size=(end+mask)&~mask;
     if (size>capacity-(start-addr)) return VK_NULL_HANDLE;
     uint8_t *base=(uint8_t *)start;
-    VkBuffer b = import(h, base, size);
+    VkBuffer b = import(h, base, size, capacity);
     if (!b) { if (++h->refused >= 8 && !h->direct) h->on = false; return VK_NULL_HANDLE; }
     h->direct++;
     c[0] = (VkBufferImageCopy){ (VkDeviceSize)(ya-start), (uint32_t)(ystride / bps), 0, { VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1 },

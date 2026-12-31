@@ -4,6 +4,9 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Bound each direct video decoder cache to 256 MiB and 24 entries.
+  Account for the entire retained IOSurface. Older imports leave first
+  and oversized frames keep the existing staging fallback.
 - Verify VideoToolbox output in a separate Metal process, including
   direct and staged video planes and an independent 4K Main10 reference.
 - Keep recently used host images hot when a client reopens the same

@@ -6,6 +6,7 @@
 #include <assert.h>
 #include <mach-o/dyld.h>
 #include <stdint.h>
+#include <sys/mman.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,6 +88,9 @@ static XeHost fixture(void) {
         .FreeMemory=release, .BindBufferMemory=bind, .GetBufferMemoryRequirements=needs };
 }
 static void finish(XeHost *h) {
+    size_t capacity=0;
+    for (unsigned i=0;i<33;i++) capacity+=surfaces[i].refs*surfaces[i].size;
+    assert(capacity==h->cachedBytes && capacity<=256u*1024*1024);
     xehost_surface=NULL;
     xehost_close(h);
     assert(t.live==0 && t.retains==t.releases && t.created==t.destroyed && t.allocated==t.freed);
@@ -174,10 +178,68 @@ static void lifetime(void) {
         finish(&h);
     }
 }
+static VkBuffer frame(XeHost *h, unsigned index, VkBufferImageCopy c[2]) {
+    struct Surface *s=&surfaces[index];
+    xehost_surface=s;
+    return xehost_target(h,s->start,256,s->start+4096,512,2,4,65,15,2,c);
+}
+
+static void budget(void) {
+    // The import is small but retaining the surface keeps its *whole*
+    // allocation live. Reserve virtual address space only. No GPU touches it.
+    const size_t mib=1u<<20, chunk=24*mib, span=12*chunk;
+    uint8_t *mem=mmap(NULL,span,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+    assert(mem!=MAP_FAILED);
+    XeHost h=fixture();
+    VkBufferImageCopy c[2]={0};
+    for (unsigned i=0;i<12;i++) {
+        surfaces[i].start=mem+i*chunk;
+        surfaces[i].size=chunk;
+    }
+    for (unsigned i=0;i<10;i++) assert(frame(&h,i,c));
+    assert(frame(&h,0,c) && frame(&h,10,c) && frame(&h,11,c));
+    verify("charge full allocation, preserve recent import",t.live==10 && t.imports==12 &&
+           surfaces[0].refs==1 && surfaces[1].refs==0 && surfaces[2].refs==0 && surfaces[11].refs==1);
+    finish(&h);
+
+    h=fixture();
+    for (unsigned i=0;i<12;i++) {
+        surfaces[i].start=mem+i*chunk;
+        surfaces[i].size=chunk;
+    }
+    for (unsigned i=0;i<4;i++) assert(frame(&h,i,c));
+    surfaces[4].size=8*chunk;
+    assert(frame(&h,4,c));
+    verify("evict multiple imports for a larger surface",t.live==3 && !surfaces[0].refs &&
+           !surfaces[1].refs && surfaces[2].refs && surfaces[3].refs && surfaces[4].refs);
+    finish(&h);
+
+    h=fixture();
+    surfaces[0].start=mem;
+    surfaces[0].size=256*mib+4096;
+    VkBufferImageCopy before[2];
+    memset(c,0xc1,sizeof c);
+    memcpy(before,c,sizeof c);
+    unsigned declined=0;
+    for (unsigned i=0;i<12;i++) declined+=!frame(&h,0,c);
+    verify("oversized allocation falls back without poisoning later imports",
+           declined==12 && h.on && !h.refused && !t.live && !t.imports && !memcmp(before,c,sizeof c));
+    surfaces[0].size=256*mib;
+    verify("exact budget is admitted",frame(&h,0,c) && t.live==1 && t.imports==1);
+    surfaces[1].size=8192;
+    t.failure=HostFail;
+    verify("unsupported host leaves hot entries intact",!frame(&h,1,c) && t.live==1 && surfaces[0].refs==1);
+    t.failure=None;
+    verify("admit after a failed import",frame(&h,1,c) && t.live==1 && !surfaces[0].refs && surfaces[1].refs);
+    finish(&h);
+    assert(!munmap(mem,span));
+}
+
 int main(void) {
     invalid_cases();
     import_failures();
     lifetime();
+    budget();
     verify("acquiring or evicting a target is not a completed copy",xehost_copies==0);
     for (uint32_t i=0;i<_dyld_image_count();i++) {
         const char *name = _dyld_get_image_name(i);

@@ -8,6 +8,7 @@
 #import <AVFoundation/AVFoundation.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <VideoToolbox/VideoToolbox.h>
+#include <IOSurface/IOSurface.h>
 #include <dlfcn.h>
 #include <stdio.h>
 #include <time.h>
@@ -20,6 +21,12 @@ int32_t NMXVT_Register(int rating);
 static NSMutableDictionary<NSNumber *, NSString *> *gGot;
 static int gErrs, gN, gIOSurface, gHDR;
 static BOOL gNoReadback, gRequireHDR;
+// Keep the first twelve pictures live to exercise a decoder that cannot
+// recycle one IOSurface. Only used by the explicit pool test.
+enum { HoldCount=12 };
+static CVPixelBufferRef held[HoldCount];
+static unsigned nHeld;
+static BOOL holdPictures;
 static uint64_t footprint(void)
 {
     task_vm_info_data_t m={0};
@@ -50,6 +57,8 @@ static void out_cb(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, CVIm
         attachment_matches(img,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_2020) &&
         attachment_matches(img,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) &&
         attachment_matches(img,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_2020)) ++gHDR;
+    if (holdPictures && nHeld<HoldCount && CVPixelBufferGetIOSurface(img))
+        held[nHeld++]=CVPixelBufferRetain(img);
     if (gNoReadback) {
         if (gN==1 || gN==120 || gN%300==0) { printf("memory frame=%d footprint=%llu\n",gN,footprint()); fflush(stdout); }
         return;
@@ -80,6 +89,7 @@ int main(int argc, char **argv)
         const bool mkref = !strcmp(argv[2], "ref");
         gNoReadback=getenv("NOMD5")!=NULL;
         gRequireHDR=getenv("XEVT_REQUIRE_HDR10")!=NULL;
+        holdPictures=getenv("XEVT_HOLD_PICTURES")!=NULL;
         if ((mkref || !strcmp(argv[2],"ours")) && argc < 4) return 2;
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@(argv[1])] options:nil];
         AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
@@ -126,6 +136,18 @@ int main(int argc, char **argv)
         if (VTDecompressionSessionFinishDelayedFrames(ses)) ++gErrs;
         if (VTDecompressionSessionWaitForAsynchronousFrames(ses)) ++gErrs;
         const double ms = now_ms() - t0, cpu = cpu_ms() - c0;
+        if (holdPictures) {
+            size_t bytes=0;
+            for (unsigned i=0;i<nHeld;i++) {
+                IOSurfaceRef s=CVPixelBufferGetIOSurface(held[i]);
+                bytes+=IOSurfaceGetAllocSize(s);
+                for (unsigned j=0;j<i;j++)
+                    if (IOSurfaceGetID(s)==IOSurfaceGetID(CVPixelBufferGetIOSurface(held[j]))) ++gErrs;
+            }
+            printf("client held %u distinct surfaces, %zu IOSurface bytes\n",nHeld,bytes);
+            for (unsigned i=0;i<nHeld;i++) CVPixelBufferRelease(held[i]);
+            if (nHeld!=HoldCount) ++gErrs;
+        }
         VTDecompressionSessionInvalidate(ses); CFRelease(ses);
         printf("output %d pictures, %d IOSurface, %d HDR10, %d errors\n",gN,gIOSurface,gHDR,gErrs);
         if (gRequireHDR && (!gN || gHDR!=gN || gIOSurface!=gN)) return 1;

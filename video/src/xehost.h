@@ -10,13 +10,16 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
-enum { XEHOST_MAX = 24 };
+// Per decoder. Count full retained IOSurfaces, including non-visible padding.
+// Match the 256 MiB ceiling used by the Metal host-image cache.
+enum { XEHOST_MAX = 24, XEHOST_BYTES = 256u << 20 };
 typedef struct {
     bool on; VkDevice dev; VkDeviceSize align; uint32_t hostTypes;
     PFN_vkCreateBuffer CreateBuffer; PFN_vkDestroyBuffer DestroyBuffer; PFN_vkAllocateMemory AllocateMemory; PFN_vkFreeMemory FreeMemory;
     PFN_vkBindBufferMemory BindBufferMemory; PFN_vkGetBufferMemoryRequirements GetBufferMemoryRequirements;
     PFN_vkGetMemoryHostPointerPropertiesEXT HostProps;
-    struct { const void *surf; uint8_t *base; size_t size; VkBuffer buf; VkDeviceMemory mem; uint64_t used; } e[XEHOST_MAX];
+    struct { const void *surf; uint8_t *base; size_t size, charge; VkBuffer buf; VkDeviceMemory mem; uint64_t used; } e[XEHOST_MAX];
+    size_t cachedBytes;
     uint64_t tick; unsigned direct, refused;
 } XeHost;
 
