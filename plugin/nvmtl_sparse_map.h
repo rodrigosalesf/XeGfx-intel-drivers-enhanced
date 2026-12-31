@@ -12,6 +12,21 @@
 #include <string.h>
 #include "nvmtl_sparse_query.h"
 
+/* Validate the entire opaque address range before computing per-layer
+ * offsets. The stride is in image space, not an allocation size. */
+static inline uint32_t nvmtl_sparse_tail_pages(uint32_t layers, int shared, uint64_t size,
+                                               uint64_t offset, uint64_t stride, uint64_t image_bytes)
+{
+    const uint64_t page = NVMTL_SPARSE_BLOCK_BYTES;
+    if (!layers || !size || size % page || offset % page ||
+        offset > image_bytes || size > image_bytes - offset) return 0;
+    const uint32_t n = shared ? 1u : layers;
+    if (n > 1 && (stride < size || stride % page ||
+                  (uint64_t)(n - 1) > (image_bytes - offset - size) / stride)) return 0;
+    if (size / page > UINT32_MAX / n) return 0;
+    return (uint32_t)(size / page) * n;
+}
+
 typedef struct { uint32_t tx, ty, tz;     /* tile index at the level */
                  uint32_t x, y, z;        /* texel offset of the block */
                  uint32_t w, h, d; } nvmtl_sparse_tile;   /* texel extent, clipped at the level's edge */

@@ -281,8 +281,8 @@ typedef struct { uint32_t mip, layer, x, y, z, w, h, d; uint64_t mem_off; } nvmt
 int  nvmtl_vk_sparse_textures_ok(void);
 uint64_t nvmtl_vk_timestamp_frequency(void);
 int  nvmtl_vk_image_create_sparse(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t mips, uint32_t layers, nvk_image *out);
-/* binds (mem != NULL) or unbinds (mem == NULL) the blocks, and the mip tail when tail_size_to_bind != 0 (at tail_mem_off); waits for the bind */
-int  nvmtl_vk_image_sparse_bind(nvk_image *img, void *mem, const nvmtl_vk_sparse_blk *blk, uint32_t n, uint64_t tail_mem_off, int bind_tail);
+/* tail_layer is -1 for regular tiles. A nonnegative index selects one opaque tail. */
+int  nvmtl_vk_image_sparse_bind(nvk_image *img, void *mem, const nvmtl_vk_sparse_blk *blk, uint32_t n, uint64_t tail_mem_off, int tail_layer);
 int  nvmtl_vk_ms_storage_ok(void);
 int  nvmtl_vk_sparse_granularity(uint32_t vkfmt, int is3d, uint32_t samples, uint32_t out[3]);   /* the device's sparse block shape, 0 on success */
 int  nvmtl_vk_cap_float32_filtering(void);   /* MTLDevice capability answers decided from the Vulkan bits (nvmtl_caps_query.h) */

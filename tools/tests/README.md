@@ -76,8 +76,18 @@ The client first checks default refusal, then sets `NVMTL_SPARSE_TEXTURES=1`
 only in a private process. It requires a sparse queue, single-aspect
 RGBA8 images with standard 64 KiB blocks and a compatible memory type.
 It compares interior and clipped-edge transfers including row padding,
-repeated mapping and heap accounting. This checks 2D textures, without
-reading unbound pixels or assuming sparse buffers or a Metal 4 queue.
+repeated mapping and heap accounting. The array test checks two layers
+independently, including a 512 by 512 image with ten mips. It never
+reads unbound pixels. Mapping the first packed mip maps the tail of
+that slice on demand. Resources which cannot isolate layer residency
+are refused. This does not qualify sparse buffers or Metal 4 queues.
+
+The [Metal tail rules](https://developer.apple.com/documentation/metal/assigning-memory-to-sparse-textures)
+and [Vulkan sparse requirements](https://docs.vulkan.org/refpages/latest/refpages/source/VkSparseImageMemoryRequirements.html)
+guide the translation. For the ANV layout see the MIT-licensed reference
+Mesa 26.3.0-devel, `src/intel/vulkan/anv_sparse.c`, revision
+`bffd91947efc1932da99aca69fc540d6d4201b0c`. The driver queries the running
+implementation for the image offsets and stride.
 
 The resource-state encoder records a submission boundary. It captures
 direct regions by value and retains shared indirect lists through the

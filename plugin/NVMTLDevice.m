@@ -1712,21 +1712,36 @@ id nvmtl_sparse_heap_texture(NVMTLHeap *heap, MTLTextureDescriptor *d) {
         nvmtl_vk_image_destroy(&t->_i);
         return nil;
     }
-    if (si->tail_size && si->first_tail < si->mips) {
-        const uint32_t pages = (uint32_t)((si->tail_size + NVMTL_SPARSE_BLOCK_BYTES - 1) / NVMTL_SPARSE_BLOCK_BYTES);
-        int first;
-        @synchronized (heap) { first = nvmtl_page_alloc_run(&heap->_pool, pages); heap->_used = (NSUInteger)heap->_pool.used * NVMTL_SPARSE_BLOCK_BYTES; }
-        if (first < 0) { nvlog("sparse heap: no room for the %u-page mip tail -> nil", pages); nvmtl_vk_image_destroy(&t->_i); return nil; }
-        t->_sparseTailFirst = first; t->_sparseTailPages = pages;
-        if (nvmtl_vk_image_sparse_bind(&t->_i, heap->_hm.mem, NULL, 0, (uint64_t)first * NVMTL_SPARSE_BLOCK_BYTES, 1) != 0) {
-            t->_sparseTailPages = 0;
-            @synchronized (heap) { for (uint32_t k = 0; k < pages; k++) nvmtl_page_free(&heap->_pool, (uint32_t)first + k); heap->_used = (NSUInteger)heap->_pool.used * NVMTL_SPARSE_BLOCK_BYTES; }
-            nvmtl_vk_image_destroy(&t->_i); return nil; }
-    }
+    // Metal allocates a tail on the first map of that slice, not at texture creation.
+    t->_sparseTailPages = (uint32_t)(si->tail_size / NVMTL_SPARSE_BLOCK_BYTES);
+    if (t->_sparseTailPages) t->_sparseTails = [NSMutableDictionary new];
     t->_sparseHeap = heap; t->_sparseTiles = [NSMutableDictionary new];
     nvlog("sparse heap: %lux%lu texture, %u level(s), block %ux%u, tail from level %u -> %p", (unsigned long)d.width, (unsigned long)d.height, si->mips, si->gran[0], si->gran[1], si->first_tail, (__bridge void *)t);
     return t;
 }
+static int nvmtl_sparse_tail_update(NVMTLTexture *t, NSUInteger slice, BOOL map) {
+    NVMTLHeap *heap=t->_sparseHeap;
+    const uint32_t n=t->_sparseTailPages;
+    if (!n) return NVMTL_SPARSE_NOT_SUBMITTED;
+    @synchronized (heap) {
+        NSNumber *have=t->_sparseTails[@(slice)];
+        if (map == (have != nil)) return NVMTL_SPARSE_OK;
+        int first=map ? nvmtl_page_alloc_run(&heap->_pool,n) : have.intValue;
+        if (first<0) return NVMTL_SPARSE_NOT_SUBMITTED;
+        int rc=nvmtl_vk_image_sparse_bind(&t->_i,map ? heap->_hm.mem : NULL,NULL,0,
+                                           (uint64_t)first*NVMTL_SPARSE_BLOCK_BYTES,(int)slice);
+        if (rc==NVMTL_SPARSE_OK) {
+            if (map) t->_sparseTails[@(slice)]=@(first);
+            else [t->_sparseTails removeObjectForKey:@(slice)];
+        }
+        // The queue retains the texture after an indeterminate submission.
+        if ((map && rc==NVMTL_SPARSE_NOT_SUBMITTED) || (!map && rc==NVMTL_SPARSE_OK))
+            for (uint32_t i=0;i<n;++i) nvmtl_page_free(&heap->_pool,(uint32_t)first+i);
+        heap->_used=(NSUInteger)heap->_pool.used*NVMTL_SPARSE_BLOCK_BYTES;
+        return rc;
+    }
+}
+
 int nvmtl_sparse_update(id<MTLTexture> tex, MTLSparseTextureMappingMode mode, MTLRegion r, NSUInteger mip, NSUInteger slice) {
     NVMTLTexture *t = [(id)tex isKindOfClass:[NVMTLTexture class]] ? (NVMTLTexture *)tex : nil;
     NVMTLHeap *heap = t ? t->_sparseHeap : nil; const nvmtl_vk_sparse_info *si = t ? t->_i.sparse : NULL;
@@ -1736,8 +1751,11 @@ int nvmtl_sparse_update(id<MTLTexture> tex, MTLSparseTextureMappingMode mode, MT
         mip >= si->mips || slice >= si->layers ||
         (mode != MTLSparseTextureMappingModeMap && mode != MTLSparseTextureMappingModeUnmap)) {
         nvlog("updateTextureMapping: region/level/slice outside what a 2D sparse texture has - refused"); return NVMTL_SPARSE_NOT_SUBMITTED; }
-    const char *why = nvmtl_sparse_region_refusal(si->w, si->h, 1, (uint32_t)mip, si->first_tail, si->gran, org, size);
+    const BOOL tail = mip==si->first_tail;
+    const char *why = nvmtl_sparse_region_refusal(si->w, si->h, 1, (uint32_t)mip,
+                                                   tail ? si->mips : si->first_tail, si->gran, org, size);
     if (why) { nvlog("updateTextureMapping: %s - refused", why); return NVMTL_SPARSE_NOT_SUBMITTED; }
+    if (tail) return nvmtl_sparse_tail_update(t,slice,mode==MTLSparseTextureMappingModeMap);
     const uint64_t count = (uint64_t)size[0] * size[1];
     if (count > 65536) { nvlog("updateTextureMapping: %llu tile blocks in one call is over the 65536 limit - refused", (unsigned long long)count); return NVMTL_SPARSE_NOT_SUBMITTED; }
     nvmtl_sparse_tile *tiles = calloc((size_t)count, sizeof *tiles);
@@ -1765,7 +1783,7 @@ int nvmtl_sparse_update(id<MTLTexture> tex, MTLSparseTextureMappingMode mode, MT
         }
         for (int off = 0; off < m; off += 4096) {
             const int chunk = m - off < 4096 ? m - off : 4096;
-            const int rc = nvmtl_vk_image_sparse_bind(&t->_i, map ? heap->_hm.mem : NULL, blk + off, (uint32_t)chunk, 0, 0);
+            const int rc = nvmtl_vk_image_sparse_bind(&t->_i, map ? heap->_hm.mem : NULL, blk + off, (uint32_t)chunk, 0, -1);
             if (rc != NVMTL_SPARSE_OK) {
                 result=rc;
                 // Return only pages that definitely never reached the queue.

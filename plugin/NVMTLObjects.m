@@ -1749,7 +1749,9 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (_sparseHeap) {   // a sparse texture's pages go back to its heap (the mapped blocks and the mip tail)
         @synchronized (_sparseHeap) {
             for (NSNumber *page in _sparseTiles.allValues) nvmtl_page_free(&_sparseHeap->_pool, page.unsignedIntValue);
-            for (uint32_t k = 0; k < _sparseTailPages; k++) nvmtl_page_free(&_sparseHeap->_pool, (uint32_t)_sparseTailFirst + k);
+            for (NSNumber *start in _sparseTails.allValues)
+                for (uint32_t k = 0; k < _sparseTailPages; k++)
+                    nvmtl_page_free(&_sparseHeap->_pool, start.unsignedIntValue + k);
             _sparseHeap->_used = (NSUInteger)_sparseHeap->_pool.used * NVMTL_SPARSE_BLOCK_BYTES;
         }
     }

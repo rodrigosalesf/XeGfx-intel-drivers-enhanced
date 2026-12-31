@@ -12,16 +12,23 @@ static BOOL finish(id<MTLCommandBuffer> cmd) {
     return cmd.status==MTLCommandBufferStatusCompleted && !cmd.error;
 }
 
-static BOOL update(id<MTLCommandQueue> q,id<MTLTexture> tex,MTLRegion r,MTLSparseTextureMappingMode mode) {
+static BOOL update_at(id<MTLCommandQueue> q,id<MTLTexture> tex,MTLRegion r,MTLSparseTextureMappingMode mode,
+                      NSUInteger level,NSUInteger slice,BOOL reject) {
     id<MTLCommandBuffer> cb=[q commandBuffer];
     id<MTLResourceStateCommandEncoder> e=[cb resourceStateCommandEncoder];
     if (!e) return NO;
-    [e updateTextureMapping:tex mode:mode region:r mipLevel:0 slice:0];
+    [e updateTextureMapping:tex mode:mode region:r mipLevel:level slice:slice];
     [e endEncoding];
-    return finish(cb);
+    const BOOL ok=finish(cb);
+    return reject ? !ok && cb.status==MTLCommandBufferStatusError && cb.error!=nil : ok;
 }
 
-static BOOL transfer(id<MTLDevice> d,id<MTLCommandQueue> q,id<MTLTexture> t,MTLRegion pixels,unsigned seed) {
+static BOOL update(id<MTLCommandQueue> q,id<MTLTexture> tex,MTLRegion r,MTLSparseTextureMappingMode mode) {
+    return update_at(q,tex,r,mode,0,0,NO);
+}
+
+static BOOL transfer_at(id<MTLDevice> d,id<MTLCommandQueue> q,id<MTLTexture> t,MTLRegion pixels,
+                        unsigned seed,NSUInteger level,NSUInteger slice,BOOL write) {
     const NSUInteger bytes=pixels.size.width*4, stride=(bytes+255)&~255ul, capacity=stride*pixels.size.height;
     id<MTLBuffer> src=[d newBufferWithLength:capacity options:MTLResourceStorageModeShared];
     id<MTLBuffer> dst=[d newBufferWithLength:capacity options:MTLResourceStorageModeShared];
@@ -29,17 +36,19 @@ static BOOL transfer(id<MTLDevice> d,id<MTLCommandQueue> q,id<MTLTexture> t,MTLR
     uint8_t *p=src.contents, *r=dst.contents;
     memset(r,0xa5,capacity);
     for (NSUInteger i=0;i<capacity;i++) p[i]=(uint8_t)(i*17u+i/stride+seed);
+    if (write) {
+        id<MTLCommandBuffer> cb=[q commandBuffer];
+        id<MTLBlitCommandEncoder> b=[cb blitCommandEncoder];
+        if (!b) return NO;
+        [b copyFromBuffer:src sourceOffset:0 sourceBytesPerRow:stride sourceBytesPerImage:capacity
+               sourceSize:pixels.size toTexture:t destinationSlice:slice destinationLevel:level destinationOrigin:pixels.origin];
+        [b endEncoding];
+        if (!finish(cb)) return NO;
+    }
     id<MTLCommandBuffer> cb=[q commandBuffer];
     id<MTLBlitCommandEncoder> b=[cb blitCommandEncoder];
     if (!b) return NO;
-    [b copyFromBuffer:src sourceOffset:0 sourceBytesPerRow:stride sourceBytesPerImage:capacity
-           sourceSize:pixels.size toTexture:t destinationSlice:0 destinationLevel:0 destinationOrigin:pixels.origin];
-    [b endEncoding];
-    if (!finish(cb)) return NO;
-    cb=[q commandBuffer];
-    b=[cb blitCommandEncoder];
-    if (!b) return NO;
-    [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:pixels.origin sourceSize:pixels.size
+    [b copyFromTexture:t sourceSlice:slice sourceLevel:level sourceOrigin:pixels.origin sourceSize:pixels.size
                toBuffer:dst destinationOffset:0 destinationBytesPerRow:stride destinationBytesPerImage:capacity];
     [b endEncoding];
     if (!finish(cb)) return NO;
@@ -51,6 +60,69 @@ static BOOL transfer(id<MTLDevice> d,id<MTLCommandQueue> q,id<MTLTexture> t,MTLR
     printf("visible_bytes=%lu incorrect=%u changed_padding=%u\n",
            (unsigned long)(bytes*pixels.size.height),bad,padding);
     return !bad && !padding;
+}
+
+static BOOL transfer(id<MTLDevice> d,id<MTLCommandQueue> q,id<MTLTexture> t,MTLRegion pixels,unsigned seed) {
+    return transfer_at(d,q,t,pixels,seed,0,0,YES);
+}
+
+static BOOL arrays(id<MTLDevice> d,id<MTLCommandQueue> q,id<MTLHeap> h,MTLSize tile,NSUInteger page) {
+    const MTLRegion block=MTLRegionMake2D(0,0,1,1);
+    const MTLRegion pixels=MTLRegionMake2D(0,0,tile.width,tile.height);
+    MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        width:4*tile.width height:4*tile.height mipmapped:NO];
+    td.storageMode=MTLStorageModePrivate;
+    td.textureType=MTLTextureType2DArray;
+    td.arrayLength=2;
+    td.usage=MTLTextureUsageShaderRead;
+    const MTLSparseTextureMappingMode map=MTLSparseTextureMappingModeMap,unmap=MTLSparseTextureMappingModeUnmap;
+    @autoreleasepool {
+        id<MTLTexture> t=[h newTextureWithDescriptor:td];
+        if (!t || !t.isSparse || t.arrayLength!=2 || h.usedSize) return NO;
+        if (!update_at(q,t,block,map,0,1,NO) || h.usedSize!=page) return NO;
+        check(transfer_at(d,q,t,pixels,0x37,0,1,YES),"only slice 1 mapped");
+        if (failed || !update_at(q,t,block,map,0,0,NO) || h.usedSize!=2*page) return NO;
+        check(transfer_at(d,q,t,pixels,0xe1,0,0,YES) &&
+              transfer_at(d,q,t,pixels,0x37,0,1,NO),"distinct patterns at the same coordinates");
+        check(update_at(q,t,block,map,0,2,YES) && h.usedSize==2*page,"invalid slice rejected without allocation");
+        if (failed || !update_at(q,t,block,unmap,0,0,NO) || h.usedSize!=page) return NO;
+        check(transfer_at(d,q,t,pixels,0x37,0,1,NO),"slice 1 survives unmapping slice 0");
+        if (failed || !update_at(q,t,block,unmap,0,1,NO) || h.usedSize) return NO;
+    }
+    if (tile.width!=128 || tile.height!=128) return NO;
+    td.mipmapLevelCount=10; // 512 through 1
+    id<MTLTexture> m=[h newTextureWithDescriptor:td];
+    if (!m) { puts("missing array with packed mips"); return NO; }
+    printf("levels=%lu first_tail=%lu tail_bytes=%lu heap_bytes=%lu\n",(unsigned long)m.mipmapLevelCount,
+           (unsigned long)m.firstMipmapInTail,(unsigned long)m.tailSizeInBytes,(unsigned long)h.usedSize);
+    if (m.mipmapLevelCount!=10 || !m.firstMipmapInTail || m.firstMipmapInTail>=10 ||
+        m.tailSizeInBytes!=page || h.usedSize) return NO;
+    const NSUInteger first=m.firstMipmapInTail, width=td.width>>first;
+    const MTLRegion last=MTLRegionMake2D(0,0,1,1), top=MTLRegionMake2D(0,0,width,width);
+    if (!update_at(q,m,block,map,first,1,NO) || h.usedSize!=page ||
+        !update_at(q,m,block,map,first,1,NO) || h.usedSize!=page ||
+        !transfer_at(d,q,m,top,0x42,first,1,YES)) return NO;
+    check(update_at(q,m,block,map,first,0,NO) && h.usedSize==2*page,"two on-demand tails with one page each");
+    if (failed) return NO;
+    if (!transfer_at(d,q,m,last,0x18,9,0,YES) || !transfer_at(d,q,m,last,0x97,9,1,YES) ||
+        !transfer_at(d,q,m,last,0x18,9,0,NO)) return NO;
+    check(update_at(q,m,block,unmap,9,0,YES) && h.usedSize==2*page &&
+          transfer_at(d,q,m,top,0x42,first,1,NO),"only the first mip in a tail controls its residency");
+    if (failed || !update_at(q,m,block,map,0,0,NO) || h.usedSize!=3*page) return NO;
+    check(transfer_at(d,q,m,pixels,0x82,0,0,YES) && transfer_at(d,q,m,last,0x97,9,1,NO),
+          "page zero and both packed tails retain independent colors");
+    if (!update_at(q,m,block,unmap,0,0,NO) || h.usedSize!=2*page ||
+        !update_at(q,m,block,unmap,first,0,NO) || h.usedSize!=page) return NO;
+    check(transfer_at(d,q,m,last,0x97,9,1,NO),"slice 1 tail survives unmapping slice 0");
+    if (failed || !update_at(q,m,block,unmap,first,1,NO) || h.usedSize) return NO;
+    // Insufficient space must not displace a previously mapped layer.
+    const MTLRegion line=MTLRegionMake2D(0,0,3,1);
+    if (!update_at(q,m,line,map,0,0,NO) || !update_at(q,m,block,map,first,0,NO) ||
+        h.usedSize!=4*page || !transfer_at(d,q,m,last,0x73,9,0,YES)) return NO;
+    check(update_at(q,m,block,map,first,1,YES) && h.usedSize==4*page &&
+          transfer_at(d,q,m,last,0x73,9,0,NO),"full heap preserves the resident tail");
+    if (!update_at(q,m,line,unmap,0,0,NO) || !update_at(q,m,block,unmap,first,0,NO) || h.usedSize) return NO;
+    return !failed;
 }
 
 static BOOL ordering(id<MTLDevice> d,id<MTLCommandQueue> q,id<MTLTexture> t,id<MTLHeap> h,NSUInteger page) {
@@ -201,6 +273,8 @@ int main(int argc,char **argv) { @autoreleasepool {
         return problem("four tiles clipped at the texture edges",nil);
     check(transfer(d,q,t,MTLRegionMake2D(w,0,2*w-7,2*hgt-3),93),"round trip on clipped edges");
     check(update(q,t,r,MTLSparseTextureMappingModeUnmap) && !h.usedSize,"four pages returned");
+    if (failed) return 1;
+    @autoreleasepool { check(arrays(d,q,h,tile,page),"array slices and packed levels"); }
     check(singleProvider(),"only the selected provider ran");
     return failed!=0;
 }}

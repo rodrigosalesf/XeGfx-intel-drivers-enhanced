@@ -6,6 +6,22 @@
 
 int main(void)
 {
+    const uint64_t page=65536;
+    // Resource strides need not be the stride of the tightly packed heap.
+    assert(nvmtl_sparse_tail_pages(2,0,page,3*page,8*page,12*page)==2);
+    assert(nvmtl_sparse_tail_pages(2,1,page,3*page,0,4*page)==1);
+    assert(nvmtl_sparse_tail_pages(1,0,2*page,3*page,0,5*page)==2);
+    assert(nvmtl_sparse_tail_pages(3,0,2*page,0,3*page,8*page)==6);
+    assert(!nvmtl_sparse_tail_pages(3,0,2*page,0,page,8*page));
+    assert(!nvmtl_sparse_tail_pages(2,0,page,0,page+1,8*page));
+    assert(!nvmtl_sparse_tail_pages(2,0,page,1,page,8*page));
+    assert(!nvmtl_sparse_tail_pages(2,0,page+1,0,page,8*page));
+    assert(!nvmtl_sparse_tail_pages(2,0,page,3*page,8*page,12*page-1));
+    assert(!nvmtl_sparse_tail_pages(0,1,page,0,page,page));
+    assert(!nvmtl_sparse_tail_pages(2,0,page,UINT64_MAX-page+1,page,UINT64_MAX));
+    assert(!nvmtl_sparse_tail_pages(3,0,page,0,1ull<<63,UINT64_MAX));
+    assert(!nvmtl_sparse_tail_pages(1,1,(1ull<<48),0,0,UINT64_MAX));
+    assert(!nvmtl_sparse_tail_pages(2,0,0,0,page,page));
     const uint32_t gran[] = {128, 128, 1};
     const uint32_t start[] = {1, 0, 0}, size[] = {2, 2, 1};
     nvmtl_sparse_tile blocks[4] = {};
