@@ -37,6 +37,22 @@ static void drop_ref(const void *p) {
     assert(surf(p)->refs > 0);
     surf(p)->refs--; t.releases++; t.live--;
 }
+#include <sys/sysctl.h>
+#include <time.h>
+#include <dispatch/dispatch.h>
+static uint32_t pressure = DISPATCH_MEMORYPRESSURE_NORMAL;
+static int denied;
+static unsigned probes;
+static uint64_t clock_ns = 100;
+static int sample_pressure(const char *key, void *out, size_t *size, const void *write, size_t n) {
+    assert(!strcmp(key,"kern.memorystatus_vm_pressure_level") && *size==sizeof pressure && !write && !n);
+    probes++;
+    if (denied) return -1;
+    memcpy(out,&pressure,sizeof pressure);
+    return 0;
+}
+#define sysctlbyname sample_pressure
+#define clock_gettime_nsec_np(clock) (clock_ns)
 #define CFRetain hold
 #define CFRelease drop_ref
 #define IOSurfaceGetBaseAddress(s) (surf(s)->start)
@@ -229,6 +245,52 @@ static void wrappers(void) {
     finish(&h);
 }
 
+static void trim(void) {
+    VkBufferImageCopy c[2]={0};
+    XeHost h=fixture();
+    probes=0;
+    VkBuffer first=frame(&h,0,c);
+    for (unsigned i=1;i<XEHOST_MAX;i++) assert(frame(&h,i,c));
+    verify("normal keeps full budget with a single poll",first && t.live==24 && probes==1);
+    pressure=DISPATCH_MEMORYPRESSURE_WARN;
+    clock_ns+=999999999;
+    assert(frame(&h,21,c));
+    verify("no polling per frame",probes==1 && t.live==24);
+    clock_ns++;
+    VkBuffer again=frame(&h,0,c);
+    verify("trim on cache hit, keeping current and recent pictures",
+           again==first && probes==2 && t.live==6 && t.imports==24 && surfaces[21].refs && !surfaces[1].refs);
+    for (unsigned i=0;i<12;i++) assert(frame(&h,i,c));
+    verify("warning admits at most six entries",t.live==6 && h.cachedBytes==6*8192);
+    pressure=DISPATCH_MEMORYPRESSURE_CRITICAL;
+    clock_ns+=1000000000;
+    for (unsigned i=0;i<8;i++) assert(frame(&h,i,c));
+    verify("only current direct output remains in critical state",
+           t.live==1 && surfaces[7].refs && h.cachedBytes==8192);
+    denied=1;
+    clock_ns+=1000000000;
+    assert(frame(&h,9,c));
+    verify("an unavailable observation retains the last limit",t.live==1 && surfaces[9].refs);
+    denied=0;
+    pressure=DISPATCH_MEMORYPRESSURE_NORMAL;
+    clock_ns+=1000000000;
+    for (unsigned i=0;i<XEHOST_MAX;i++) assert(frame(&h,i,c));
+    verify("recover count and bytes with no failed imports",t.live==24 && !h.refused && h.cachedBytes==24*8192);
+    finish(&h);
+
+    h=fixture();
+    const size_t chunk=24u<<20;
+    uint8_t *mem=mmap(NULL,chunk*4,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+    assert(mem!=MAP_FAILED);
+    for (unsigned i=0;i<4;i++) { surfaces[i].start=mem+i*chunk; surfaces[i].size=chunk; }
+    pressure=DISPATCH_MEMORYPRESSURE_WARN;
+    for (unsigned i=0;i<4;i++) assert(frame(&h,i,c));
+    verify("warn charges full 24 MiB per surface",t.live==2 && h.cachedBytes==2*chunk);
+    finish(&h);
+    assert(!munmap(mem,chunk*4));
+    pressure=DISPATCH_MEMORYPRESSURE_NORMAL;
+}
+
 static void budget(void) {
     // The import is small but retaining the surface keeps its *whole*
     // allocation live. Reserve virtual address space only. No GPU touches it.
@@ -286,6 +348,7 @@ int main(void) {
     lifetime();
     wrappers();
     budget();
+    trim();
     verify("acquiring or evicting a target is not a completed copy",xehost_copies==0);
     for (uint32_t i=0;i<_dyld_image_count();i++) {
         const char *name = _dyld_get_image_name(i);

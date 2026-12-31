@@ -257,6 +257,17 @@ must remain intact. These fixtures require the same mapped addresses and
 distinct wrapper references. They measure cache entries and charges, not
 physical RAM saved. This job does not select a VideoToolbox dylib.
 
+A second pool exercises 51 real GPU transfers per format while injecting
+only the observed pressure level. The decoder samples the macOS pressure
+sysctl at most once per second of active imports. It keeps the latest
+successful observation across unavailable readings. Warning reduces retention
+to six surfaces and 64 MiB, except for a single larger active frame. Critical
+keeps just the current output. Normal restores the 24-surface, 256 MiB limits.
+The decoder trims only between completed transfers, including on cache hits.
+An inactive decoder does not immediately shed its pool. See the macOS
+dispatch-level mapping in XNU ac9718fb1af618d5ce8678d0dc6e8a58f252216f
+(`bsd/kern/kern_memorystatus_notify.c`, APSL-2.0, reference only).
+
 ### VideoToolbox to Metal
 
 Run `--gpu --provider FILE --translator FILE --video-bin DIR --only gpu_video_metal --require gpu_video_metal`
