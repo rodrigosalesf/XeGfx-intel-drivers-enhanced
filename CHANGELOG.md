@@ -4,6 +4,11 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ## Enhanced development branch (unreleased)
 
+- Add an optional [menu bar app](tools/panel60/repaint/README.md) to
+  refresh the area below the menu after leaving fullscreen on the qualified
+  46a3 panel. Login is opt-in. The app does not change the driver. Separate
+  manual checks exercise a native window and a local WebKit player.
+
 - Add a manual eDP presentation probe, two- and three-drawable comparisons,
   a fixed register sampler, native glass and resize scenarios, and a
   display power transition check.

@@ -23,6 +23,13 @@ injected failures, and fixture checks without a running XeGfx installation.
 
 [Internal display laboratory](../panel60/README.md) documents snapshots,
 hardware counter checks and a visible client on a qualified 46a3.
+The `panel_exit` CPU job covers fullscreen detection, cancellation and
+the transient title bar. `panel_exit_logs` rejects broken evidence and
+mismatched timing. With the macOS 26 SDK, `build_panel_repaint` and
+`build_panel_exit_checks` compile the optional user app and two manual
+fixtures. These jobs never open a window, read screen contents, install
+software or edit login items. See [the manual checks](../panel60/repaint/README.md).
+
 The jobs `panel_tools` and `build_panel_client` exercise the analyzers and
 compile the client. They never launch a window or read physical registers.
 

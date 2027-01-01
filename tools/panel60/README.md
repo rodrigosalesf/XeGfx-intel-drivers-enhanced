@@ -1,5 +1,9 @@
 # Internal display laboratory
 
+For a stale title bar after exiting fullscreen, see
+[XeGfx Repaint and the two visual checks](repaint/README.md).
+It is an optional user app. The measurements below run independently.
+
 These tools measure one 46a3 Acer with an Innolux N156HGA-EA3, 6 bpc eDP and a 1920×1080 built-in primary at 60 Hz. Run from the repository root as the logged-in user, on AC power with the screen awake. Finish builds before testing. Keep the small test window visible. No recording, UI automation, global HUD, changes to power settings or display mode switches are needed.
 
 ## Build and run
